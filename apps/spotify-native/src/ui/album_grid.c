@@ -295,6 +295,46 @@ shelf_card_offset (SpotifyGtkAlbumGrid *self, guint position)
          (position > 0 ? self->shelf_leading_inset : 0);
 }
 
+/* Locate the two stops bracketing the requested offset. The final stop is
+ * the adjustment limit, so a partial last page remains reachable. */
+static double
+shelf_aligned_value (SpotifyGtkAlbumGrid *self, double target, int direction)
+{
+  double start = gtk_adjustment_get_lower (self->vadj);
+  double end = MAX (start, gtk_adjustment_get_upper (self->vadj) -
+                           gtk_adjustment_get_page_size (self->vadj));
+  guint count = g_list_model_get_n_items (G_LIST_MODEL (self->store));
+  guint low = 0, high = count;
+  while (low < high) {
+    guint middle = low + (high - low) / 2;
+    if (start + shelf_card_offset (self, middle) < target)
+      low = middle + 1;
+    else
+      high = middle;
+  }
+
+  double before = low ? MIN (end, start + shelf_card_offset (self, low - 1)) : start;
+  double after = low < count ? MIN (end, start + shelf_card_offset (self, low)) : end;
+  if (direction < 0) return before;
+  if (direction > 0) return after;
+  return target - before < after - target ? before : after;
+}
+
+void
+spotifygtk_album_grid_scroll_shelf_page (SpotifyGtkAlbumGrid *self, gboolean forward)
+{
+  g_return_if_fail (SPOTIFYGTK_IS_ALBUM_GRID (self));
+  if (!self->shelf_columns || !self->vadj) return;
+  spotifygtk_smooth_scroll_cancel (GTK_SCROLLED_WINDOW (self->scroller));
+  double value = gtk_adjustment_get_value (self->vadj);
+  double page = gtk_adjustment_get_page_size (self->vadj);
+  double destination = shelf_aligned_value (self, value + (forward ? page : -page), 0);
+  if (fabs (destination - value) < 0.75)
+    destination = shelf_aligned_value (self, value + (forward ? 0.75 : -0.75),
+                                       forward ? 1 : -1);
+  gtk_adjustment_set_value (self->vadj, destination);
+}
+
 static void
 update_shelf_widths (SpotifyGtkAlbumGrid *self)
 {
@@ -724,18 +764,12 @@ on_grid_settled (gpointer user_data)
           GTK_SCROLLED_WINDOW (self->scroller), &smooth_target))
       return G_SOURCE_CONTINUE;
 
-    guint n = g_list_model_get_n_items (G_LIST_MODEL (self->store));
-    if (n > self->shelf_columns) {
-      gdouble value = gtk_adjustment_get_value (self->vadj);
-      guint index = MIN ((guint) llround (
-        value * self->shelf_columns / self->shelf_width),
-        n - self->shelf_columns);
-      gdouble aligned = shelf_card_offset (self, index);
-      if (fabs (aligned - value) > 0.75) {
-        self->shelf_snapping = TRUE;
-        gtk_adjustment_set_value (self->vadj, aligned);
-        self->shelf_snapping = FALSE;
-      }
+    double value = gtk_adjustment_get_value (self->vadj);
+    double aligned = shelf_aligned_value (self, value, 0);
+    if (fabs (aligned - value) > 0.75) {
+      self->shelf_snapping = TRUE;
+      gtk_adjustment_set_value (self->vadj, aligned);
+      self->shelf_snapping = FALSE;
     }
   }
 

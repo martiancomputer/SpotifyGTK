@@ -43,8 +43,10 @@ void spotifygtk_album_grid_suspend_outer_view (SpotifyGtkAlbumGrid *self);
 /* Home's single throttled vertical scan mounts nearby shelves during motion. */
 void spotifygtk_album_grid_scan_outer_view (SpotifyGtkAlbumGrid *self);
 
-/* Search only: size whole cards to the shelf viewport and land a completed
- * horizontal scroll on card boundaries, without side gutters or cut cards. */
+/* Move by a viewport and land on a shelf stop. */
+void spotifygtk_album_grid_scroll_shelf_page (SpotifyGtkAlbumGrid *self,
+                                              gboolean forward);
+/* Control resting alignment independently of responsive slot sizing. */
 void spotifygtk_album_grid_set_free_shelf_scroll (SpotifyGtkAlbumGrid *self,
                                                  gboolean enabled);
 void spotifygtk_album_grid_set_full_card_shelf (SpotifyGtkAlbumGrid *self,

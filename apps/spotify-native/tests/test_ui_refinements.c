@@ -1890,12 +1890,29 @@ test_playlist_picker_and_shared_create (gconstpointer data)
   gtk_window_destroy (GTK_WINDOW (window));
 }
 
+typedef struct {
+  SpotifyGtkAlbumGrid *grid;
+  gint first_width;
+} ShelfFirstPaint;
+
 static void
-test_home_responsive_shelf (void)
+capture_first_shelf_paint (GdkFrameClock *clock, ShelfFirstPaint *sample)
 {
+  if (sample->first_width) return;
+  GtkWidget *label = find_label (GTK_WIDGET (sample->grid), "Fixture 0");
+  if (label)
+    sample->first_width = gtk_widget_get_width (gtk_widget_get_ancestor (label, GTK_TYPE_BUTTON));
+  (void) clock;
+}
+
+static void
+test_home_responsive_shelf (gconstpointer data)
+{
+  guint scale = GPOINTER_TO_UINT (data);
+  spotifygtk_settings_set_ui_scale (spotifygtk_settings_get_default (), scale, TRUE);
   GtkWidget *window = gtk_window_new ();
   SpotifyGtkHomePage *page = spotifygtk_home_page_new ();
-  gtk_window_set_child (GTK_WINDOW (window), GTK_WIDGET (page));
+  gtk_window_set_child (GTK_WINDOW (window), spotifygtk_presentation_wrap (GTK_WIDGET (page)));
   SpotifyHomeCard fixtures[64] = {0};
   g_autoptr(GPtrArray) cards = g_ptr_array_new ();
   for (guint i = 0; i < G_N_ELEMENTS (fixtures); i++) {
@@ -1903,24 +1920,54 @@ test_home_responsive_shelf (void)
       g_strdup_printf ("spotify:album:%022u", i), g_strdup_printf ("Fixture %u", i), "Artist", "" };
     g_ptr_array_add (cards, &fixtures[i]);
   }
-  SpotifyHomeSection section = { "All recommendations", "", cards };
+  SpotifyHomeSection section = { "Fresh for you", "", cards };
   g_autoptr(GPtrArray) sections = g_ptr_array_new ();
   g_ptr_array_add (sections, &section);
   SpotifyHomeFeed feed = { "", sections };
   spotifygtk_home_page_set_feed (page, &feed);
   gtk_window_set_default_size (GTK_WINDOW (window), 1100, 850);
+  SpotifyGtkAlbumGrid *grid = spotifygtk_home_page_get_grids (page)->pdata[0];
+  gtk_widget_realize (window);
+  GdkFrameClock *clock = gtk_widget_get_frame_clock (window);
+  ShelfFirstPaint paint = { .grid = grid };
+  gulong paint_handler = g_signal_connect (clock, "after-paint",
+    G_CALLBACK (capture_first_shelf_paint), &paint);
   gtk_window_present (GTK_WINDOW (window));
   settle ();
-  SpotifyGtkAlbumGrid *grid = spotifygtk_home_page_get_grids (page)->pdata[0];
+  g_signal_handler_disconnect (clock, paint_handler);
+  GtkWidget *first = find_label (GTK_WIDGET (grid), "Fixture 0");
+  g_assert_nonnull (first);
+  gint settled_width = gtk_widget_get_width (gtk_widget_get_ancestor (first, GTK_TYPE_BUTTON));
+  g_test_message ("First paint width %d, settled width %d", paint.first_width, settled_width);
+  g_assert_cmpint (paint.first_width, ==, settled_width);
   GtkScrolledWindow *scroller = spotifygtk_album_grid_get_scroller (grid);
   GtkListView *view = GTK_LIST_VIEW (gtk_scrolled_window_get_child (scroller));
   g_assert_cmpuint (g_list_model_get_n_items (G_LIST_MODEL (gtk_list_view_get_model (view))), ==, 64);
   g_assert_null (find_label (GTK_WIDGET (page), "See all  ›"));
+  GtkAdjustment *adjustment = gtk_scrolled_window_get_hadjustment (scroller);
+  GtkWidget *heading = gtk_widget_get_first_child (gtk_widget_get_parent (GTK_WIDGET (grid)));
+  GtkWidget *next = gtk_widget_get_last_child (heading);
+  GtkWidget *previous = gtk_widget_get_prev_sibling (next);
+  g_signal_emit_by_name (next, "clicked");
+  double immediate = gtk_adjustment_get_value (adjustment);
+  settle ();
+  double settled = gtk_adjustment_get_value (adjustment);
+  g_test_message ("Arrow from 0: immediate %.1f, settled %.1f", immediate, settled);
+  g_assert_cmpfloat_with_epsilon (immediate, settled, 0.75);
+  g_signal_emit_by_name (previous, "clicked");
+  settle ();
+  g_assert_cmpfloat (gtk_adjustment_get_value (adjustment), ==, 0);
   guint last_visible = 0;
   const gint widths[] = { 1100, 760, 1400 };
   for (guint step = 0; step < G_N_ELEMENTS (widths); step++) {
     gtk_window_set_default_size (GTK_WINDOW (window), widths[step], 850);
     settle ();
+    g_test_message ("scale %u width %d: resized offset %.1f", scale,
+      gtk_widget_get_width (GTK_WIDGET (scroller)), gtk_adjustment_get_value (adjustment));
+    if (gtk_adjustment_get_value (adjustment) != 0) {
+      gtk_adjustment_set_value (adjustment, 0);
+      settle ();
+    }
     guint visible = 0;
     gdouble right = 0;
     for (guint i = 0; i < 12; i++) {
@@ -1929,7 +1976,10 @@ test_home_responsive_shelf (void)
       if (!label) continue;
       GtkWidget *card = gtk_widget_get_ancestor (label, GTK_TYPE_BUTTON);
       graphene_rect_t r = bounds (card, GTK_WIDGET (scroller));
-      if (r.origin.x >= 0 && r.origin.x < gtk_widget_get_width (GTK_WIDGET (scroller))) {
+      /* Offscreen recycled widgets may still report their old coordinates.
+       * Count the contiguous run of allocated cards starting at the edge. */
+      if (r.size.width > 0 && r.origin.x >= right &&
+          r.origin.x < gtk_widget_get_width (GTK_WIDGET (scroller))) {
         g_assert_cmpfloat (r.origin.x + r.size.width, <=,
           gtk_widget_get_width (GTK_WIDGET (scroller)) + 1);
         right = MAX (right, r.origin.x + r.size.width);
@@ -1942,7 +1992,58 @@ test_home_responsive_shelf (void)
     g_assert_cmpfloat (right, >, gtk_widget_get_width (GTK_WIDGET (scroller)) - 80);
     last_visible = visible;
   }
+  for (guint i = 0; i < 64; i++) g_signal_emit_by_name (next, "clicked");
+  immediate = gtk_adjustment_get_value (adjustment);
+  settle ();
+  double end = gtk_adjustment_get_upper (adjustment) - gtk_adjustment_get_page_size (adjustment);
+  g_assert_cmpfloat_with_epsilon (gtk_adjustment_get_value (adjustment), end, 0.75);
+  g_assert_cmpfloat_with_epsilon (immediate, end, 0.75);
+  for (guint i = 0; i < 64; i++) g_signal_emit_by_name (previous, "clicked");
+  settle ();
+  g_assert_cmpfloat (gtk_adjustment_get_value (adjustment), ==, 0);
+
+  /* The adjustment moves freely first and only aligns at rest. This
+   * injects the adjustment writes used by wheel and touchpad scrolling. */
+  gtk_adjustment_set_value (adjustment, 37.5);
+  g_assert_cmpfloat (gtk_adjustment_get_value (adjustment), ==, 37.5);
+  settle ();
+  g_assert_cmpfloat (gtk_adjustment_get_value (adjustment), ==, 0);
+
+  for (guint i = 0; i < 5; i++) {
+    g_signal_emit_by_name (next, "clicked");
+    g_signal_emit_by_name (previous, "clicked");
+  }
+  g_signal_emit_by_name (next, "clicked");
+  gtk_window_set_default_size (GTK_WINDOW (window), 1177, 850);
+  settle ();
+  g_signal_emit_by_name (next, "clicked");
+  immediate = gtk_adjustment_get_value (adjustment);
+  settle ();
+  g_assert_cmpfloat_with_epsilon (gtk_adjustment_get_value (adjustment), immediate, 0.75);
+
+  GtkWidget *card = find_class (GTK_WIDGET (grid), "media-card");
+  g_assert_nonnull (card);
+  g_autoptr(GtkWidget) held_card = g_object_ref (card);
+  gint request_before;
+  gtk_widget_get_size_request (card, &request_before, NULL);
+  gint width_before = gtk_widget_get_width (card);
+  for (guint i = 0; i < G_N_ELEMENTS (fixtures); i++)
+    spotifygtk_album_grid_resolve_card (grid, fixtures[i].uri,
+      "An updated long album title received after population", "Updated artist", NULL);
+  static const guint8 cover_pixels[] = { 0x40, 0x80, 0xc0, 0xff };
+  g_autoptr(GBytes) cover_bytes = g_bytes_new_static (cover_pixels, sizeof cover_pixels);
+  g_autoptr(GdkTexture) cover = gdk_memory_texture_new (1, 1, GDK_MEMORY_R8G8B8A8,
+                                                      cover_bytes, 4);
+  gtk_image_set_from_paintable (GTK_IMAGE (g_object_get_data (G_OBJECT (card), "art")),
+                                GDK_PAINTABLE (cover));
+  settle ();
+  gint request_after;
+  gtk_widget_get_size_request (held_card, &request_after, NULL);
+  g_assert_cmpint (request_after, ==, request_before);
+  g_assert_cmpint (gtk_widget_get_width (held_card), ==, width_before);
+  g_assert_cmpfloat_with_epsilon (gtk_adjustment_get_value (adjustment), immediate, 0.75);
   gtk_window_destroy (GTK_WINDOW (window));
+  spotifygtk_settings_set_ui_scale (spotifygtk_settings_get_default (), 0, FALSE);
   for (guint i = 0; i < G_N_ELEMENTS (fixtures); i++) { g_free (fixtures[i].uri); g_free (fixtures[i].title); }
 }
 
@@ -2401,7 +2502,10 @@ main (int argc, char **argv)
   g_test_add_func ("/ui/artist/follow-alignment", test_artist_follow_alignment);
   g_test_add_data_func ("/ui/artist/glass-boundary", GUINT_TO_POINTER (0), test_artist_glass_boundary);
   g_test_add_data_func ("/ui/artist/glass-vulkan-boundary", GUINT_TO_POINTER (1), test_artist_glass_boundary);
-  g_test_add_func ("/ui/home/responsive-shelf", test_home_responsive_shelf);
+  g_test_add_data_func ("/ui/home/responsive-shelf/75", GUINT_TO_POINTER (75), test_home_responsive_shelf);
+  g_test_add_data_func ("/ui/home/responsive-shelf/100", GUINT_TO_POINTER (100), test_home_responsive_shelf);
+  g_test_add_data_func ("/ui/home/responsive-shelf/125", GUINT_TO_POINTER (125), test_home_responsive_shelf);
+  g_test_add_data_func ("/ui/home/responsive-shelf/150", GUINT_TO_POINTER (150), test_home_responsive_shelf);
   g_test_add_func ("/ui/liked/remove-anchor", test_liked_remove_preserves_anchor);
   g_test_add_func ("/ui/tracks/playing-model-replace", test_playing_survives_model_replace);
   g_test_add_func ("/ui/library/header-layout-feedback", test_library_header_layout_feedback);

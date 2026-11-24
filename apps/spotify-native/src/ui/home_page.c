@@ -248,15 +248,7 @@ static void
 on_shelf_arrow (GtkButton *button, gpointer data)
 {
   HomeShelf *s = data;
-  GtkScrolledWindow *scroller = spotifygtk_album_grid_get_scroller (s->grid);
-  spotifygtk_smooth_scroll_cancel (scroller);
-  GtkAdjustment *adjustment = gtk_scrolled_window_get_hadjustment (scroller);
-  gdouble value = gtk_adjustment_get_value (adjustment);
-  gdouble end = MAX (0, gtk_adjustment_get_upper (adjustment) -
-                          gtk_adjustment_get_page_size (adjustment));
-  gdouble step = MAX (1, gtk_adjustment_get_page_size (adjustment) * 0.85);
-  gtk_adjustment_set_value (adjustment, CLAMP (value +
-    (GTK_WIDGET (button) == s->previous ? -step : step), 0, end));
+  spotifygtk_album_grid_scroll_shelf_page (s->grid, GTK_WIDGET (button) == s->next);
 }
 
 static void
