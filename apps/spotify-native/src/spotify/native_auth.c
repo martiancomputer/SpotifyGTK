@@ -530,7 +530,12 @@ native_auth_begin (NativeAuth *self)
     }
   }
 #else
-  g_app_info_launch_default_for_uri (url, NULL, NULL);
+  if (!g_app_info_launch_default_for_uri (url, NULL, &err)) {
+    g_warning ("native_auth: could not open the default browser: %s",
+               err ? err->message : "unknown error");
+    cancel_attempt (self);
+    g_signal_emit (self, signals[SIG_COMPLETED], 0, FALSE);
+  }
 #endif
 }
 

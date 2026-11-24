@@ -61,6 +61,20 @@ while IFS= read -r -d '' library; do
 done < <(find "$STAGE/usr/lib/spotifygtk/gtk" -type f -name 'lib*.so*' -print0)
 patchelf --set-rpath '$ORIGIN/../lib/spotifygtk/gtk' "$STAGE/usr/bin/spotify-native"
 patchelf --set-rpath '$ORIGIN/../lib/spotifygtk/gtk' "$STAGE/usr/bin/spotify-native-harness"
+native_binary=usr/bin/spotify-native
+if compgen -G "$STAGE/usr/lib/spotifygtk/gtk/libgio-2.0.so*" >/dev/null; then
+  install -Dm755 "$(bash "$ROOT/packaging/find-gio-launch-desktop.sh" "$GTK_ENHANCED_PREFIX")" \
+    "$STAGE/usr/lib/spotifygtk/gtk/gio-launch-desktop"
+  native_binary=usr/lib/spotifygtk/gtk/spotify-native
+  mv "$STAGE/usr/bin/spotify-native" "$STAGE/$native_binary"
+  patchelf --set-rpath '$ORIGIN' "$STAGE/$native_binary"
+  cat > "$STAGE/usr/bin/spotify-native" <<'WRAPPER'
+#!/bin/sh
+export GIO_LAUNCH_DESKTOP="${GIO_LAUNCH_DESKTOP:-/usr/lib/spotifygtk/gtk/gio-launch-desktop}"
+exec /usr/lib/spotifygtk/gtk/spotify-native "$@"
+WRAPPER
+  chmod 755 "$STAGE/usr/bin/spotify-native"
+fi
 gtk_license_dir="$STAGE/usr/share/licenses/GTK4-Enhanced"
 mkdir -p "$gtk_license_dir"
 for notice in COPYING AUTHORS UPSTREAM.md FRAME_POLICY.md; do
@@ -106,7 +120,7 @@ EOF
 
 if command -v dpkg-shlibdeps >/dev/null; then
   ( cd "$STAGE" && dpkg-shlibdeps -l"$STAGE/usr/lib/spotifygtk/gtk" -O \
-      usr/bin/spotify-native usr/bin/spotify-native-harness 2>/dev/null ) \
+      "$native_binary" usr/bin/spotify-native-harness 2>/dev/null ) \
     | sed 's/^shlibs:Depends=/Depends: glib-networking, /' >> "$STAGE/DEBIAN/control" || {
       echo "    dpkg-shlibdeps failed; falling back to a declared list" >&2
       echo "Depends: glib-networking, libadwaita-1-0, libsoup-3.0-0, libjson-glib-1.0-0, libogg0, libvorbis0a, libvorbisfile3, libssl3 | libssl3t64" >> "$STAGE/DEBIAN/control"

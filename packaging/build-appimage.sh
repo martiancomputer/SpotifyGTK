@@ -110,8 +110,11 @@ fi
 # generates, which is how the bundled modules get found at runtime rather than
 # the host's -- there may be none on the host at all.
 mkdir -p "$APPDIR/apprun-hooks"
+install -Dm755 "$(bash "$ROOT/packaging/find-gio-launch-desktop.sh" "$GTK_ENHANCED_PREFIX")" \
+  "$APPDIR/usr/libexec/gio-launch-desktop"
 cat > "$APPDIR/apprun-hooks/gio-modules.sh" <<'HOOK'
 export GIO_MODULE_DIR="$APPDIR/usr/lib/gio/modules"
+export GIO_LAUNCH_DESKTOP="${GIO_LAUNCH_DESKTOP:-$APPDIR/usr/libexec/gio-launch-desktop}"
 HOOK
 
 BASE=https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous

@@ -56,7 +56,14 @@ jobs:
           test -f "$deb" && test -x "$appimage"
           dpkg-deb --field "$deb" Package | grep -Fx spotifygtk
           dpkg-deb --contents "$deb" | grep -F 'usr/lib/spotifygtk/gtk/libgtk-4.so.1'
+          dpkg-deb -x "$deb" deb-check
+          if compgen -G 'deb-check/usr/lib/spotifygtk/gtk/libgio-2.0.so*' >/dev/null; then
+            test -x deb-check/usr/lib/spotifygtk/gtk/gio-launch-desktop
+            grep -q GIO_LAUNCH_DESKTOP deb-check/usr/bin/spotify-native
+          fi
           APPIMAGE_EXTRACT_AND_RUN=1 "$appimage" --appimage-extract >/dev/null
+          test -x squashfs-root/usr/libexec/gio-launch-desktop
+          grep -q GIO_LAUNCH_DESKTOP squashfs-root/apprun-hooks/gio-modules.sh
           sha256sum "$deb" "$appimage" > packaging/out/SHA256SUMS.txt
       - uses: actions/upload-artifact@v4
         with:
