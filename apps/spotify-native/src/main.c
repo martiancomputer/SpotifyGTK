@@ -1963,21 +1963,10 @@ on_audio_key_result (const guint8 key[AUDIO_KEY_LEN], GError *error, gpointer us
     maybe_fetch_initial_chunk (state);
     return; /* Wait for the URL, or for the CDN chunk */
   } else {
-    /*
-     * The refusal a non-Premium account gets, so say what it means rather than
-     * leaving someone to guess from a bare code.
-     *
-     * Established against a live server on 2026-08-02: a free account is
-     * refused a key for *every* file a track offers -- OGG_VORBIS 320, 160 and
-     * 96 and AAC_24 alike, each within ~200ms. So the gate is the audio-key
-     * exchange itself, not any format or bitrate, and trying a different file
-     * does not help. librespot has required Premium for the same reason for
-     * its whole existence.
-     */
-    g_warning ("[live-test] audio key request failed: %s. Everything before this "
-               "step succeeded, so this is Spotify refusing to license the audio, "
-               "not a fault in the client: the native audio-key path requires "
-               "Spotify Premium, for every format a track offers.",
+    /* The AP error code does not establish why a request was refused. Keep
+     * the protocol error rather than asserting an account/licensing cause. */
+    g_warning ("[live-test] audio key request failed: %s. The AP did not "
+               "return a key; the refusal reason is not established.",
                error ? error->message : "unknown error");
     state->ok = FALSE;
   }

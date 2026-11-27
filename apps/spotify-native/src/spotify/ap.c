@@ -36,6 +36,8 @@ struct _SpotifyApSession {
   ShannonCipher    recv_cipher;
   guint32          send_nonce;
   guint32          recv_nonce;
+  GMutex           audio_key_sequence_lock;
+  guint32          audio_key_sequence;
   GCancellable    *cancellable;
 
   GHashTable      *handlers;   /* ApCommandId -> ApPacketHandler */
@@ -1013,6 +1015,7 @@ static void
 spotifygtk_ap_session_finalize (GObject *object)
 {
   SpotifyApSession *self = SPOTIFYGTK_AP_SESSION (object);
+  g_mutex_clear (&self->audio_key_sequence_lock);
   g_free (self->welcome_username);
   g_free (self->reusable_creds);
   G_OBJECT_CLASS (spotifygtk_ap_session_parent_class)->finalize (object);
@@ -1032,6 +1035,7 @@ spotifygtk_ap_session_class_init (SpotifyApSessionClass *klass)
 static void
 spotifygtk_ap_session_init (SpotifyApSession *self)
 {
+  g_mutex_init (&self->audio_key_sequence_lock);
   self->handlers     = g_hash_table_new (NULL, NULL);
   self->handler_data = g_hash_table_new (NULL, NULL);
 }
@@ -1040,6 +1044,16 @@ SpotifyApSession *
 spotifygtk_ap_session_new (void)
 {
   return g_object_new (SPOTIFYGTK_TYPE_AP_SESSION, NULL);
+}
+
+guint32
+spotifygtk_ap_session_next_audio_key_sequence (SpotifyApSession *self)
+{
+  g_return_val_if_fail (SPOTIFYGTK_IS_AP_SESSION (self), 0);
+  g_mutex_lock (&self->audio_key_sequence_lock);
+  guint32 sequence = self->audio_key_sequence++;
+  g_mutex_unlock (&self->audio_key_sequence_lock);
+  return sequence;
 }
 
 void

@@ -110,6 +110,7 @@ if get_option('tests')
   endif
   test_ap_framing = executable('test-ap-framing',
     'test_ap_framing.c',
+    '../src/spotify/audio_key.c',
     '../src/spotify/apresolve.c', '../src/spotify/dh.c',
     '../src/spotify/handshake_crypto.c', '../src/spotify/protobuf_min.c',
     '../src/spotify/shannon.c', '../src/log_file.c',

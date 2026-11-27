@@ -19,7 +19,6 @@
 struct _SpotifyAudioKeyClient {
   GObject           parent_instance;
   SpotifyApSession *ap_session;
-  guint32           next_seq;
   GHashTable       *pending;       /* seq -> AudioKeyCallback */
   GHashTable       *pending_data;
 };
@@ -34,7 +33,9 @@ spotifygtk_audio_key_request (SpotifyAudioKeyClient *self,
 {
   g_return_if_fail (SPOTIFYGTK_IS_AUDIO_KEY_CLIENT (self));
 
-  guint32 seq = self->next_seq++;
+  /* This client is recreated per track while its AP connection stays alive.
+   * Reusing a request ID could route a previous track's late reply here. */
+  guint32 seq = spotifygtk_ap_session_next_audio_key_sequence (self->ap_session);
 
   GByteArray *buf = g_byte_array_new ();
   g_byte_array_append (buf, file_id, file_id_len);

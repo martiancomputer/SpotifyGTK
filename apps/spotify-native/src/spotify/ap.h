@@ -54,6 +54,9 @@ typedef void (*ApPacketHandler) (SpotifyApSession *session,
 SpotifyApSession *spotifygtk_ap_session_new (void);
 void spotifygtk_ap_session_set_cancellable (SpotifyApSession *self, GCancellable *cancellable);
 
+/* Allocate a request ID across per-track clients sharing this AP session. */
+guint32 spotifygtk_ap_session_next_audio_key_sequence (SpotifyApSession *self);
+
 /* Resolves an AP host via SRV lookup, connects, and performs the
  * Diffie-Hellman + Shannon handshake. Calls back on completion.
  *
