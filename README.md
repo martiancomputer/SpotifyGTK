@@ -1,46 +1,28 @@
 # SpotifyGTK
 
-A native Spotify player for **Linux and Windows**, written in C with GTK4 and
-libadwaita. It signs in to Spotify, browses your music and plays streams
-directly—without running Spotify's desktop app.
+SpotifyGTK is an independent music player for **Linux and Windows** that brings
+your Spotify library, playlists, and local music into one desktop app.
+
+Browse recommendations, find an album, play your liked songs, or build a playlist.
+SpotifyGTK connects directly to your Spotify account and supports playback
+control from your other Spotify devices.
+
+**A Spotify Premium account is required to stream Spotify music.**
 
 ![License](https://img.shields.io/github/license/martiancomputer/SpotifyGTK)
 ![CI](https://github.com/martiancomputer/SpotifyGTK/actions/workflows/build.yml/badge.svg)
 [![Latest release](https://img.shields.io/github/v/release/martiancomputer/SpotifyGTK)](https://github.com/martiancomputer/SpotifyGTK/releases/latest)
 
-**Latest release: [1.1.8](https://github.com/martiancomputer/SpotifyGTK/releases/tag/v1.1.8).**
-Linux packages and a signed Windows MSIX are available.
+## Your music, in one place
 
-> Spotify streaming requires a **Premium account**. The client does not bypass
-> Spotify's account or service checks. Unofficial clients may not comply with
-> Spotify's terms; use at your own risk. SpotifyGTK is independent and is not
-> affiliated with or endorsed by Spotify AB. See [the legal notes](research/legal.md).
-
-## What works today
-
-| Area | Available features |
-|---|---|
-| **Play music** | Stream tracks from search, playlists, albums and artist radio; gapless playback, seeking, shuffle, Smart Shuffle recommendations, repeat, lyrics and a 15-band equalizer. |
-| **Browse** | Personalized Home, Search, Library, Liked Songs, album and artist pages, queue and Now Playing panel. |
-| **Manage your music** | Like tracks, save albums, follow artists, filter your library and create playlists. Official Spotify clients can transfer playback to SpotifyGTK and control it remotely via Spotify Connect. |
-| **Play local files** | Optional FFmpeg support for FLAC, Opus, WAV, M4A and AAC. Add folders in Settings; tags and embedded artwork are read by the background scanner. |
-| **Personalize** | Four themes, 25–300% interface scaling, configurable shortcuts, saved volume, audio output settings, renderer selection and artwork caching. |
-
-Local favorites and device-only playlists are stored separately from Spotify.
-Local tracks are not uploaded as Spotify tracks. Artwork and metadata caching is
-bounded; downloaded artwork is available offline.
-
-### Experimental
-
-- **High-refresh rendering:** frame-rate limits are available with the optional
-  GTK4-Enhanced runtime: Default, 30, 60, 90, 120, 144, 240 and 360 FPS. The
-  display, compositor and renderer can limit the actual presented rate.
-### Not implemented or unsupported
-
-- **Home customization:** a Settings entry is reserved for it; controls are not
-  implemented yet.
-- **Podcasts, video and promotional feed sections:** not displayed.
-- **Free-account streaming:** Spotify's service requires Premium for playback.
+- Explore personalized Home recommendations, albums, artists, and search results.
+- Listen to playlists and Liked Songs with a queue, gapless playback, shuffle,
+  repeat, and lyrics.
+- Save albums, follow artists, create playlists, and change playlist artwork.
+- Play music stored on your computer and organize device-only playlists.
+- Adjust the sound with a 15-band equalizer and choose your audio output.
+- Make the app yours with four themes, interface scaling, and keyboard shortcuts.
+- Control playback through Spotify Connect and desktop media controls.
 
 ## Screenshots
 
@@ -53,66 +35,36 @@ bounded; downloaded artwork is available offline.
 | ![Album page](media/album-light.png) | ![Album playback](media/album-playback-stray-dogs.png) |
 | **Album** — artwork, track list and playback | **Album playback** — track list and synchronized player |
 
-## Download
+## Get started
 
-Get the `.deb`, `.appimage`, Windows `.msix` and public signing certificate
-from the [1.1.8 release page](https://github.com/martiancomputer/SpotifyGTK/releases/tag/v1.1.8).
-For Windows, install the included `.cer` into **Trusted People** before the
-MSIX; follow the [Windows installation guide](apps/spotify-native-windows/INSTALL-MSIX.md).
+Download a Linux AppImage, Debian package, or Windows installer from the
+[latest release](https://github.com/martiancomputer/SpotifyGTK/releases/latest).
 
-On first launch, sign in through the browser. The login credential is stored
-locally and reused on later starts.
+On Linux, install the Debian package or make the AppImage executable and open it.
+On Windows, follow the
+[installation guide](apps/spotify-native-windows/INSTALL-MSIX.md), including the
+certificate installation step for the MSIX package.
 
-## Build from source
+Open SpotifyGTK and sign in through your browser. Your saved session lets you
+return to your music on later launches. To listen to files on your computer,
+add your music folders in Settings.
 
-Source builds target GTK 4.22.4 and libadwaita 1.9.0 or newer. Ubuntu 24.04's
-defaults are older; older libraries can be allowed with `-Dallow_old_gtk=true`
-and `-Dallow_old_libadwaita=true`, but the layout may differ. Release packages
-include the pinned GTK runtime.
+## Help and documentation
 
-Building from source also needs GLib, libsoup, JSON-GLib, Ogg/Vorbis, OpenSSL
-and an audio output development package. FFmpeg development libraries enable
-local-file playback. This package list is for Ubuntu 26.04 or newer:
+The [user guide](docs/user-guide.md) covers playback, playlists, local files,
+appearance, and common problems.
 
-```sh
-sudo apt install build-essential meson ninja-build pkg-config \
-  libglib2.0-dev libsoup-3.0-dev libjson-glib-dev libgtk-4-dev \
-  libadwaita-1-dev libogg-dev libvorbis-dev libssl-dev \
-  libpulse-dev libasound2-dev libavformat-dev libavcodec-dev \
-  libavutil-dev libswresample-dev
-```
+For development and technical details, see the
+[engineering guide](docs/README.md) and [build instructions](docs/building.md).
 
-Then, from the repository root:
+Found a problem? [Open an issue](https://github.com/martiancomputer/SpotifyGTK/issues)
+with what happened, what you expected, and steps to reproduce it.
 
-```sh
-meson setup apps/spotify-native/build apps/spotify-native \
-  --native-file apps/spotify-native/build-profiles/stable.ini
-meson compile -C apps/spotify-native/build
-meson test -C apps/spotify-native/build --print-errorlogs
-apps/spotify-native/build/src/spotify-native
-```
+## Project
 
-`-Dlocal_playback=enabled` requires FFmpeg; `-Dlocal_playback=disabled` omits
-local decoding. Release builds require FFmpeg so local playback is not silently
-left out. For PipeWire, use `build-profiles/nightly.ini`. Interface shortcuts
-include Ctrl++/Ctrl+- for scaling and Space for play/pause (Space is ignored
-while typing in a text field).
+SpotifyGTK is an independent project and is not affiliated with or endorsed by
+Spotify AB. Service changes can affect features and sign-in. Podcasts and video
+are currently unsupported. See the [legal notes](research/legal.md).
 
-For the optional Linux frame-rate experiment, see
-[`packaging/build-enhanced-gtk.sh`](packaging/build-enhanced-gtk.sh) and the
-[performance notes](research/internals.md).
-
-Windows uses the same native source with its own toolchain and packaging steps;
-see the [Windows build guide](apps/spotify-native-windows/README.md). The Linux
-release packages and Windows MSIX include the pinned GTK4-Enhanced runtime.
-
-## Project details
-
-SpotifyGTK is licensed under [GPL-3.0](LICENSE), with an attribution requirement
-described in the license. See [third-party notices](THIRD_PARTY_LICENSES) for
-upstream code and protocol references. Architecture and protocol research are
-in [project internals](research/internals.md).
-
-Found a bug? [Open an issue](https://github.com/martiancomputer/SpotifyGTK/issues)
-with reproduction steps, your operating system and build type. Check logs for
-account information before sharing them.
+Licensed under [GPL-3.0](LICENSE), with the attribution requirement described
+there. Upstream acknowledgments are in [third-party notices](THIRD_PARTY_LICENSES).

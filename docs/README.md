@@ -7,12 +7,12 @@ performance investigations, debugging methods, and known limitations. The
 history below is based on the fixes and live investigations made while
 building the native client.
 
-Status in this document is derived from the committed implementation and the
-conversation/log investigations that led to it. `to-do.md` is not an authority
-for current status: many fixes landed without its corresponding checkbox or
-note being updated, and some entries describe symptoms that were later solved
-by a different change. When this guide and the TODO list disagree, inspect the
-source and commit history first.
+Start with the [user guide](user-guide.md) for everyday use or the
+[build instructions](building.md) for dependencies, build profiles, and packaging.
+The repository front page introduces the app and links to downloads.
+
+Implementation details and investigation results describe the code at the time
+they were recorded. Use the source and commit history to check later changes.
 
 The native application is written in C with GTK4/libadwaita. Rust, Glycin,
 Electron, and a Rust image runtime are intentionally not dependencies.
@@ -639,6 +639,6 @@ cache and the CA bundle, and the optional libsoup probe runs from inside
 - [Root README](../README.md) — user-facing requirements and quick start.
 - [Internals research](../research/internals.md) — subsystem status and live
   validation details.
-- [Connect research](../research/connect.md) — Connect protocol notes.
+- [Connect research](../research/connect/) — Connect protocol notes.
 - [Windows README](../apps/spotify-native-windows/README.md) — Windows build.
 - [Third-party licenses](../THIRD_PARTY_LICENSES) — attribution obligations.

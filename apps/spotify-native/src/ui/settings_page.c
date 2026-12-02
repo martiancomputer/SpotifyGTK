@@ -1128,7 +1128,7 @@ spotifygtk_settings_page_init (SpotifyGtkSettingsPage *self)
   GtkWidget *perf_group = build_group ("Performance");
 
   static const gchar * const renderers[] = {
-    "Automatic", "Vulkan (experimental)", "OpenGL", "Cairo (software)", NULL
+    "Automatic", "Vulkan", "OpenGL", "Cairo (software)", NULL
   };
   GtkWidget *renderer_dd = build_dropdown (
     renderers, spotifygtk_settings_get_renderer (self->settings), TRUE);
