@@ -213,4 +213,8 @@ GPtrArray *spotifygtk_track_list_snapshot (SpotifyGtkTrackList *self);
  *   the duration of the emission; a handler that needs to keep it must copy.
  */
 
+
+const SpotifyNativeTrack *spotifygtk_track_list_first_track (SpotifyGtkTrackList *self);
+gint spotifygtk_track_list_track_index (SpotifyGtkTrackList *self, const SpotifyNativeTrack *target);
+
 G_END_DECLS

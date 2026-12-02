@@ -366,8 +366,8 @@ on_track_response (GObject *source, GAsyncResult *result, gpointer user_data)
   const guint8 *ext_meta_data;
   gsize ext_meta_len;
   if (!pb_find_bytes_field (data, len, 2, &ext_meta_data, &ext_meta_len)) {
-    g_autofree gchar *hex = bytes_to_hex (data, len);
-    g_message ("Failed at parsing BatchedExtensionResponse (field 2). raw hex: %s", hex);
+    g_warning ("Invalid track metadata response (%" G_GSIZE_FORMAT
+               " bytes): missing extension field", len);
     goto parse_error;
   }
 

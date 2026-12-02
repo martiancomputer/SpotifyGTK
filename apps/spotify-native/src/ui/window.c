@@ -1835,13 +1835,7 @@ on_list_track_activated (SpotifyGtkTrackList *list, gpointer track_ptr, gpointer
   rebuild_order (self, -1);
   self->context_index = -1;
 
-  for (guint i = 0; i < self->play_context->len; i++) {
-    const SpotifyNativeTrack *t = g_ptr_array_index (self->play_context, i);
-    if (g_strcmp0 (t->uri, track->uri) == 0) {
-      self->context_index = (gint) i;
-      break;
-    }
-  }
+  self->context_index = spotifygtk_track_list_track_index (list, track);
 
   if (self->context_index >= 0)
     play_context_at (self, self->context_index, FALSE);
@@ -1859,9 +1853,9 @@ on_context_play_requested (SpotifyGtkContextPage *page, gpointer user_data)
 {
   SpotifyGtkNativeWindow *self = user_data;
   SpotifyGtkTrackList *list = spotifygtk_context_page_get_list (page);
-  g_autoptr(GPtrArray) tracks = spotifygtk_track_list_snapshot (list);
-  if (tracks && tracks->len > 0)
-    on_list_track_activated (list, g_ptr_array_index (tracks, 0), self);
+  const SpotifyNativeTrack *track = spotifygtk_track_list_first_track (list);
+  if (track)
+    on_list_track_activated (list, (gpointer) track, self);
 }
 
 

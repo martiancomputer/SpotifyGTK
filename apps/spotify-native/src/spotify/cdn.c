@@ -93,6 +93,9 @@ typedef struct {
   GCancellable      *parent;        /* the exact one parent_id belongs to */
   GSource           *deadline;
   gboolean           timed_out;
+  GInputStream      *body;
+  GByteArray        *received;
+  gsize              expected_length;
 } FetchClosure;
 
 static void
@@ -253,7 +256,7 @@ on_range_response (GObject *source, GAsyncResult *result, gpointer user_data)
    * with no sign of the read-ahead failure path afterwards, which means either
    * this never ran or it ran and went somewhere unexpected. One line settles
    * that; without it the next occurrence is as unreadable as the last. */
-  GBytes *bytes = soup_session_send_and_read_finish (SOUP_SESSION (source), result, &err);
+  GBytes *bytes = g_task_propagate_pointer (G_TASK (result), &err);
   gboolean timed_out = cl->timed_out;
   gboolean reported  = cl->reported;
   g_message ("cdn: response callback for logical offset %" G_GOFFSET_FORMAT
@@ -337,6 +340,69 @@ on_range_response (GObject *source, GAsyncResult *result, gpointer user_data)
   g_free (cl);
 }
 
+static void
+read_range_piece (GObject *source, GAsyncResult *result, gpointer data)
+{
+  GTask *task = data;
+  FetchClosure *cl = g_task_get_task_data (task);
+  g_autoptr(GError) error = NULL;
+  g_autoptr(GBytes) piece = g_input_stream_read_bytes_finish (G_INPUT_STREAM (source), result, &error);
+  gsize size = piece ? g_bytes_get_size (piece) : 0;
+  if (error || size > cl->length - cl->received->len) {
+    if (!error)
+      error = g_error_new_literal (G_IO_ERROR, G_IO_ERROR_INVALID_DATA, "CDN response exceeds requested range");
+    g_task_return_error (task, g_steal_pointer (&error));
+  } else if (!size && cl->received->len != cl->expected_length) {
+    g_task_return_new_error (task, G_IO_ERROR, G_IO_ERROR_PARTIAL_INPUT, "Truncated CDN range");
+  } else if (!size) {
+    g_task_return_pointer (task, g_byte_array_free_to_bytes (g_steal_pointer (&cl->received)),
+                           (GDestroyNotify) g_bytes_unref);
+  } else {
+    g_byte_array_append (cl->received, g_bytes_get_data (piece, NULL), size);
+    g_input_stream_read_bytes_async (cl->body,
+      MIN ((gsize) 65536, cl->length - cl->received->len + 1),
+      G_PRIORITY_DEFAULT, cl->cancel, read_range_piece, task);
+    return;
+  }
+  g_clear_object (&cl->body);
+  g_clear_pointer (&cl->received, g_byte_array_unref);
+  g_object_unref (task);
+}
+
+static void
+range_headers_ready (GObject *source, GAsyncResult *result, gpointer data)
+{
+  GTask *task = data;
+  FetchClosure *cl = g_task_get_task_data (task);
+  g_autoptr(GError) error = NULL;
+  cl->body = soup_session_send_finish (SOUP_SESSION (source), result, &error);
+  if (error) {
+    g_task_return_error (task, g_steal_pointer (&error));
+    g_object_unref (task);
+    return;
+  }
+  if (soup_message_get_status (cl->message) != SOUP_STATUS_PARTIAL_CONTENT) {
+    g_clear_object (&cl->body);
+    g_task_return_pointer (task, g_bytes_new_static ("", 0), (GDestroyNotify) g_bytes_unref);
+    g_object_unref (task);
+    return;
+  }
+  goffset start, end, total;
+  if (!soup_message_headers_get_content_range (soup_message_get_response_headers (cl->message),
+                                               &start, &end, &total) ||
+      start != cl->offset + STREAM_HEADER_OFFSET || end < start ||
+      (guint64) (end - start) >= cl->length) {
+    g_clear_object (&cl->body);
+    g_task_return_new_error (task, G_IO_ERROR, G_IO_ERROR_INVALID_DATA, "Invalid CDN content range");
+    g_object_unref (task);
+    return;
+  }
+  cl->expected_length = (gsize) (end - start + 1);
+  cl->received = g_byte_array_new ();
+  g_input_stream_read_bytes_async (cl->body, MIN ((gsize) 65536, cl->length),
+    G_PRIORITY_DEFAULT, cl->cancel, read_range_piece, task);
+}
+
 void
 spotifygtk_cdn_fetch_chunk (SpotifyCdnFetcher *self, const gchar *cdn_url,
                             const guint8 key[AUDIO_KEY_LEN], goffset offset, gsize length,
@@ -411,9 +477,10 @@ spotifygtk_cdn_fetch_chunk (SpotifyCdnFetcher *self, const gchar *cdn_url,
 
   self->active_requests = g_slist_prepend (self->active_requests, cl);
 
-  soup_session_send_and_read_async (self->session, msg, G_PRIORITY_DEFAULT,
-                                    cl->cancel,
-                                    on_range_response, cl);
+  GTask *task = g_task_new (self->session, NULL, on_range_response, cl);
+  g_task_set_task_data (task, cl, NULL);
+  soup_session_send_async (self->session, msg, G_PRIORITY_DEFAULT, cl->cancel,
+                           range_headers_ready, task);
   g_object_unref (msg);
 }
 

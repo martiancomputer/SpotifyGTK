@@ -1231,6 +1231,10 @@ factory_bind (GtkListItemFactory *factory, GtkListItem *list_item, gpointer user
     return;
   }
   const SpotifyNativeTrack *track = spotifygtk_track_item_get_track (item);
+  gboolean current = track && self->playing_uri &&
+    g_strcmp0 (track->uri, self->playing_uri) == 0;
+  spotifygtk_track_item_set_playing (item, current, current && !self->playing);
+
   if (is_section_header_placeholder (track)) {
     GtkWidget *header = self->section_factory
       ? self->section_factory (track, self->section_data) : NULL;
@@ -1795,6 +1799,13 @@ spotifygtk_track_list_device_index_at (SpotifyGtkTrackList *self, guint position
   g_return_val_if_fail (SPOTIFYGTK_IS_TRACK_LIST (self), -1);
   guint len = g_list_model_get_n_items (G_LIST_MODEL (self->store));
   if (position >= len) return -1;
+  g_autoptr(SpotifyGtkTrackItem) target =
+    g_list_model_get_item (G_LIST_MODEL (self->store), position);
+  const SpotifyNativeTrack *target_track = spotifygtk_track_item_get_track (target);
+  if (!target_track || g_strcmp0 (target_track->section_detail, "On this device") != 0)
+    return -1;
+  if (target_track->device_index)
+    return (gint) target_track->device_index - 1;
   gint device_index = 0;
   for (guint i = 0; i <= position; i++) {
     g_autoptr(SpotifyGtkTrackItem) item =
@@ -2281,6 +2292,37 @@ spotifygtk_track_list_set_search_contexts (SpotifyGtkTrackList *self,
   }
 }
 
+const SpotifyNativeTrack *
+spotifygtk_track_list_first_track (SpotifyGtkTrackList *self)
+{
+  guint n = g_list_model_get_n_items (G_LIST_MODEL (self->store));
+  for (guint i = 0; i < n; i++) {
+    g_autoptr(SpotifyGtkTrackItem) item = g_list_model_get_item (G_LIST_MODEL (self->store), i);
+    const SpotifyNativeTrack *track = spotifygtk_track_item_get_track (item);
+    if (track && !is_page_header_placeholder (track) &&
+        !is_section_header_placeholder (track) && !is_context_result (track))
+      return track;
+  }
+  return NULL;
+}
+
+gint
+spotifygtk_track_list_track_index (SpotifyGtkTrackList *self, const SpotifyNativeTrack *target)
+{
+  gint index = 0;
+  guint n = g_list_model_get_n_items (G_LIST_MODEL (self->store));
+  for (guint i = 0; i < n; i++) {
+    g_autoptr(SpotifyGtkTrackItem) item = g_list_model_get_item (G_LIST_MODEL (self->store), i);
+    const SpotifyNativeTrack *track = spotifygtk_track_item_get_track (item);
+    if (is_page_header_placeholder (track) || is_section_header_placeholder (track) ||
+        is_context_result (track))
+      continue;
+    if (track == target) return index;
+    index++;
+  }
+  return -1;
+}
+
 GPtrArray *
 spotifygtk_track_list_snapshot (SpotifyGtkTrackList *self)
 {
@@ -2315,15 +2357,12 @@ spotifygtk_track_list_set_playing_uri (SpotifyGtkTrackList *self,
   }
   self->playing = playing;
 
-  guint n = g_list_model_get_n_items (G_LIST_MODEL (self->store));
-  for (guint i = 0; i < n; i++) {
-    g_autoptr(SpotifyGtkTrackItem) item =
-      g_list_model_get_item (G_LIST_MODEL (self->store), i);
-    const gchar *item_uri = spotifygtk_track_item_get_uri (item);
-    gboolean is_current = uri && item_uri && g_strcmp0 (uri, item_uri) == 0;
-
-    /* Only the current track animates; the rest are cleared. A paused
-     * current track keeps its indicator but stops moving. */
-    spotifygtk_track_item_set_playing (item, is_current, is_current && !playing);
+  for (guint i = 0; i < self->bound_rows->len; i++) {
+    SpotifyGtkTrackRow *row = g_ptr_array_index (self->bound_rows, i);
+    SpotifyGtkTrackItem *item = g_object_get_data (G_OBJECT (row), "bound-item");
+    const gchar *item_uri = item ? spotifygtk_track_item_get_uri (item) : NULL;
+    gboolean current = uri && g_strcmp0 (uri, item_uri) == 0;
+    if (item)
+      spotifygtk_track_item_set_playing (item, current, current && !playing);
   }
 }

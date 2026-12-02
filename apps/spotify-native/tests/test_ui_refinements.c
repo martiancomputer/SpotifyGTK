@@ -1595,6 +1595,26 @@ test_liked_mixed_dates (void)
 }
 
 static void
+test_duplicate_track_position (void)
+{
+  g_autoptr(SpotifyGtkTrackList) list = g_object_ref_sink (spotifygtk_track_list_new ());
+  SpotifyNativeTrack first = { .uri = "local:duplicate", .name = "First" };
+  SpotifyNativeTrack middle = { .uri = "local:middle", .name = "Middle" };
+  SpotifyNativeTrack last = { .uri = "local:duplicate", .name = "Last" };
+  g_autoptr(GPtrArray) tracks = g_ptr_array_new ();
+  g_ptr_array_add (tracks, &first);
+  g_ptr_array_add (tracks, &middle);
+  g_ptr_array_add (tracks, &last);
+  spotifygtk_track_list_set_native_tracks (list, tracks);
+  GtkListView *view = GTK_LIST_VIEW (find_type (GTK_WIDGET (list), GTK_TYPE_LIST_VIEW));
+  GListModel *model = G_LIST_MODEL (gtk_list_view_get_model (view));
+  g_autoptr(SpotifyGtkTrackItem) item = g_list_model_get_item (model, 2);
+  const SpotifyNativeTrack *selected = spotifygtk_track_item_get_track (item);
+  g_assert_cmpint (spotifygtk_track_list_track_index (list, selected), ==, 2);
+  g_assert_cmpstr (spotifygtk_track_list_first_track (list)->name, ==, "First");
+}
+
+static void
 test_playing_survives_model_replace (void)
 {
   g_autoptr(SpotifyGtkTrackList) list = g_object_ref_sink (spotifygtk_track_list_new ());
@@ -2507,6 +2527,7 @@ main (int argc, char **argv)
   g_test_add_data_func ("/ui/home/responsive-shelf/125", GUINT_TO_POINTER (125), test_home_responsive_shelf);
   g_test_add_data_func ("/ui/home/responsive-shelf/150", GUINT_TO_POINTER (150), test_home_responsive_shelf);
   g_test_add_func ("/ui/liked/remove-anchor", test_liked_remove_preserves_anchor);
+  g_test_add_func ("/ui/tracks/duplicate-position", test_duplicate_track_position);
   g_test_add_func ("/ui/tracks/playing-model-replace", test_playing_survives_model_replace);
   g_test_add_func ("/ui/library/header-layout-feedback", test_library_header_layout_feedback);
   g_test_add_func ("/ui/library/order-direction", test_library_order_and_direction);
