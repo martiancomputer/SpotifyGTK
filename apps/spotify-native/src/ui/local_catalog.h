@@ -58,5 +58,7 @@ G_DECLARE_FINAL_TYPE (SpotifyGtkLocalCatalog, spotifygtk_local_catalog,
  * emits "changed" on the GTK thread after an immutable snapshot swap. */
 SpotifyGtkLocalCatalog *spotifygtk_local_catalog_get_default (void);
 void spotifygtk_local_catalog_refresh (SpotifyGtkLocalCatalog *self);
+void spotifygtk_local_catalog_cancel (SpotifyGtkLocalCatalog *self);
+/* scan-progress(indexed_count, finished), emitted on the GTK thread. */
 
 G_END_DECLS

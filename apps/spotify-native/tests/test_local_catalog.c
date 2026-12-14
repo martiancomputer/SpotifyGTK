@@ -191,6 +191,14 @@ test_catalog_reconciliation (void)
   g_assert_true (wait_for_change (renamed_from));
   g_autofree gchar *resolved = spotifygtk_local_catalog_dup_track_path (uri);
   g_assert_cmpstr (resolved, ==, moved);
+  SpotifyGtkLocalSnapshot *renamed_snapshot
+      = spotifygtk_local_catalog_ref_snapshot ();
+  const SpotifyGtkLocalAlbum *renamed_album = g_ptr_array_index (
+      (GPtrArray *)spotifygtk_local_snapshot_albums (renamed_snapshot), 0);
+  const SpotifyGtkLocalTrack *renamed_track
+      = g_ptr_array_index (renamed_album->tracks, 0);
+  g_assert_cmpstr (renamed_track->display->name, ==, "renamed");
+  spotifygtk_local_snapshot_unref (renamed_snapshot);
   renamed_from = changed_count;
   g_assert_cmpint (g_rename (moved, first), ==, 0);
   spotifygtk_local_catalog_refresh (catalog);
@@ -219,6 +227,74 @@ test_catalog_reconciliation (void)
   g_assert_cmpint (g_remove (broken), ==, 0);
 }
 
+static void
+test_unavailable_root (void)
+{
+  g_autofree gchar *path = g_build_filename (music_dir, "removable.wav", NULL);
+  make_wav (path);
+  SpotifyGtkSettings *settings = spotifygtk_settings_get_default ();
+  spotifygtk_settings_add_local_directory (settings, music_dir);
+  SpotifyGtkLocalCatalog *catalog = spotifygtk_local_catalog_get_default ();
+  g_signal_handlers_disconnect_by_func (catalog, on_catalog_changed, NULL);
+  g_signal_connect (catalog, "changed", G_CALLBACK (on_catalog_changed), NULL);
+  g_assert_true (wait_for_tracks (1));
+  g_autofree gchar *missing
+      = g_build_filename (sandbox_dir, "temporarily-unmounted", NULL);
+  guint before = changed_count;
+  g_assert_cmpint (g_rename (music_dir, missing), ==, 0);
+  spotifygtk_local_catalog_refresh (catalog);
+  g_assert_true (wait_for_change (before));
+  g_assert_true (wait_for_tracks (1));
+  before = changed_count;
+  g_assert_cmpint (g_rename (missing, music_dir), ==, 0);
+  spotifygtk_local_catalog_refresh (catalog);
+  g_assert_true (wait_for_change (before));
+  g_assert_true (wait_for_tracks (1));
+  spotifygtk_settings_remove_local_directory (settings, music_dir);
+  g_assert_true (wait_for_tracks (0));
+  g_remove (path);
+}
+
+static void
+benchmark_catalog (void)
+{
+  for (guint i = 0; i < 1000; i++)
+    {
+      g_autofree gchar *name = g_strdup_printf ("benchmark-%04u.wav", i);
+      g_autofree gchar *path = g_build_filename (music_dir, name, NULL);
+      make_wav (path);
+    }
+  SpotifyGtkSettings *settings = spotifygtk_settings_get_default ();
+  spotifygtk_settings_add_local_directory (settings, music_dir);
+  gint64 started = g_get_monotonic_time ();
+  SpotifyGtkLocalCatalog *catalog = spotifygtk_local_catalog_get_default ();
+  g_signal_connect (catalog, "changed", G_CALLBACK (on_catalog_changed), NULL);
+  g_assert_true (wait_for_tracks (1000));
+  g_test_message ("cold index 1000 WAV files %.3f seconds",
+                  (g_get_monotonic_time () - started) / 1000000.0);
+  guint before = changed_count;
+  started = g_get_monotonic_time ();
+  spotifygtk_local_catalog_refresh (catalog);
+  g_assert_true (wait_for_change (before));
+  g_test_message ("unchanged verification 1000 files %.3f seconds",
+                  (g_get_monotonic_time () - started) / 1000000.0);
+  g_object_unref (catalog);
+  started = g_get_monotonic_time ();
+  catalog = spotifygtk_local_catalog_get_default ();
+  g_signal_connect (catalog, "changed", G_CALLBACK (on_catalog_changed), NULL);
+  g_assert_true (wait_for_tracks (1000));
+  g_test_message ("warm cached presentation 1000 files %.3f seconds",
+                  (g_get_monotonic_time () - started) / 1000000.0);
+  spotifygtk_settings_remove_local_directory (settings, music_dir);
+  g_assert_true (wait_for_tracks (0));
+  for (guint i = 0; i < 1000; i++)
+    {
+      g_autofree gchar *name = g_strdup_printf ("benchmark-%04u.wav", i);
+      g_autofree gchar *path = g_build_filename (music_dir, name, NULL);
+      g_remove (path);
+    }
+}
+
 int
 main (int argc, char **argv)
 {
@@ -234,6 +310,8 @@ main (int argc, char **argv)
   g_setenv ("XDG_DATA_HOME", data, TRUE);
   g_test_init (&argc, &argv, NULL);
   g_test_add_func ("/local/catalog-reconciliation", test_catalog_reconciliation);
+  g_test_add_func ("/local/benchmark", benchmark_catalog);
+  g_test_add_func ("/local/unavailable-root", test_unavailable_root);
   gint result = g_test_run ();
   g_free (music_dir);
   g_free (sandbox_dir);

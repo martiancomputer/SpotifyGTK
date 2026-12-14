@@ -33,6 +33,7 @@ struct _SpotifyGtkLocalCatalog {
   GPtrArray *monitors; /* GFileMonitor*, owned */
   GCancellable *scan_cancel;
   gboolean scan_active;
+  gboolean full_scan_pending;
   guint generation;
   guint rescan_id;
   GHashTable *dirty_dirs; /* owned path strings, main thread */
@@ -43,7 +44,7 @@ G_DEFINE_FINAL_TYPE (SpotifyGtkLocalCatalog, spotifygtk_local_catalog, G_TYPE_OB
 
 static SpotifyGtkLocalCatalog *global_catalog;
 static GMutex snapshot_lock;
-static guint changed_signal;
+static guint changed_signal, progress_signal;
 
 static void
 local_track_free (gpointer data)
@@ -261,23 +262,59 @@ cached_art_matches (const SpotifyGtkLocalTrack *track)
   return g_strcmp0 (expected, track->display->cover_id) == 0;
 }
 
-static SpotifyGtkLocalTrack *
-probe_track (SpotifyGtkLocalSnapshot *s, const gchar *path,
-             guint64 size, gint64 mtime_us)
+typedef struct
 {
-  AVFormatContext *format = NULL;
+  GCancellable *cancel;
+  gint64 deadline;
+} ProbeInterrupt;
+
+static int
+interrupt_probe (void *data)
+{
+  ProbeInterrupt *state = data;
+  return g_cancellable_is_cancelled (state->cancel)
+         || g_get_monotonic_time () > state->deadline;
+}
+
+static SpotifyGtkLocalTrack *
+probe_track (SpotifyGtkLocalSnapshot *s, const gchar *path, guint64 size,
+             gint64 mtime_us, GCancellable *cancel, gint64 *art_elapsed)
+{
+  ProbeInterrupt interrupt
+      = { cancel, g_get_monotonic_time () + 5 * G_USEC_PER_SEC };
+  AVFormatContext *format = avformat_alloc_context ();
+  if (!format)
+    return NULL;
+  format->interrupt_callback.callback = interrupt_probe;
+  format->interrupt_callback.opaque = &interrupt;
   AVDictionary *opts = NULL;
   av_dict_set (&opts, "probesize", "1048576", 0);
+  av_dict_set (&opts, "protocol_whitelist", "file", 0);
+  av_dict_set (&opts, "format_whitelist", "flac,ogg,wav,mov,aac", 0);
+  av_dict_set (&opts, "max_probe_packets", "128", 0);
   av_dict_set (&opts, "analyzeduration", "2000000", 0);
   int opened = avformat_open_input (&format, path, NULL, &opts);
   av_dict_free (&opts);
   if (opened < 0 || !format) return NULL;
-  if (avformat_find_stream_info (format, NULL) < 0) {
-    avformat_close_input (&format);
-    return NULL;
+  int stream_idx = av_find_best_stream (format, AVMEDIA_TYPE_AUDIO, -1, -1, NULL, 0);
+  gboolean header_complete = FALSE;
+  if (stream_idx >= 0) {
+    AVStream *candidate = format->streams[stream_idx];
+    AVCodecParameters *parameters = candidate->codecpar;
+    const gchar *codec_name = avcodec_get_name (parameters->codec_id);
+    header_complete = parameters->sample_rate > 0 && parameters->ch_layout.nb_channels > 0 &&
+      (candidate->duration > 0 || format->duration > 0) &&
+      (parameters->codec_id == AV_CODEC_ID_FLAC || g_str_has_prefix (codec_name, "pcm_"));
   }
-  int stream_idx = av_find_best_stream (format, AVMEDIA_TYPE_AUDIO, -1, -1,
-                                        NULL, 0);
+  /* PCM/FLAC container headers already provide the fields needed by the
+   * index. Packet probing remains the fallback for incomplete/other codecs. */
+  if (!header_complete) {
+    if (avformat_find_stream_info (format, NULL) < 0) {
+      avformat_close_input (&format);
+      return NULL;
+    }
+    stream_idx = av_find_best_stream (format, AVMEDIA_TYPE_AUDIO, -1, -1, NULL, 0);
+  }
   if (stream_idx < 0) {
     avformat_close_input (&format);
     return NULL;
@@ -347,6 +384,7 @@ probe_track (SpotifyGtkLocalSnapshot *s, const gchar *path,
   t->source_bits = codec->bits_per_raw_sample > 0
     ? codec->bits_per_raw_sample : codec->bits_per_coded_sample;
 
+  gint64 art_started = art_elapsed ? g_get_monotonic_time () : 0;
   gchar *art_path = sidecar_art (directory);
   if (!art_path) {
     for (unsigned i = 0; i < format->nb_streams; i++) {
@@ -391,6 +429,7 @@ probe_track (SpotifyGtkLocalSnapshot *s, const gchar *path,
     g_hash_table_replace (s->art_paths, g_strdup (t->display->cover_id),
                           art_path);
   }
+  if (art_elapsed) *art_elapsed = g_get_monotonic_time () - art_started;
   avformat_close_input (&format);
   g_autoptr(GFile) source = g_file_new_for_path (path);
   g_autoptr(GFileInfo) current = g_file_query_info (
@@ -611,11 +650,116 @@ save_index (SpotifyGtkLocalSnapshot *snapshot)
     G_FILE_SET_CONTENTS_CONSISTENT | G_FILE_SET_CONTENTS_DURABLE, 0600, NULL);
 }
 
+/* Untagged titles and directory artwork can change when a file moves. In that
+ * case probe again; its inode-derived URI still preserves playlist identity. */
+static gboolean
+rename_metadata_reusable (const SpotifyGtkLocalTrack *track,
+                          const gchar *directory)
+{
+  g_autofree gchar *old_directory = g_path_get_dirname (track->path);
+  if (g_strcmp0 (directory, old_directory))
+    return FALSE;
+  g_autofree gchar *base = g_path_get_basename (track->path);
+  gchar *dot = strrchr (base, '.');
+  if (dot)
+    *dot = '\0';
+  g_autofree gchar *title = g_utf8_make_valid (base, -1);
+  return g_strcmp0 (track->display->name, title) != 0;
+}
+
+typedef struct
+{
+  SpotifyGtkLocalSnapshot *snapshot;
+  gchar *path;
+  guint64 size;
+  gint64 mtime;
+  SpotifyGtkLocalTrack *track;
+  GCancellable *cancel;
+  gboolean profile;
+  gint64 metadata_us, art_us;
+} ProbeJob;
+
+typedef struct
+{
+  GThreadPool *pool;
+  GAsyncQueue *completed;
+  guint outstanding, probes, reused;
+  gboolean profile;
+  gint64 metadata_us, art_us, wait_us;
+  GTask *task;
+  guint generation;
+  gint64 last_progress;
+} ProbeQueue;
+
+static void
+probe_worker (gpointer data, gpointer user_data)
+{
+  ProbeJob *job = data;
+  gint64 started = job->profile ? g_get_monotonic_time () : 0;
+#if HAVE_LOCAL_AV
+  if (!g_cancellable_is_cancelled (job->cancel))
+    job->track = probe_track (job->snapshot, job->path, job->size, job->mtime,
+                              job->cancel, job->profile ? &job->art_us : NULL);
+#endif
+  if (job->profile) job->metadata_us = g_get_monotonic_time () - started - job->art_us;
+  g_async_queue_push (user_data, job);
+}
+
+static void
+collect_probe (ProbeQueue *queue, SpotifyGtkLocalSnapshot *snapshot)
+{
+  gint64 waiting = queue->profile ? g_get_monotonic_time () : 0;
+  ProbeJob *job = g_async_queue_pop (queue->completed);
+  if (queue->profile) {
+    queue->wait_us += g_get_monotonic_time () - waiting;
+    queue->metadata_us += job->metadata_us;
+    queue->art_us += job->art_us;
+  }
+  queue->outstanding--;
+  SpotifyGtkLocalTrack *track = job->track;
+  if (track)
+    {
+      if (!g_hash_table_contains (snapshot->by_track, track->display->uri))
+        {
+          g_ptr_array_add (snapshot->tracks, track);
+          g_hash_table_insert (snapshot->by_track, track->display->uri, track);
+          if (track->art_path && track->display->cover_id)
+            g_hash_table_replace (snapshot->art_paths,
+                                  g_strdup (track->display->cover_id),
+                                  g_strdup (track->art_path));
+        }
+      else
+        local_track_free (track);
+    }
+  spotifygtk_local_snapshot_unref (job->snapshot);
+  g_object_unref (job->cancel);
+  g_free (job->path);
+  g_free (job);
+}
+
+typedef struct
+{
+  GWeakRef catalog;
+  guint generation, count;
+} ScanProgress;
+
+static gboolean
+publish_scan_progress (gpointer data)
+{
+  ScanProgress *progress = data;
+  g_autoptr (SpotifyGtkLocalCatalog) self
+      = g_weak_ref_get (&progress->catalog);
+  if (self && self->generation == progress->generation)
+    g_signal_emit (self, progress_signal, 0, progress->count, FALSE);
+  g_weak_ref_clear (&progress->catalog);
+  g_free (progress);
+  return G_SOURCE_REMOVE;
+}
+
 static void
 scan_directory (SpotifyGtkLocalSnapshot *s, GFile *directory, guint depth,
                 GHashTable *cached, GHashTable *by_identity,
-                GHashTable *art_dirs,
-                GCancellable *cancel)
+                GHashTable *art_dirs, ProbeQueue *queue, GCancellable *cancel)
 {
   if (depth > LOCAL_MAX_DEPTH || s->tracks->len >= LOCAL_MAX_FILES ||
       g_cancellable_is_cancelled (cancel)) return;
@@ -630,22 +774,56 @@ scan_directory (SpotifyGtkLocalSnapshot *s, GFile *directory, guint depth,
                G_FILE_ATTRIBUTE_TIME_MODIFIED ","
                G_FILE_ATTRIBUTE_TIME_MODIFIED_USEC,
     G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS, cancel, &error);
-  if (!e) return;
-  while (!g_cancellable_is_cancelled (cancel) &&
-         s->tracks->len < LOCAL_MAX_FILES) {
-    g_autoptr(GFileInfo) info = g_file_enumerator_next_file (e, cancel, NULL);
-    if (!info) break;
-    const gchar *name = g_file_info_get_name (info);
-    if (!name || name[0] == '.') continue;
-    GFileType type = g_file_info_get_file_type (info);
-    if (type != G_FILE_TYPE_DIRECTORY &&
-        (type != G_FILE_TYPE_REGULAR || !supported_name (name))) continue;
-    g_autoptr(GFile) child = g_file_get_child (directory, name);
-    if (type == G_FILE_TYPE_DIRECTORY) {
-      scan_directory (s, child, depth + 1, cached, by_identity,
-                      art_dirs, cancel);
-      continue;
+  if (!e)
+    {
+      /* A temporarily missing or unreadable root retains its last known index.
+       */
+      GHashTableIter iter;
+      gpointer value;
+      g_hash_table_iter_init (&iter, cached);
+      while (g_hash_table_iter_next (&iter, NULL, &value))
+        {
+          SpotifyGtkLocalTrack *track = value;
+          if (!path_in_directory (track->path, dir_path))
+            continue;
+          g_hash_table_iter_steal (&iter);
+          if (track->inode)
+            {
+              g_autofree gchar *identity = g_strdup_printf (
+                  "%" G_GUINT64_FORMAT ":%" G_GUINT64_FORMAT, track->device_id,
+                  track->inode);
+              g_hash_table_remove (by_identity, identity);
+            }
+          g_ptr_array_add (s->tracks, track);
+          g_hash_table_insert (s->by_track, track->display->uri, track);
+          if (track->art_path && track->display->cover_id)
+            g_hash_table_replace (s->art_paths,
+                                  g_strdup (track->display->cover_id),
+                                  g_strdup (track->art_path));
+        }
+      return;
     }
+  while (!g_cancellable_is_cancelled (cancel)
+         && s->tracks->len + queue->outstanding < LOCAL_MAX_FILES)
+    {
+      g_autoptr (GFileInfo) info
+          = g_file_enumerator_next_file (e, cancel, NULL);
+      if (!info)
+        break;
+      const gchar *name = g_file_info_get_name (info);
+      if (!name || name[0] == '.')
+        continue;
+      GFileType type = g_file_info_get_file_type (info);
+      if (type != G_FILE_TYPE_DIRECTORY
+          && (type != G_FILE_TYPE_REGULAR || !supported_name (name)))
+        continue;
+      g_autoptr (GFile) child = g_file_get_child (directory, name);
+      if (type == G_FILE_TYPE_DIRECTORY)
+        {
+          scan_directory (s, child, depth + 1, cached, by_identity, art_dirs,
+                          queue, cancel);
+          continue;
+        }
 #if HAVE_LOCAL_AV
     g_autofree gchar *path = g_file_get_path (child);
     guint64 size = g_file_info_get_size (info);
@@ -664,31 +842,76 @@ scan_directory (SpotifyGtkLocalSnapshot *s, GFile *directory, guint depth,
         track->device_id == device_id && track->inode == inode &&
         cached_art_matches (track) &&
         (!art_dirs || !g_hash_table_contains (art_dirs, dir_path))) {
-      g_hash_table_steal (cached, path);
-      g_hash_table_remove (by_identity, identity);
-      if (track->art_path && track->display->cover_id)
-        g_hash_table_replace (s->art_paths,
-          g_strdup (track->display->cover_id), g_strdup (track->art_path));
+        queue->reused++;
+        g_hash_table_steal (cached, path);
+        g_hash_table_remove (by_identity, identity);
+        if (track->art_path && track->display->cover_id)
+          g_hash_table_replace (s->art_paths,
+                                g_strdup (track->display->cover_id),
+                                g_strdup (track->art_path));
     } else {
       SpotifyGtkLocalTrack *moved = g_hash_table_lookup (by_identity, identity);
       if (moved && g_strcmp0 (moved->path, path) != 0 &&
           g_file_test (moved->path, G_FILE_TEST_EXISTS))
         moved = NULL; /* hard link or duplicate, not a rename */
-      track = probe_track (s, path, size, mtime);
-      if (track && moved) {
-        g_free (track->display->uri);
-        track->display->uri = g_strdup (moved->display->uri);
-        g_hash_table_steal (cached, moved->path);
-        g_hash_table_remove (by_identity, identity);
-        local_track_free (moved);
-      }
+      if (moved && g_strcmp0 (moved->path, path) != 0
+          && moved->file_size == size && moved->mtime_us == mtime
+          && cached_art_matches (moved)
+          && rename_metadata_reusable (moved, dir_path)
+          && (!art_dirs || !g_hash_table_contains (art_dirs, dir_path)))
+        {
+          g_hash_table_steal (cached, moved->path);
+          g_hash_table_remove (by_identity, identity);
+          g_free (moved->path);
+          moved->path = g_strdup (path);
+          track = moved;
+          queue->reused++;
+          if (track->art_path && track->display->cover_id)
+            g_hash_table_replace (s->art_paths,
+                                  g_strdup (track->display->cover_id),
+                                  g_strdup (track->art_path));
+        }
+      else
+        {
+          if (queue->outstanding >= 8)
+            collect_probe (queue, s);
+          ProbeJob *job = g_new0 (ProbeJob, 1);
+          job->snapshot = snapshot_new ();
+          job->path = g_strdup (path);
+          job->size = size;
+          job->mtime = mtime;
+          job->cancel = g_object_ref (cancel);
+          job->profile = queue->profile;
+          queue->outstanding++;
+          queue->probes++;
+          g_thread_pool_push (queue->pool, job, NULL);
+          track = NULL;
+        }
     }
+    if (g_get_monotonic_time () - queue->last_progress > 100000)
+      {
+        queue->last_progress = g_get_monotonic_time ();
+        ScanProgress *progress = g_new0 (ScanProgress, 1);
+        g_weak_ref_init (&progress->catalog,
+                         g_task_get_source_object (queue->task));
+        progress->generation = queue->generation;
+        progress->count = s->tracks->len;
+        GSource *update = g_idle_source_new ();
+        g_source_set_callback (update, publish_scan_progress, progress, NULL);
+        g_source_attach (update, g_task_get_context (queue->task));
+        g_source_unref (update);
+      }
     if (track) {
-      g_ptr_array_add (s->tracks, track);
-      g_hash_table_insert (s->by_track, track->display->uri, track);
+        if (g_hash_table_contains (s->by_track, track->display->uri))
+          local_track_free (track);
+        else
+          {
+            g_ptr_array_add (s->tracks, track);
+            g_hash_table_insert (s->by_track, track->display->uri, track);
+          }
     }
 #endif
-  }
+    }
   g_file_enumerator_close (e, cancel, NULL);
 }
 
@@ -803,8 +1026,16 @@ scan_worker (GTask *task, gpointer source, gpointer task_data,
              GCancellable *cancel)
 {
   ScanRequest *request = task_data;
+  gboolean profile = g_getenv ("SPOTIFY_LOCAL_SCAN_STATS") != NULL;
+  gint64 scan_started = profile ? g_get_monotonic_time () : 0;
+  ProbeQueue queue = { .task = task, .generation = request->generation, .profile = profile };
+  queue.completed = g_async_queue_new ();
+  queue.pool
+      = g_thread_pool_new (probe_worker, queue.completed, 4, FALSE, NULL);
   SpotifyGtkLocalSnapshot *s = snapshot_new ();
 #if !HAVE_LOCAL_AV
+  g_thread_pool_free (queue.pool, FALSE, TRUE);
+  g_async_queue_unref (queue.completed);
   g_task_return_pointer (task, s,
                          (GDestroyNotify) spotifygtk_local_snapshot_unref);
   (void) source; (void) cancel;
@@ -814,6 +1045,7 @@ scan_worker (GTask *task, gpointer source, gpointer task_data,
     ? load_index ()
     : g_hash_table_new_full (g_str_hash, g_str_equal, NULL,
                              local_track_free);
+  gint64 index_loaded = profile ? g_get_monotonic_time () : 0;
   g_autoptr(GHashTable) by_identity = g_hash_table_new_full (
     g_str_hash, g_str_equal, g_free, NULL);
   GHashTableIter identity_iter;
@@ -865,7 +1097,8 @@ scan_worker (GTask *task, gpointer source, gpointer task_data,
       }
       if (covered) continue;
       g_autoptr(GFile) dir = g_file_new_for_path (path);
-      scan_directory (s, dir, 0, cached, by_identity, request->art_dirs, cancel);
+      scan_directory (s, dir, 0, cached, by_identity, request->art_dirs,
+                      &queue, cancel);
     }
   } else {
     for (guint i = 0; i < request->roots->len &&
@@ -879,9 +1112,14 @@ scan_worker (GTask *task, gpointer source, gpointer task_data,
       }
       if (nested) continue;
       g_autoptr(GFile) root = g_file_new_for_path (path);
-      scan_directory (s, root, 0, cached, by_identity, NULL, cancel);
+      scan_directory (s, root, 0, cached, by_identity, NULL, &queue, cancel);
     }
   }
+  while (queue.outstanding)
+    collect_probe (&queue, s);
+  g_thread_pool_free (queue.pool, FALSE, TRUE);
+  g_async_queue_unref (queue.completed);
+  gint64 enumerated = profile ? g_get_monotonic_time () : 0;
   if (g_cancellable_is_cancelled (cancel)) {
     spotifygtk_local_snapshot_unref (s);
     g_task_return_new_error (task, G_IO_ERROR, G_IO_ERROR_CANCELLED,
@@ -889,8 +1127,15 @@ scan_worker (GTask *task, gpointer source, gpointer task_data,
     return;
   }
   group_albums (s);
+  gint64 grouped = profile ? g_get_monotonic_time () : 0;
   if (!g_cancellable_is_cancelled (cancel) && request->roots->len > 0)
     save_index (s);
+  if (profile)
+    g_message ("local-index: tracks=%u reused=%u probed=%u load=%.3fms enumeration-and-cache=%.3fms worker-wait=%.3fms metadata-worker-sum=%.3fms artwork-worker-sum=%.3fms grouping=%.3fms persist=%.3fms total=%.3fms",
+      s->tracks->len, queue.reused, queue.probes, (index_loaded-scan_started)/1000.0,
+      (enumerated-index_loaded-queue.wait_us)/1000.0, queue.wait_us/1000.0,
+      queue.metadata_us/1000.0, queue.art_us/1000.0, (grouped-enumerated)/1000.0,
+      (g_get_monotonic_time()-grouped)/1000.0, (g_get_monotonic_time()-scan_started)/1000.0);
   g_task_return_pointer (task, s,
                          (GDestroyNotify) spotifygtk_local_snapshot_unref);
   (void) source;
@@ -1016,7 +1261,15 @@ on_scan_done (GObject *source, GAsyncResult *result, gpointer data)
     return;
   }
   self->scan_active = FALSE;
+  g_signal_emit (self, progress_signal, 0, next ? next->tracks->len : 0, TRUE);
   g_clear_object (&self->scan_cancel);
+  if (self->full_scan_pending)
+    {
+      self->full_scan_pending = FALSE;
+      spotifygtk_local_snapshot_unref (next);
+      start_scan (self, FALSE);
+      return;
+    }
   if (!next) {
     if (g_hash_table_size (self->dirty_dirs) > 0 && !self->rescan_id)
       self->rescan_id = g_timeout_add (750, schedule_rescan, self);
@@ -1039,8 +1292,16 @@ start_scan (SpotifyGtkLocalCatalog *self, gboolean incremental)
   g_return_if_fail (SPOTIFYGTK_IS_LOCAL_CATALOG (self));
   if (incremental && g_hash_table_size (self->dirty_dirs) == 0)
     return;
-  if (incremental && self->scan_active)
-    return; /* keep dirty paths for the next batch */
+  if (self->scan_active)
+    {
+      if (!incremental)
+        {
+          self->full_scan_pending = TRUE;
+          if (self->scan_cancel)
+            g_cancellable_cancel (self->scan_cancel);
+        }
+      return;
+    }
   if (self->scan_cancel) g_cancellable_cancel (self->scan_cancel);
   g_clear_object (&self->scan_cancel);
   self->scan_cancel = g_cancellable_new ();
@@ -1122,6 +1383,9 @@ static void
 spotifygtk_local_catalog_class_init (SpotifyGtkLocalCatalogClass *klass)
 {
   G_OBJECT_CLASS (klass)->dispose = catalog_dispose;
+  progress_signal = g_signal_new ("scan-progress", G_TYPE_FROM_CLASS (klass),
+                                  G_SIGNAL_RUN_LAST, 0, NULL, NULL, NULL,
+                                  G_TYPE_NONE, 2, G_TYPE_UINT, G_TYPE_BOOLEAN);
   changed_signal = g_signal_new ("changed", G_TYPE_FROM_CLASS (klass),
     G_SIGNAL_RUN_LAST, 0, NULL, NULL, NULL, G_TYPE_NONE, 0);
 }
@@ -1139,12 +1403,82 @@ spotifygtk_local_catalog_init (SpotifyGtkLocalCatalog *self)
                            self, G_CONNECT_SWAPPED);
 }
 
+static void
+cached_snapshot_worker (GTask *task, gpointer source, gpointer data,
+                        GCancellable *cancel)
+{
+  SpotifyGtkLocalSnapshot *snapshot = snapshot_new ();
+  g_autoptr (GHashTable) cached = load_index ();
+  GHashTableIter iter;
+  gpointer value;
+  g_hash_table_iter_init (&iter, cached);
+  while (g_hash_table_iter_next (&iter, NULL, &value))
+    {
+      SpotifyGtkLocalTrack *track = value;
+      if (!path_in_any_directory (track->path, data))
+        continue;
+      g_hash_table_iter_steal (&iter);
+      g_ptr_array_add (snapshot->tracks, track);
+      g_hash_table_insert (snapshot->by_track, track->display->uri, track);
+      if (track->art_path && track->display->cover_id)
+        g_hash_table_replace (snapshot->art_paths,
+                              g_strdup (track->display->cover_id),
+                              g_strdup (track->art_path));
+    }
+  group_albums (snapshot);
+  g_task_return_pointer (task, snapshot,
+                         (GDestroyNotify)spotifygtk_local_snapshot_unref);
+  (void)source;
+  (void)cancel;
+}
+
+static void
+cached_snapshot_ready (GObject *source, GAsyncResult *result, gpointer data)
+{
+  SpotifyGtkLocalCatalog *self = SPOTIFYGTK_LOCAL_CATALOG (source);
+  SpotifyGtkLocalSnapshot *snapshot
+      = g_task_propagate_pointer (G_TASK (result), NULL);
+  if (self->generation != 0)
+    {
+      spotifygtk_local_snapshot_unref (snapshot);
+      return;
+    }
+  g_mutex_lock (&snapshot_lock);
+  SpotifyGtkLocalSnapshot *old = self->snapshot;
+  self->snapshot = snapshot;
+  g_mutex_unlock (&snapshot_lock);
+  spotifygtk_local_snapshot_unref (old);
+  if (snapshot->tracks->len)
+    g_signal_emit (self, changed_signal, 0);
+  start_scan (self, FALSE);
+  (void)data;
+}
+
 SpotifyGtkLocalCatalog *
 spotifygtk_local_catalog_get_default (void)
 {
   if (!global_catalog) {
     global_catalog = g_object_new (SPOTIFYGTK_TYPE_LOCAL_CATALOG, NULL);
-    spotifygtk_local_catalog_refresh (global_catalog);
+    GPtrArray *roots = g_ptr_array_new_with_free_func (g_free);
+    SpotifyGtkSettings *settings = spotifygtk_settings_get_default ();
+    const GPtrArray *configured
+        = spotifygtk_settings_get_local_directories (settings);
+    for (guint i = 0; spotifygtk_settings_get_local_files_enabled (settings)
+                      && configured && i < configured->len;
+         i++)
+      g_ptr_array_add (roots, g_strdup (configured->pdata[i]));
+    GTask *task
+        = g_task_new (global_catalog, NULL, cached_snapshot_ready, NULL);
+    g_task_set_task_data (task, roots, (GDestroyNotify)g_ptr_array_unref);
+    g_task_run_in_thread (task, cached_snapshot_worker);
+    g_object_unref (task);
   }
   return global_catalog;
+}
+
+void
+spotifygtk_local_catalog_cancel (SpotifyGtkLocalCatalog *self)
+{
+  if (self->scan_cancel)
+    g_cancellable_cancel (self->scan_cancel);
 }
