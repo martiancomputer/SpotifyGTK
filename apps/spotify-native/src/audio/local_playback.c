@@ -100,6 +100,11 @@ spotifygtk_local_playback_run (const gchar *path, GCancellable *cancel,
   frame = av_frame_alloc ();
   if (!packet || !frame) goto done;
 
+  spotifygtk_native_engine_control_set_source_info (
+      control, avcodec_get_name (decoder->codec_id), decoder->bit_rate,
+      decoder->sample_rate,
+      decoder->bits_per_raw_sample > 0 ? decoder->bits_per_raw_sample
+                                       : decoder->bits_per_coded_sample);
   seq = spotifygtk_audio_sink_begin_track (sink, control, cancel);
   spotifygtk_native_engine_control_set_sink_seq (control, seq);
   if (!seq) goto done;

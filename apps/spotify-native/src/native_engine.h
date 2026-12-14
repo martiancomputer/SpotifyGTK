@@ -2,6 +2,8 @@
 
 #include <gio/gio.h>
 
+#include "audio/options.h"
+
 G_BEGIN_DECLS
 
 typedef enum {
@@ -28,6 +30,23 @@ void spotifygtk_native_engine_control_free (SpotifyNativeEngineControl *control)
 void spotifygtk_native_engine_control_pause (SpotifyNativeEngineControl *control);
 void spotifygtk_native_engine_control_resume (SpotifyNativeEngineControl *control);
 gboolean spotifygtk_native_engine_control_is_paused (SpotifyNativeEngineControl *control);
+
+typedef struct
+{
+  gchar codec[32];
+  gint bitrate, sample_rate, source_bits;
+  gboolean normalization_available;
+} SpotifyAudioSourceInfo;
+void spotifygtk_native_engine_control_set_source_info (
+    SpotifyNativeEngineControl *control, const gchar *codec, gint bitrate,
+    gint rate, gint bits);
+void spotifygtk_native_engine_control_get_source_info (
+    SpotifyNativeEngineControl *control, SpotifyAudioSourceInfo *info);
+
+void spotifygtk_native_engine_control_set_audio_options (
+    SpotifyNativeEngineControl *control, const SpotifyAudioOptions *options);
+void spotifygtk_native_engine_control_get_audio_options (
+    SpotifyNativeEngineControl *control, SpotifyAudioOptions *options);
 
 /* Output gain, 0.0 to 1.0. Safe to call from any thread and before the
  * output device exists: the value is stored and applied by the audio worker
@@ -87,6 +106,8 @@ void   spotifygtk_native_engine_control_report_position (SpotifyNativeEngineCont
                                                          guint64 played_frames,
                                                          gint    sample_rate);
 gint64 spotifygtk_native_engine_control_get_position_ms (SpotifyNativeEngineControl *control);
+
+void spotifygtk_native_engine_control_discard_buffered (SpotifyNativeEngineControl *control);
 
 /* End of PCM already accepted by the sink, distinct from the audible cursor.
  * A replacement stream must start here so retained queued audio is neither

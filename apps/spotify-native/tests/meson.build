@@ -290,6 +290,7 @@ if get_option('tests')
   recovery_vorbisenc = dependency('vorbisenc', required: false)
   test_streaming_auth = executable('test-streaming-auth',
     'test_streaming_auth.c',
+    '../src/ui/settings.c', '../src/ui/local_catalog.c',
     spotify_proto_sources, audio_engine_sources, runtime_sources,
     include_directories: [config_inc, include_directories('../src')],
     dependencies: all_deps + (recovery_vorbisenc.found() ? [recovery_vorbisenc] : []),
@@ -325,15 +326,23 @@ if get_option('tests')
   )
   test('collection-sync', test_collection_sync)
 
-endif
-
-if get_option('tests')
   test_filter_rules = executable('test-filter-rules',
     'test_filter_rules.c', '../src/ui/filter_rules.c',
     include_directories: [config_inc, include_directories('../src')],
     dependencies: [glib_dep, gio_dep, json_glib_dep],
   )
   test('filter-rules', test_filter_rules, timeout: 30)
+
+  if host_machine.system() == 'linux'
+    test_crossfade = executable('test-crossfade',
+      'test_crossfade.c', '../src/audio/resampler.c',
+      include_directories: [config_inc, include_directories('../src')],
+      c_args: ['-ffunction-sections', '-Wno-unused-parameter'],
+      link_args: ['-Wl,--gc-sections'],
+      dependencies: [glib_dep, gio_dep, m_dep],
+    )
+    test('crossfade', test_crossfade)
+  endif
 
   if enable_gui and gtk4_dep.found()
     test_content_filter = executable('test-content-filter',

@@ -14,6 +14,8 @@
 
 #pragma once
 
+#include "audio/options.h"
+#include "search_relevance.h"
 #include <glib-object.h>
 
 G_BEGIN_DECLS
@@ -171,6 +173,11 @@ guint spotifygtk_settings_get_volume (SpotifyGtkSettings *self);
 void spotifygtk_settings_set_volume (SpotifyGtkSettings *self, guint percent);
 void spotifygtk_settings_flush (SpotifyGtkSettings *self);
 
+SpotifyGtkSearchMode
+spotifygtk_settings_get_search_mode (SpotifyGtkSettings *self);
+void spotifygtk_settings_set_search_mode (SpotifyGtkSettings *self,
+                                          SpotifyGtkSearchMode mode);
+
 gboolean spotifygtk_settings_get_aggressive_filtering (SpotifyGtkSettings *self);
 void     spotifygtk_settings_set_aggressive_filtering (SpotifyGtkSettings *self,
                                                        gboolean enabled);
@@ -230,6 +237,18 @@ void           spotifygtk_settings_set_eq_band    (SpotifyGtkSettings *self,
 void           spotifygtk_settings_set_eq_enabled (SpotifyGtkSettings *self,
                                                    gboolean enabled);
 void           spotifygtk_settings_reset_eq       (SpotifyGtkSettings *self);
+
+const gchar *spotifygtk_settings_get_output_device (SpotifyGtkSettings *self);
+gboolean spotifygtk_settings_get_output_fallback (SpotifyGtkSettings *self);
+void spotifygtk_settings_set_output_device (SpotifyGtkSettings *self,
+                                            const gchar *id,
+                                            gboolean fallback);
+
+const SpotifyAudioOptions *
+spotifygtk_settings_get_audio_options (SpotifyGtkSettings *self);
+void
+spotifygtk_settings_set_audio_options (SpotifyGtkSettings *self,
+                                       const SpotifyAudioOptions *options);
 
 /* Signal: changed () — emitted after any setter, once the value is stored. */
 

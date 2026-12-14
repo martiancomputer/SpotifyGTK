@@ -19,37 +19,40 @@
  * └────────────────────────────────────────────────────────────────┘
  */
 
-#include "config.h"
-#include "track_item.h"
-#include "track_row.h"
 #include "window.h"
-#include "cover_loader.h"
-#include "sidebar.h"
-#include "playback_bar.h"
-#include "../spotify/connect_options.h"
-#include "page_stack.h"
-#include "now_playing_panel.h"
+#include "../audio/output.h"
 #include "../audio/sink.h"
-#include "home_page.h"
-#include "search_page.h"
-#include "liked_songs_page.h"
-#include "library_page.h"
-#include "local_catalog.h"
-#include "local_favorites.h"
+#include "../spotify/connect_options.h"
+#include "artist_page.h"
+#include "collection_sync.h"
+#include "config.h"
+#include "content_filter.h"
+#include "context_menu.h"
+#include "context_page.h"
+#include "cover_loader.h"
 #include "device_playlists.h"
-#include "playlist_create_dialog.h"
 #include "dialog_host.h"
 #include "frame_policy.h"
-#include "presentation_view.h"
+#include "home_page.h"
+#include "library_page.h"
+#include "liked_songs_page.h"
+#include "local_catalog.h"
+#include "local_favorites.h"
+#include "now_playing_panel.h"
+#include "page_stack.h"
+#include "playback_bar.h"
+#include "playlist_create_dialog.h"
 #include "presentation_policy.h"
-#include "shortcuts.h"
-#include "settings_page.h"
-#include "spotify/native_auth.h"
+#include "presentation_view.h"
+#include "search_page.h"
 #include "settings.h"
-#include "context_page.h"
-#include "context_menu.h"
-#include "artist_page.h"
+#include "settings_page.h"
+#include "shortcuts.h"
+#include "sidebar.h"
+#include "spotify/native_auth.h"
+#include "track_item.h"
 #include "track_list.h"
+#include "track_row.h"
 
 #include "../player_service.h"
 #include "../native_engine.h"
@@ -177,9 +180,7 @@ struct _SpotifyGtkNativeWindow {
    * server never heard -- which is what "it updated here but not on the web
    * player" was. Replayed when the session comes back.
    */
-  GPtrArray *pending_likes;
-  GPtrArray *pending_library_writes;
-  guint      library_write_retry_id;
+  SpotifyGtkCollectionSync *collection_sync;
   SpotifyGtkAlbumGrid *playlists_grid;   /* cards for the rootlist */
   guint playlists_generation;            /* stale in-flight card lookups */
   GHashTable *playlist_card_requests;      /* URI -> borrowed outstanding lookup */
@@ -304,7 +305,6 @@ static void show_sign_in_banner (SpotifyGtkNativeWindow *self, const gchar *mess
 static void navigate_to_page (SpotifyGtkNativeWindow *self, const gchar *page_name);
 static void spotifygtk_native_window_reload_liked (SpotifyGtkNativeWindow *self);
 static void navigate_raw (SpotifyGtkNativeWindow *self, const gchar *page_name);
-static void flush_pending_library_writes (SpotifyGtkNativeWindow *self);
 
 #ifdef SPOTIFYGTK_VERBOSE
 #ifdef __linux__
@@ -876,6 +876,32 @@ expanded_radio_finish (GTask *task)
 {
   ExpandedRadio *radio = g_task_get_task_data (task);
   GPtrArray *tracks = g_steal_pointer (&radio->tracks);
+  if (tracks->len > 1)
+    {
+      g_autoptr (GPtrArray) tail = g_ptr_array_new ();
+      for (guint i = 1; i < tracks->len; i++)
+        g_ptr_array_add (tail, tracks->pdata[i]);
+      g_autoptr (GPtrArray) allowed = spotifygtk_content_filter_tracks (
+          spotifygtk_content_filter_get_default (), tail,
+          SPOTIFYGTK_FILTER_QUEUE, FALSE, NULL);
+      GPtrArray *ordered = g_ptr_array_new_with_free_func (
+          (GDestroyNotify)spotifygtk_native_track_free);
+      g_ptr_array_add (ordered, tracks->pdata[0]);
+      g_autoptr (GHashTable) keep
+          = g_hash_table_new (g_direct_hash, g_direct_equal);
+      g_hash_table_add (keep, tracks->pdata[0]);
+      for (guint i = 0; i < allowed->len; i++)
+        {
+          g_ptr_array_add (ordered, allowed->pdata[i]);
+          g_hash_table_add (keep, allowed->pdata[i]);
+        }
+      for (guint i = 0; i < tracks->len; i++)
+        if (!g_hash_table_contains (keep, tracks->pdata[i]))
+          spotifygtk_native_track_free (tracks->pdata[i]);
+      g_ptr_array_set_free_func (tracks, NULL);
+      g_ptr_array_unref (tracks);
+      tracks = ordered;
+    }
   g_task_return_pointer (task, tracks, (GDestroyNotify) g_ptr_array_unref);
   g_object_unref (task);
 }
@@ -1818,7 +1844,9 @@ on_list_track_activated (SpotifyGtkTrackList *list, gpointer track_ptr, gpointer
   smart_saved_queue_clear (self);
 
   g_clear_pointer (&self->play_context, g_ptr_array_unref);
-  self->play_context = spotifygtk_track_list_snapshot (list);
+  gint selected_index;
+  self->play_context = spotifygtk_track_list_snapshot_for_track (
+      list, track, &selected_index);
   g_clear_pointer (&self->play_context_uri, g_free);
   const gchar *playlist_uri = spotifygtk_track_list_get_playlist_uri (list);
   if (playlist_uri) {
@@ -1833,9 +1861,7 @@ on_list_track_activated (SpotifyGtkTrackList *list, gpointer track_ptr, gpointer
   self->smart_shuffle = FALSE;
   self->server_order = FALSE;
   rebuild_order (self, -1);
-  self->context_index = -1;
-
-  self->context_index = spotifygtk_track_list_track_index (list, track);
+  self->context_index = selected_index;
 
   if (self->context_index >= 0)
     play_context_at (self, self->context_index, FALSE);
@@ -1968,54 +1994,82 @@ static void on_album_rename (SpotifyGtkAlbumGrid *grid, const gchar *uri,
                              const gchar *name, const gchar *cover_id,
                              gpointer user_data);
 
-
-typedef struct {
-  gchar   *uri;
-  gboolean liked;
-} PendingLike;
-
-static void
-pending_like_free (gpointer data)
+static gboolean
+collection_sync_send (const gchar *account, const gchar *set, const gchar *uri,
+                      gboolean desired, SpotifyCollectionSyncDone callback,
+                      gpointer callback_data, gpointer data)
 {
-  PendingLike *p = data;
-  g_free (p->uri);
-  g_free (p);
+  SpotifyGtkNativeWindow *self = data;
+  SpotifyMercury *m = spotifygtk_native_session_get_mercury (self->session);
+  g_autofree gchar *current
+      = spotifygtk_native_session_dup_username (self->session);
+  if (!m || g_strcmp0 (account, current))
+    return FALSE;
+  const gchar *uris[] = { uri };
+  note_local_write (self);
+  spotifygtk_collection_v2_write (m, account, set, uris, 1, !desired, callback,
+                                  callback_data);
+  return TRUE;
 }
 
-/*
- * Replay likes made while the connection was down. Called when the session
- * reaches READY, which is the first moment a write can succeed.
- *
- * Runs before the reconnect's own reload of the liked set, so the writes are
- * on the wire before the read that races them. That read can still land first
- * and show pre-write state, which is why this deliberately does not stamp
- * last_local_write_us: the grace window exists to suppress re-reads caused by
- * our own writes during normal use, but here a re-read is exactly what
- * resolves the race. The change event these writes provoke is left free to
- * trigger one, and the set settles a couple of seconds later.
- */
+static void
+collection_sync_settled (SpotifyGtkCollectionSync *sync, const gchar *set,
+                         const gchar *uri, gboolean desired, gboolean success,
+                         gpointer data)
+{
+  SpotifyGtkNativeWindow *self = data;
+  if (success)
+    {
+      note_local_write (self);
+      return;
+    }
+  g_warning ("A library change was rejected; restoring its confirmed state");
+  if (g_strcmp0 (set, SPOTIFYGTK_COLLECTION_SET_LIKED) == 0)
+    {
+      if (desired)
+        g_hash_table_add (self->liked_uris, g_strdup (uri));
+      else
+        g_hash_table_remove (self->liked_uris, uri);
+      set_row_liked_for_uri (self, uri, desired);
+      if (g_str_has_prefix (uri, "spotify:album:"))
+        spotifygtk_library_page_set_album_saved (self->library_page, uri,
+                                                 desired);
+      else
+        {
+          spotifygtk_liked_songs_page_invalidate (self->liked_page);
+          spotifygtk_liked_songs_page_refresh (self->liked_page);
+        }
+    }
+  else
+    {
+      if (desired)
+        g_hash_table_add (self->followed_uris, g_strdup (uri));
+      else
+        g_hash_table_remove (self->followed_uris, uri);
+      spotifygtk_library_page_set_followed_artists (
+          self->library_page, self->followed_uris, self->followed_dates);
+      const gchar *shown = spotifygtk_artist_page_get_uri (self->artist_page);
+      if (g_strcmp0 (shown, uri) == 0)
+        spotifygtk_artist_page_set_following (self->artist_page, desired);
+    }
+  (void)sync;
+}
+
+static void
+collection_authentication_required (SpotifyGtkCollectionSync *sync,
+                                     SpotifyGtkNativeWindow *self)
+{
+  spotifygtk_native_session_reconnect (self->session);
+  (void) sync;
+}
+
 static void
 flush_pending_likes (SpotifyGtkNativeWindow *self)
 {
-  if (!self->pending_likes || self->pending_likes->len == 0)
-    return;
-
-  SpotifyMercury *m = spotifygtk_native_session_get_mercury (self->session);
-  g_autofree gchar *user = m ? spotifygtk_native_session_dup_username (self->session)
-                             : NULL;
-  if (!m || !user)
-    return;
-
-  g_autoptr(GPtrArray) queued = g_steal_pointer (&self->pending_likes);
-  g_message ("replaying %u liked-songs change(s) held while offline",
-             queued->len);
-
-  for (guint i = 0; i < queued->len; i++) {
-    PendingLike *p = g_ptr_array_index (queued, i);
-    const gchar *uris[] = { p->uri };
-    spotifygtk_collection_v2_write (m, user, SPOTIFYGTK_COLLECTION_SET_LIKED,
-                                    uris, 1, !p->liked, NULL, NULL);
-  }
+  g_autofree gchar *account
+      = spotifygtk_native_session_dup_username (self->session);
+  spotifygtk_collection_sync_set_account (self->collection_sync, account);
+  spotifygtk_collection_sync_set_ready (self->collection_sync, TRUE);
 }
 
 /* ── Liked Songs state ──────────────────────────────────────────────────────
@@ -2095,6 +2149,9 @@ liked_page_to_ui (gpointer data)
                                           self->liked_building);
       GHashTable *old = self->liked_uris;
       self->liked_uris = g_steal_pointer (&self->liked_building);
+      spotifygtk_collection_sync_overlay (self->collection_sync,
+                                          SPOTIFYGTK_COLLECTION_SET_LIKED,
+                                          self->liked_uris);
       for (guint li = 0; self->track_lists && li < self->track_lists->len; li++)
         spotifygtk_track_list_set_liked_set (
           g_ptr_array_index (self->track_lists, li), self->liked_uris);
@@ -2217,8 +2274,13 @@ followed_page_to_ui (gpointer data)
     if (r->next && *r->next)
       followed_fetch_page (self, r->next);
     else if (self->library_page)
-      spotifygtk_library_page_set_followed_artists (self->library_page,
-                                                    self->followed_uris, self->followed_dates);
+      {
+        spotifygtk_collection_sync_overlay (self->collection_sync,
+                                            SPOTIFYGTK_COLLECTION_SET_ARTISTS,
+                                            self->followed_uris);
+        spotifygtk_library_page_set_followed_artists (
+            self->library_page, self->followed_uris, self->followed_dates);
+      }
   }
   g_weak_ref_clear (&r->window);
   g_ptr_array_unref (r->uris);
@@ -2319,71 +2381,6 @@ set_row_liked_for_uri (SpotifyGtkNativeWindow *self, const gchar *uri, gboolean 
  * refuses outright, and a heart that lags a click by 200ms reads as broken.
  * A refusal puts it back.
  */
-typedef struct {
-  GWeakRef                window;
-  gchar                  *uri;
-  gboolean                liked;
-  guint                   generation;
-} LikeUiCtx;
-
-static void
-like_ui_ctx_free (LikeUiCtx *ctx)
-{
-  g_weak_ref_clear (&ctx->window);
-  g_free (ctx->uri);
-  g_free (ctx);
-}
-
-static gboolean
-like_result_to_ui (gpointer data)
-{
-  LikeUiCtx *ctx = data;
-  g_autoptr(SpotifyGtkNativeWindow) self = g_weak_ref_get (&ctx->window);
-  /*
-   * Only reached when the write failed. The heart and the set are put back by
-   * hand; the page is refetched rather than reconstructed, because a row that
-   * was removed locally cannot be restored to its old position from here --
-   * only the server knows the order.
-   */
-  if (self && ctx->generation == self->account_generation) {
-    set_row_liked_for_uri (self, ctx->uri, !ctx->liked);
-    if (ctx->liked)
-      g_hash_table_remove (self->liked_uris, ctx->uri);
-    else
-      g_hash_table_add (self->liked_uris, g_strdup (ctx->uri));
-
-    if (self->liked_page) {
-      spotifygtk_liked_songs_page_invalidate (self->liked_page);
-      spotifygtk_liked_songs_page_refresh (self->liked_page);
-    }
-  }
-  like_ui_ctx_free (ctx);
-  return G_SOURCE_REMOVE;
-}
-
-static void
-on_like_write_done (gboolean ok, guint16 status, gpointer user_data)
-{
-  LikeUiCtx *ctx = user_data;
-  SPOTIFYGTK_DEBUG ("like: write returned ok=%d status=%u for %s",
-                    ok, status, ctx->uri);
-  if (ok) {
-    /*
-     * Nothing to do. The row, the heart and the liked set were all updated
-     * when the action was taken, and this only confirms it.
-     *
-     * This used to invalidate the page, which looked harmless and was not: an
-     * invalidate drops the session's cached listing, so the next visit to
-     * Liked Songs refetched several thousand tracks and their art to learn
-     * something already known. One like made the page slow to open again.
-     */
-    like_ui_ctx_free (ctx);
-    return;
-  }
-  g_warning ("collection write refused (status %u); reverting", status);
-  g_idle_add (like_result_to_ui, ctx);   /* back to the main loop to touch widgets */
-}
-
 static void
 list_set_liked (SpotifyGtkNativeWindow *self, gpointer track_ptr, gboolean liked)
 {
@@ -2397,6 +2394,14 @@ list_set_liked (SpotifyGtkNativeWindow *self, gpointer track_ptr, gboolean liked
     return;
   if (!local && !g_str_has_prefix (track->uri, "spotify:track:"))
     return;
+
+  if (!local && !spotifygtk_collection_sync_set (self->collection_sync,
+      SPOTIFYGTK_COLLECTION_SET_LIKED, track->uri, liked,
+      g_hash_table_contains (self->liked_uris, track->uri))) {
+    set_row_liked_for_uri (self, track->uri, g_hash_table_contains (self->liked_uris, track->uri));
+    show_sign_in_banner (self, "This change could not be queued. Connect to Spotify and try again.");
+    return;
+  }
 
   set_row_liked_for_uri (self, track->uri, liked);
   if (liked)
@@ -2432,56 +2437,7 @@ list_set_liked (SpotifyGtkNativeWindow *self, gpointer track_ptr, gboolean liked
       spotifygtk_liked_songs_page_remove_track (self->liked_page, track->uri);
   }
 
-  /* Local favorites are complete here: no pending Mercury write, no Spotify
-   * collection refresh, and no AP requirement. */
-  if (local)
-    return;
 
-  LikeUiCtx *ctx = g_new0 (LikeUiCtx, 1);
-  g_weak_ref_init (&ctx->window, self);
-  ctx->uri    = g_strdup (track->uri);
-  ctx->liked  = liked;
-  ctx->generation = self->account_generation;
-
-  /*
-   * Written on the session's Mercury rather than the engine's. The engine only
-   * has one while a track is running, which would have made liking depend on
-   * having played something first; the session's exists from sign-in.
-   */
-  SpotifyMercury *m = spotifygtk_native_session_get_mercury (self->session);
-  g_autofree gchar *user = m ? spotifygtk_native_session_dup_username (self->session)
-                             : NULL;
-  if (!m || !user) {
-    /*
-     * Almost always a dropped AP connection rather than a genuine signed-out
-     * state; get_mercury() kicks a reconnect when it sees one.
-     *
-     * Held rather than discarded. The optimistic update has already happened,
-     * so throwing the click away leaves the UI showing a change the server was
-     * never told about -- and the user has no way to know. It is replayed once
-     * the session is back.
-     */
-    PendingLike *p = g_new0 (PendingLike, 1);
-    p->uri   = g_strdup (track->uri);
-    p->liked = liked;
-    if (!self->pending_likes)
-      self->pending_likes = g_ptr_array_new_with_free_func (pending_like_free);
-    g_ptr_array_add (self->pending_likes, p);
-
-    g_warning ("no live connection; holding %s of %s until the session is back",
-               liked ? "add" : "remove", track->uri);
-    SPOTIFYGTK_DEBUG ("like: queued (%u pending)", self->pending_likes->len);
-    like_ui_ctx_free (ctx);
-    return;
-  }
-
-  SPOTIFYGTK_DEBUG ("like: %s %s (set now %u)", liked ? "add" : "remove",
-                    track->uri, g_hash_table_size (self->liked_uris));
-  note_local_write (self);
-
-  const gchar *uris[] = { track->uri };
-  spotifygtk_collection_v2_write (m, user, SPOTIFYGTK_COLLECTION_SET_LIKED,
-                                  uris, 1, !liked, on_like_write_done, ctx);
 }
 
 
@@ -4107,164 +4063,6 @@ static void context_refresh_action (SpotifyGtkNativeWindow *self,
                                     const gchar            *uri,
                                     const gchar            *kind);
 
-typedef enum {
-  LIBRARY_WRITE_ALBUM,
-  LIBRARY_WRITE_ARTIST
-} LibraryWriteKind;
-
-typedef struct {
-  GWeakRef         win;
-  gchar           *what;
-  gchar           *uri;
-  const gchar     *set;
-  LibraryWriteKind kind;
-  gboolean         is_removed;
-  guint            attempts;
-} LibraryWriteOp;
-
-static void
-library_write_op_free (gpointer data)
-{
-  LibraryWriteOp *op = data;
-  g_weak_ref_clear (&op->win);
-  g_free (op->what);
-  g_free (op->uri);
-  g_free (op);
-}
-
-static gboolean issue_library_write (SpotifyGtkNativeWindow *self,
-                                     LibraryWriteOp         *op);
-
-static gboolean
-retry_library_writes (gpointer user_data)
-{
-  SpotifyGtkNativeWindow *self = user_data;
-  if (!self->pending_library_writes ||
-      self->pending_library_writes->len == 0) {
-    self->library_write_retry_id = 0;
-    return G_SOURCE_REMOVE;
-  }
-
-  if (spotifygtk_native_session_get_state (self->session) ==
-      SPOTIFYGTK_SESSION_READY)
-    flush_pending_library_writes (self);
-
-  if (!self->pending_library_writes ||
-      self->pending_library_writes->len == 0) {
-    self->library_write_retry_id = 0;
-    return G_SOURCE_REMOVE;
-  }
-  return G_SOURCE_CONTINUE;
-}
-
-static void
-queue_library_write (SpotifyGtkNativeWindow *self, LibraryWriteOp *op)
-{
-  if (!self->pending_library_writes)
-    self->pending_library_writes =
-      g_ptr_array_new_with_free_func (library_write_op_free);
-  g_ptr_array_add (self->pending_library_writes, op);
-  if (!self->library_write_retry_id)
-    self->library_write_retry_id = g_timeout_add (250, retry_library_writes, self);
-}
-
-static void
-on_library_write_done (gboolean ok, guint16 status, gpointer user_data)
-{
-  LibraryWriteOp *op = user_data;
-  g_autoptr(SpotifyGtkNativeWindow) self = g_weak_ref_get (&op->win);
-
-  if (!ok && self && (status == 0 || status == 408) && op->attempts < 3) {
-    g_warning ("library: %s interrupted (status %u); retrying after reconnect",
-               op->what, status);
-    queue_library_write (self, op);
-    return;
-  }
-
-  if (!ok) {
-    g_warning ("library: %s failed after %u attempt(s) (status %u)",
-               op->what, op->attempts, status);
-    if (self) {
-      gboolean desired = !op->is_removed;
-      if (op->kind == LIBRARY_WRITE_ALBUM &&
-          album_is_saved (self, op->uri) == desired) {
-        if (op->is_removed)
-          g_hash_table_add (self->liked_uris, g_strdup (op->uri));
-        else
-          g_hash_table_remove (self->liked_uris, op->uri);
-        context_refresh_action (self, op->uri, "album");
-      } else if (op->kind == LIBRARY_WRITE_ARTIST &&
-                 artist_is_followed (self, op->uri) == desired) {
-        if (op->is_removed)
-          g_hash_table_add (self->followed_uris, g_strdup (op->uri));
-        else
-          g_hash_table_remove (self->followed_uris, op->uri);
-        spotifygtk_library_page_set_followed_artists (self->library_page,
-                                                      self->followed_uris, self->followed_dates);
-        spotifygtk_artist_page_set_following (self->artist_page,
-                                              op->is_removed);
-      }
-    }
-  } else if (self) {
-    note_local_write (self);
-    if (op->kind == LIBRARY_WRITE_ALBUM &&
-        album_is_saved (self, op->uri) == !op->is_removed)
-      spotifygtk_library_page_set_album_saved (self->library_page, op->uri,
-                                               !op->is_removed);
-  }
-
-  library_write_op_free (op);
-}
-
-static LibraryWriteOp *
-library_write_op (SpotifyGtkNativeWindow *self, const gchar *what,
-                  const gchar *uri, const gchar *set,
-                  LibraryWriteKind kind, gboolean is_removed)
-{
-  LibraryWriteOp *op = g_new0 (LibraryWriteOp, 1);
-  g_weak_ref_init (&op->win, self);
-  op->what = g_strdup (what);
-  op->uri = g_strdup (uri);
-  op->set = set;
-  op->kind = kind;
-  op->is_removed = is_removed;
-  return op;
-}
-
-static gboolean
-issue_library_write (SpotifyGtkNativeWindow *self, LibraryWriteOp *op)
-{
-  SpotifyMercury *m = spotifygtk_native_session_get_mercury (self->session);
-  g_autofree gchar *user = m
-    ? spotifygtk_native_session_dup_username (self->session) : NULL;
-  if (!m || !user)
-    return FALSE;
-
-  const gchar *uris[] = { op->uri };
-  op->attempts++;
-  spotifygtk_collection_v2_write (m, user, op->set, uris, 1, op->is_removed,
-                                  on_library_write_done, op);
-  return TRUE;
-}
-
-static void
-flush_pending_library_writes (SpotifyGtkNativeWindow *self)
-{
-  if (!self->pending_library_writes ||
-      self->pending_library_writes->len == 0)
-    return;
-
-  g_autoptr(GPtrArray) queued =
-    g_steal_pointer (&self->pending_library_writes);
-  guint count = queued->len;
-  g_message ("library: replaying %u write(s) after reconnect", count);
-  while (queued->len > 0) {
-    LibraryWriteOp *op = g_ptr_array_steal_index (queued, 0);
-    if (!issue_library_write (self, op))
-      queue_library_write (self, op);
-  }
-}
-
 static gboolean
 album_is_saved (SpotifyGtkNativeWindow *self, const gchar *uri)
 {
@@ -4405,17 +4203,16 @@ on_context_action (const gchar *uri, const gchar *kind, gpointer user_data)
 
   SpotifyMercury *m = spotifygtk_native_session_get_mercury (self->session);
   g_autofree gchar *user = spotifygtk_native_session_dup_username (self->session);
-  if (!m || !user || !uri)
-    return;
+  if (!uri) return;
 
   if (g_str_has_prefix (uri, "spotify:album:")) {
     gboolean saved = album_is_saved (self, uri);
     note_local_write (self);
-    LibraryWriteOp *op = library_write_op (
-      self, saved ? "unsave album" : "save album", uri,
-      SPOTIFYGTK_COLLECTION_SET_ALBUMS, LIBRARY_WRITE_ALBUM, saved);
-    if (!issue_library_write (self, op))
-      queue_library_write (self, op);
+    if (!spotifygtk_collection_sync_set (self->collection_sync,
+        SPOTIFYGTK_COLLECTION_SET_ALBUMS, uri, !saved, saved)) {
+      show_sign_in_banner (self, "This album change could not be queued. Connect to Spotify and try again.");
+      return;
+    }
     /* Reflected immediately; the next collection read confirms it. */
     if (saved) g_hash_table_remove (self->liked_uris, uri);
     else       g_hash_table_add (self->liked_uris, g_strdup (uri));
@@ -4424,6 +4221,7 @@ on_context_action (const gchar *uri, const gchar *kind, gpointer user_data)
     return;
   }
 
+  if (!m || !user) return;
   if (g_str_has_prefix (uri, "spotify:playlist:") &&
       self->playlist_action_owned && self->playlist_action_account == self->account_generation &&
       g_strcmp0 (uri, self->playlist_action_uri) == 0)
@@ -4443,10 +4241,7 @@ on_artist_follow_toggled (const gchar *artist_uri, gpointer user_data)
 {
   SpotifyGtkNativeWindow *self = user_data;
 
-  SpotifyMercury *m = spotifygtk_native_session_get_mercury (self->session);
-  g_autofree gchar *user = spotifygtk_native_session_dup_username (self->session);
-  if (!m || !user || !artist_uri)
-    return;
+  if (!artist_uri) return;
 
   if (!self->followed_uris)
     self->followed_uris = g_hash_table_new_full (g_str_hash, g_str_equal,
@@ -4454,11 +4249,11 @@ on_artist_follow_toggled (const gchar *artist_uri, gpointer user_data)
 
   gboolean following = artist_is_followed (self, artist_uri);
   note_local_write (self);
-  LibraryWriteOp *op = library_write_op (
-    self, following ? "unfollow artist" : "follow artist", artist_uri,
-    SPOTIFYGTK_COLLECTION_SET_ARTISTS, LIBRARY_WRITE_ARTIST, following);
-  if (!issue_library_write (self, op))
-    queue_library_write (self, op);
+  if (!spotifygtk_collection_sync_set (self->collection_sync,
+      SPOTIFYGTK_COLLECTION_SET_ARTISTS, artist_uri, !following, following)) {
+    show_sign_in_banner (self, "This follow change could not be queued. Connect to Spotify and try again.");
+    return;
+  }
   if (!self->followed_dates)
     self->followed_dates = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, NULL);
   if (following) g_hash_table_remove (self->followed_dates, artist_uri);
@@ -6564,6 +6359,7 @@ on_logout_choice (GObject *source, GAsyncResult *result, gpointer user_data)
       g_str_has_prefix (self->current_track_uri, "spotify:"))
     spotifygtk_player_service_stop (self->player);
 
+  spotifygtk_collection_sync_set_account (self->collection_sync, NULL);
   native_auth_log_out (self->auth);
   clear_remote_playback_ui (self);
   cancel_connect_request (self);
@@ -6641,6 +6437,7 @@ on_session_state_changed (SpotifyNativeSession *session, gint state,
     return;
 
   gboolean connect_ready = state == SPOTIFYGTK_SESSION_READY;
+  spotifygtk_collection_sync_set_ready (self->collection_sync, connect_ready);
   spotifygtk_playback_bar_set_connect_enabled (self->playback_bar, connect_ready);
   if (!connect_ready) {
     cancel_connect_request (self);
@@ -6673,7 +6470,6 @@ on_session_state_changed (SpotifyNativeSession *session, gint state,
     /* Liked state for every list and every context menu. Paged, so the size of
      * the collection does not matter. */
     flush_pending_likes (self);
-    flush_pending_library_writes (self);
     spotifygtk_native_window_reload_liked (self);
     spotifygtk_native_window_reload_followed (self);
 
@@ -7688,6 +7484,10 @@ apply_eq_from_settings (SpotifyGtkNativeWindow *self)
                                     spotifygtk_settings_get_eq_gains (s),
                                     spotifygtk_settings_get_eq_enabled (s));
 
+  spotifygtk_output_set_device (spotifygtk_settings_get_output_device (s),
+                                spotifygtk_settings_get_output_fallback (s));
+  spotifygtk_player_service_set_audio_options (
+      self->player, spotifygtk_settings_get_audio_options (s));
   spotifygtk_player_service_set_output_rate (
     self->player,
     spotifygtk_settings_sample_rate_hz (
@@ -8399,6 +8199,13 @@ spotifygtk_native_window_constructed (GObject *object)
    * goes up first and the session starts when the user comes back from the
    * browser. Everything protocol-related happens on the session's worker
    * thread; "state-changed" arrives back here on the GTK thread. */
+  self->collection_sync
+      = spotifygtk_collection_sync_new (collection_sync_send, self);
+  g_signal_connect_object (self->collection_sync, "settled",
+                           G_CALLBACK (collection_sync_settled), self, 0);
+  g_signal_connect_object (self->collection_sync, "authentication-required",
+                           G_CALLBACK (collection_authentication_required),
+                           self, 0);
   self->auth = native_auth_new ();
   g_signal_connect (self->auth, "completed", G_CALLBACK (on_auth_completed), self);
   restore_playback_bookmark (self, NULL);
@@ -8474,7 +8281,6 @@ spotifygtk_native_window_dispose (GObject *object)
 
   g_clear_handle_id (&self->collection_change_id, g_source_remove);
   g_clear_handle_id (&self->dev_nav_probe_id, g_source_remove);
-  g_clear_handle_id (&self->library_write_retry_id, g_source_remove);
   g_clear_handle_id (&self->playlists_timeout_id, g_source_remove);
 #ifdef SPOTIFYGTK_VERBOSE
   g_clear_handle_id (&self->memory_sample_id, g_source_remove);
@@ -8514,8 +8320,9 @@ spotifygtk_native_window_dispose (GObject *object)
   smart_saved_queue_clear (self);
   interrupted_context_clear (self);
   g_clear_pointer (&self->nav_history, g_ptr_array_unref);
-  g_clear_pointer (&self->pending_likes, g_ptr_array_unref);
-  g_clear_pointer (&self->pending_library_writes, g_ptr_array_unref);
+  if (self->collection_sync)
+    spotifygtk_collection_sync_stop (self->collection_sync);
+  g_clear_object (&self->collection_sync);
   g_clear_pointer (&self->display_tracks, g_hash_table_unref);
   g_clear_pointer (&self->awaiting_uri, g_free);
   g_clear_pointer (&self->liked_uris, g_hash_table_unref);

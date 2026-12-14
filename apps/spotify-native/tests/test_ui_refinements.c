@@ -1610,7 +1610,11 @@ test_duplicate_track_position (void)
   GListModel *model = G_LIST_MODEL (gtk_list_view_get_model (view));
   g_autoptr(SpotifyGtkTrackItem) item = g_list_model_get_item (model, 2);
   const SpotifyNativeTrack *selected = spotifygtk_track_item_get_track (item);
-  g_assert_cmpint (spotifygtk_track_list_track_index (list, selected), ==, 2);
+  gint index;
+  g_autoptr (GPtrArray) snapshot
+      = spotifygtk_track_list_snapshot_for_track (list, selected, &index);
+  g_assert_cmpuint (snapshot->len, ==, 3);
+  g_assert_cmpint (index, ==, 2);
   g_assert_cmpstr (spotifygtk_track_list_first_track (list)->name, ==, "First");
 }
 
@@ -2479,6 +2483,202 @@ test_library_header_layout_feedback (void)
   g_object_set (gtk_settings_get_default (), "gtk-enable-animations", FALSE, NULL);
 }
 
+static GtkWidget *
+setting_control (GtkWidget *page, const gchar *name)
+{
+  GtkWidget *label = find_label (page, name);
+  g_assert_nonnull (label);
+  GtkWidget *row = gtk_widget_get_parent (gtk_widget_get_parent (label));
+  return gtk_widget_get_last_child (row);
+}
+
+static void
+test_overhaul_settings (void)
+{
+  GtkWidget *window = gtk_window_new ();
+  gtk_window_set_default_size (GTK_WINDOW (window), 1000, 760);
+  GtkWidget *page = GTK_WIDGET (spotifygtk_settings_page_new ());
+  gtk_window_set_child (GTK_WINDOW (window), page);
+  gtk_window_present (GTK_WINDOW (window));
+  settle ();
+  SpotifyGtkSettings *settings = spotifygtk_settings_get_default ();
+  GtkWidget *quality = setting_control (page, "Streaming quality");
+  gtk_drop_down_set_selected (GTK_DROP_DOWN (quality), 0);
+  g_assert_cmpuint (spotifygtk_settings_get_audio_options (settings)->quality,
+                    ==, 96);
+  GtkWidget *preamp = setting_control (page, "Preamp");
+  gtk_spin_button_set_value (GTK_SPIN_BUTTON (preamp), -6);
+  g_assert_cmpfloat (
+      spotifygtk_settings_get_audio_options (settings)->preamp_db, ==, -6);
+  GtkWidget *mode = setting_control (page, "Search relevance");
+  gtk_drop_down_set_selected (GTK_DROP_DOWN (mode), 2);
+  g_assert_cmpuint (spotifygtk_settings_get_search_mode (settings), ==,
+                    SPOTIFYGTK_SEARCH_STRICT);
+  GtkWidget *scroller
+      = gtk_widget_get_ancestor (quality, GTK_TYPE_SCROLLED_WINDOW);
+  g_assert_nonnull (scroller);
+  GtkAdjustment *adjustment
+      = gtk_scrolled_window_get_vadjustment (GTK_SCROLLED_WINDOW (scroller));
+  graphene_rect_t quality_bounds = bounds (quality, window);
+  gtk_adjustment_set_value (adjustment, gtk_adjustment_get_value (adjustment)
+                                            + quality_bounds.origin.y - 70);
+  settle ();
+  apply_theme (SPOTIFYGTK_THEME_LIGHT);
+  settle ();
+  save_preview (window, "overhaul-settings-light.png");
+  apply_theme (SPOTIFYGTK_THEME_DARK_PLUS);
+  settle ();
+  save_preview (window, "overhaul-settings-dark.png");
+  gtk_window_set_default_size (GTK_WINDOW (window), 800, 760);
+  settle ();
+  save_preview (window, "overhaul-settings-narrow.png");
+  SpotifyAudioOptions defaults = SPOTIFY_AUDIO_OPTIONS_DEFAULT;
+  spotifygtk_settings_set_audio_options (settings, &defaults);
+  spotifygtk_settings_set_search_mode (settings, SPOTIFYGTK_SEARCH_STANDARD);
+  gtk_window_destroy (GTK_WINDOW (window));
+}
+static void
+test_filter_manager (void)
+{
+  SpotifyGtkNativeWindow *window = spotifygtk_native_window_new (NULL);
+  g_assert_true (g_signal_has_handler_pending (
+      window->collection_sync,
+      g_signal_lookup ("authentication-required", SPOTIFYGTK_TYPE_COLLECTION_SYNC),
+      0, TRUE));
+  gtk_widget_set_visible (window->login_gate, FALSE);
+  gtk_window_present (GTK_WINDOW (window));
+  SpotifyGtkContentFilter *filter = spotifygtk_content_filter_get_default ();
+  spotifygtk_content_filter_manage (filter, window);
+  settle ();
+  AdwDialog *dialog = adw_application_window_get_visible_dialog (
+      ADW_APPLICATION_WINDOW (window));
+  g_assert_nonnull (dialog);
+  GtkWidget *editor = find_type (GTK_WIDGET (dialog), GTK_TYPE_TEXT_VIEW);
+  g_assert_nonnull (editor);
+  g_assert_true (gtk_widget_get_sensitive (editor));
+  GtkWidget *label = find_label (GTK_WIDGET (dialog), "Save personal rules");
+  GtkWidget *save = gtk_widget_get_ancestor (label, GTK_TYPE_BUTTON);
+  g_assert_nonnull (save);
+  const gchar *rules = "! SpotifyGTK Filter List 1\ntrack:0000000000000000000001\n";
+  gtk_text_buffer_set_text (gtk_text_view_get_buffer (GTK_TEXT_VIEW (editor)), rules, -1);
+  g_signal_emit_by_name (save, "clicked");
+  settle ();
+  g_assert_true (gtk_widget_get_sensitive (save));
+  SpotifyNativeTrack track = { .uri = "spotify:track:0000000000000000000001" };
+  g_assert_true (spotifygtk_content_filter_blocked (
+      filter, &track, SPOTIFYGTK_FILTER_SEARCH, NULL, NULL));
+  g_autofree gchar *path = g_build_filename (g_get_user_config_dir (),
+      "spotify-native", "filters", "personal.txt", NULL);
+  g_autofree gchar *saved = NULL;
+  g_assert_true (g_file_get_contents (path, &saved, NULL, NULL));
+  g_assert_cmpstr (saved, ==, rules);
+  gtk_text_buffer_set_text (gtk_text_view_get_buffer (GTK_TEXT_VIEW (editor)),
+                            "! SpotifyGTK Filter List 1\n", -1);
+  g_signal_emit_by_name (save, "clicked");
+  settle ();
+  g_assert_false (spotifygtk_content_filter_blocked (
+      filter, &track, SPOTIFYGTK_FILTER_SEARCH, NULL, NULL));
+  adw_dialog_close (dialog);
+  gtk_window_destroy (GTK_WINDOW (window));
+}
+static void
+test_search_shelf_replacement (void)
+{
+  GtkWidget *window = gtk_window_new ();
+  gtk_window_set_default_size (GTK_WINDOW (window), 1050, 420);
+  SpotifyGtkAlbumGrid *grid = spotifygtk_album_grid_new_shelf ();
+  spotifygtk_album_grid_set_full_card_shelf (grid, TRUE);
+  spotifygtk_album_grid_set_free_shelf_scroll (grid, TRUE);
+  gtk_window_set_child (GTK_WINDOW (window), GTK_WIDGET (grid));
+  SpotifyGtkCardSpec cards[80] = { 0 };
+  g_autoptr (GPtrArray) uris = g_ptr_array_new_with_free_func (g_free);
+  for (guint i = 0; i < G_N_ELEMENTS (cards); i++)
+    {
+      gchar *uri = g_strdup_printf ("spotify:album:%022u", i);
+      g_ptr_array_add (uris, uri);
+      cards[i] = (SpotifyGtkCardSpec){ .uri = uri, .title = "Album fixture" };
+    }
+  spotifygtk_album_grid_set_cards (grid, cards, 50);
+  gtk_window_present (GTK_WINDOW (window));
+  settle ();
+  GtkAdjustment *adjustment = gtk_scrolled_window_get_hadjustment (
+      spotifygtk_album_grid_get_scroller (grid));
+  gtk_adjustment_set_value (adjustment, 1500);
+  settle ();
+  double before = gtk_adjustment_get_value (adjustment);
+  spotifygtk_album_grid_set_cards (grid, cards, 80);
+  settle ();
+  g_assert_cmpfloat_with_epsilon (gtk_adjustment_get_value (adjustment),
+                                  before, 1);
+  spotifygtk_album_grid_set_cards (grid, cards + 20, 60);
+  spotifygtk_album_grid_reset_shelf (grid);
+  settle ();
+  g_assert_cmpfloat_with_epsilon (gtk_adjustment_get_value (adjustment), 0, 1);
+  spotifygtk_album_grid_resolve_card (grid, cards[20].uri, "Delayed metadata",
+                                      "Artist", NULL);
+  gtk_window_set_default_size (GTK_WINDOW (window), 800, 420);
+  settle ();
+  g_assert_cmpfloat_with_epsilon (gtk_adjustment_get_value (adjustment), 0, 1);
+  gtk_window_destroy (GTK_WINDOW (window));
+}
+static void
+metadata_navigation_benchmark (void)
+{
+  if (!g_getenv ("SPOTIFYGTK_MEMORY_BENCH"))
+    {
+      g_test_skip ("Opt-in performance workload");
+      return;
+    }
+  SpotifyGtkSettings *settings = spotifygtk_settings_get_default ();
+  spotifygtk_settings_set_media_mode (settings, SPOTIFYGTK_MEDIA_NONE);
+  SpotifyGtkNativeWindow *window = spotifygtk_native_window_new (NULL);
+  gtk_window_set_default_size (GTK_WINDOW (window), 1100, 760);
+  gtk_widget_set_visible (window->login_gate, FALSE);
+  gtk_window_present (GTK_WINDOW (window));
+  g_autoptr (GPtrArray) tracks = g_ptr_array_new_with_free_func (
+      (GDestroyNotify)spotifygtk_native_track_free);
+  for (guint i = 0; i < 5000; i++)
+    {
+      g_autofree gchar *uri = g_strdup_printf ("spotify:track:%022u", i);
+      g_autofree gchar *name = g_strdup_printf ("Metadata fixture %u", i);
+      g_autofree gchar *album = g_strdup_printf ("Album %u", i % 250);
+      SpotifyNativeTrack record = { .uri = uri,
+                                    .name = name,
+                                    .album = album,
+                                    .artists = "Fixture artist",
+                                    .duration_ms = 180000 };
+      g_ptr_array_add (tracks, spotifygtk_native_track_copy (&record));
+    }
+  for (guint i = 0; i < window->track_lists->len; i++)
+    spotifygtk_track_list_set_native_tracks (window->track_lists->pdata[i],
+                                             tracks);
+  const gchar *pages[] = { "liked", "search", "library", "settings", "home" };
+  for (guint cycle = 0; cycle < 10; cycle++)
+    for (guint i = 0; i < G_N_ELEMENTS (pages); i++)
+      {
+        spotifygtk_page_stack_show (window->page_stack, pages[i]);
+        gint64 end = g_get_monotonic_time () + 40000;
+        while (g_get_monotonic_time () < end)
+          {
+            while (g_main_context_iteration (NULL, FALSE))
+              ;
+            g_usleep (1000);
+          }
+      }
+  settle ();
+  g_autofree gchar *rollup = NULL;
+  if (g_file_get_contents ("/proc/self/smaps_rollup", &rollup, NULL, NULL))
+    {
+      g_auto (GStrv) lines = g_strsplit (rollup, "\n", -1);
+      for (guint i = 0; lines[i]; i++)
+        if (g_str_has_prefix (lines[i], "Rss:")
+            || g_str_has_prefix (lines[i], "Pss:")
+            || g_str_has_prefix (lines[i], "Private_Dirty:")
+            || g_str_has_prefix (lines[i], "SwapPss:"))
+          g_print ("BENCH %s\n", lines[i]);
+    }
+  gtk_window_destroy (GTK_WINDOW (window));
+}
 int
 main (int argc, char **argv)
 {
@@ -2499,6 +2699,10 @@ main (int argc, char **argv)
   adw_init ();
   g_object_set (gtk_settings_get_default (), "gtk-enable-animations", FALSE, NULL);
   apply_theme (SPOTIFYGTK_THEME_DARK_PLUS);
+  g_test_add_func ("/ui/overhaul/settings", test_overhaul_settings);
+  g_test_add_func ("/ui/overhaul/filter-manager", test_filter_manager);
+  g_test_add_func ("/ui/performance/metadata-navigation",
+                   metadata_navigation_benchmark);
   g_test_add_func ("/ui/playback/restore-bookmark", test_restore_playback_bookmark);
   g_test_add_func ("/ui/presentation/fractional-coverage", test_fractional_presentation_coverage);
   g_test_add_func ("/ui/presentation/zoom-breakpoints", test_zoom_breakpoints);
@@ -2507,6 +2711,8 @@ main (int argc, char **argv)
   g_test_add_data_func ("/ui/load-position/liked", GUINT_TO_POINTER (1), test_collection_replacement_anchor);
   g_test_add_data_func ("/ui/load-position/search-header", GUINT_TO_POINTER (2), test_collection_replacement_anchor);
   g_test_add_func ("/ui/library/local-empty-and-create", test_library_local_empty_and_create_position);
+  g_test_add_func ("/ui/search/shelf-replacement",
+                   test_search_shelf_replacement);
   g_test_add_func ("/ui/search/result-geometry", test_search_result_geometry);
   g_test_add_func ("/ui/liked/sort-alignment-resize", test_liked_sort_alignment);
   g_test_add_func ("/ui/liked/header-transparency-preserves-geometry", test_header_transparency_preserves_geometry);

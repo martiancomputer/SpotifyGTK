@@ -23,6 +23,7 @@
 #if HAVE_OPENSSL
 #include <openssl/evp.h>
 #endif
+#include <math.h>
 #include <string.h>
 
 /* Spotify's custom Ogg packet with normalisation data is 167 bytes. */
@@ -37,6 +38,7 @@ struct _SpotifyCdnFetcher {
 };
 
 G_DEFINE_FINAL_TYPE (SpotifyCdnFetcher, spotifygtk_cdn_fetcher, G_TYPE_OBJECT)
+static guint cdn_range_length_signal;
 
 /*
  * Our own deadline per range request.
@@ -86,6 +88,9 @@ typedef struct {
   guint8             key[AUDIO_KEY_LEN];
   goffset            offset;
   gsize              length;
+  goffset physical_offset;
+  guint prefix;
+  SpotifyNormalizationCallback normalization;
 
   GCancellable      *cancel;        /* this request only */
   gboolean           reported;      /* the caller has already been told */
@@ -324,7 +329,44 @@ on_range_response (GObject *source, GAsyncResult *result, gpointer user_data)
   g_message ("cdn: received HTTP 206 for logical offset %" G_GOFFSET_FORMAT
              ", requested %" G_GSIZE_FORMAT ", received %" G_GSIZE_FORMAT " bytes",
              cl->offset, cl->length, len);
-  GBytes *decrypted = aes_ctr_decrypt (cl->key, cl->offset + STREAM_HEADER_OFFSET, data, len);
+  GBytes *decrypted
+      = aes_ctr_decrypt (cl->key, cl->physical_offset, data, len);
+  if (cl->prefix)
+    {
+      gsize decoded_size;
+      const guint8 *decoded = g_bytes_get_data (decrypted, &decoded_size);
+      if (decoded_size < cl->prefix)
+        {
+          g_autoptr (GError) bad
+              = g_error_new_literal (G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
+                                     "Truncated normalization header");
+          cl->callback (NULL, cl->offset, bad, cl->user_data);
+          g_bytes_unref (decrypted);
+          g_bytes_unref (bytes);
+          g_clear_object (&cl->message);
+          g_free (cl);
+          return;
+        }
+      gfloat values[4];
+      gboolean valid = TRUE;
+      for (guint i = 0; i < 4; i++)
+        {
+          guint32 bits;
+          memcpy (&bits, decoded + 144 + i * 4, 4);
+          bits = GUINT32_FROM_LE (bits);
+          memcpy (&values[i], &bits, 4);
+          valid &= isfinite (values[i]);
+        }
+      valid &= values[0] >= -60 && values[0] <= 24 && values[2] >= -60
+               && values[2] <= 24 && values[1] > 0 && values[1] <= 16
+               && values[3] > 0 && values[3] <= 16;
+      if (valid && cl->normalization)
+        cl->normalization (values, cl->user_data);
+      GBytes *audio = g_bytes_new_from_bytes (decrypted, cl->prefix,
+                                              decoded_size - cl->prefix);
+      g_bytes_unref (decrypted);
+      decrypted = audio;
+    }
   cl->callback (decrypted, cl->offset, NULL, cl->user_data);
   g_bytes_unref (decrypted);
 #else
@@ -388,28 +430,45 @@ range_headers_ready (GObject *source, GAsyncResult *result, gpointer data)
     return;
   }
   goffset start, end, total;
-  if (!soup_message_headers_get_content_range (soup_message_get_response_headers (cl->message),
-                                               &start, &end, &total) ||
-      start != cl->offset + STREAM_HEADER_OFFSET || end < start ||
-      (guint64) (end - start) >= cl->length) {
-    g_clear_object (&cl->body);
-    g_task_return_new_error (task, G_IO_ERROR, G_IO_ERROR_INVALID_DATA, "Invalid CDN content range");
-    g_object_unref (task);
-    return;
-  }
+  if (!soup_message_headers_get_content_range (
+          soup_message_get_response_headers (cl->message), &start, &end,
+          &total)
+      || start != cl->physical_offset || end < start
+      || (guint64)(end - start) >= cl->length || (total >= 0 && end >= total)
+      )
+    {
+      g_clear_object (&cl->body);
+      g_task_return_new_error (task, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
+                               "Invalid CDN content range");
+      g_object_unref (task);
+      return;
+    }
+  if (!cl->reported && total >= STREAM_HEADER_OFFSET)
+    g_signal_emit (cl->self, cdn_range_length_signal, 0, cl->owner,
+                   total - STREAM_HEADER_OFFSET);
   cl->expected_length = (gsize) (end - start + 1);
   cl->received = g_byte_array_new ();
   g_input_stream_read_bytes_async (cl->body, MIN ((gsize) 65536, cl->length),
     G_PRIORITY_DEFAULT, cl->cancel, read_range_piece, task);
 }
 
-void
-spotifygtk_cdn_fetch_chunk (SpotifyCdnFetcher *self, const gchar *cdn_url,
-                            const guint8 key[AUDIO_KEY_LEN], goffset offset, gsize length,
-                            gpointer owner,
-                            CdnChunkCallback callback, gpointer user_data)
+static void
+fetch_chunk (SpotifyCdnFetcher *self, const gchar *cdn_url,
+             const guint8 key[AUDIO_KEY_LEN], goffset offset, gsize length,
+             gpointer owner, CdnChunkCallback callback, gpointer user_data,
+             SpotifyNormalizationCallback normalization)
 {
   g_return_if_fail (SPOTIFYGTK_IS_CDN_FETCHER (self));
+  if (!length || length > 32u * 1024u * 1024u || offset < 0
+      || offset > G_MAXINT64 - STREAM_HEADER_OFFSET - (gint64)length)
+    {
+      g_autoptr (GError) invalid
+          = g_error_new_literal (G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
+                                 "Invalid or oversized audio range");
+      if (callback)
+        callback (NULL, offset, invalid, user_data);
+      return;
+    }
 
   /*
    * A missing or unparseable URL used to be carried right through: soup_message_new
@@ -432,7 +491,9 @@ spotifygtk_cdn_fetch_chunk (SpotifyCdnFetcher *self, const gchar *cdn_url,
     return;
   }
 
-  goffset actual_offset = offset + STREAM_HEADER_OFFSET;
+  guint prefix = normalization && offset == 0 ? STREAM_HEADER_OFFSET : 0;
+  goffset actual_offset = offset + STREAM_HEADER_OFFSET - prefix;
+  length += prefix;
   g_autofree gchar *range = g_strdup_printf ("bytes=%" G_GOFFSET_FORMAT "-%" G_GOFFSET_FORMAT,
                                              actual_offset, actual_offset + (goffset) length - 1);
   soup_message_headers_replace (soup_message_get_request_headers (msg), "Range", range);
@@ -454,6 +515,9 @@ spotifygtk_cdn_fetch_chunk (SpotifyCdnFetcher *self, const gchar *cdn_url,
   cl->user_data = user_data;
   cl->offset    = offset;
   cl->length    = length;
+  cl->physical_offset = actual_offset;
+  cl->prefix = prefix;
+  cl->normalization = normalization;
   memcpy (cl->key, key, AUDIO_KEY_LEN);
 
   g_message ("cdn: requesting logical range %" G_GOFFSET_FORMAT "+%" G_GSIZE_FORMAT
@@ -533,6 +597,9 @@ spotifygtk_cdn_fetcher_dispose (GObject *object)
 static void
 spotifygtk_cdn_fetcher_class_init (SpotifyCdnFetcherClass *klass)
 {
+  cdn_range_length_signal = g_signal_new ("range-length", G_TYPE_FROM_CLASS (klass),
+    G_SIGNAL_RUN_LAST, 0, NULL, NULL, NULL, G_TYPE_NONE, 2, G_TYPE_POINTER, G_TYPE_INT64);
+
   G_OBJECT_CLASS (klass)->dispose = spotifygtk_cdn_fetcher_dispose;
 }
 
@@ -585,4 +652,50 @@ gboolean
 spotifygtk_cdn_error_is_past_eof (const GError *error)
 {
   return error && g_error_matches (error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND);
+}
+
+void
+spotifygtk_cdn_fetch_chunk (SpotifyCdnFetcher *self, const gchar *url,
+                            const guint8 key[AUDIO_KEY_LEN], goffset offset,
+                            gsize length, gpointer owner,
+                            CdnChunkCallback callback, gpointer data)
+{
+  fetch_chunk (self, url, key, offset, length, owner, callback, data, NULL);
+}
+void
+spotifygtk_cdn_fetch_normalized_initial (
+    SpotifyCdnFetcher *self, const gchar *url, const guint8 key[AUDIO_KEY_LEN],
+    gsize length, gpointer owner, SpotifyNormalizationCallback normalization,
+    CdnChunkCallback callback, gpointer data)
+{
+  fetch_chunk (self, url, key, 0, length, owner, callback, data,
+               normalization);
+}
+
+void
+spotifygtk_cdn_fetcher_retire_owner (SpotifyCdnFetcher *self, gpointer owner)
+{
+  typedef struct {
+    GCancellable *cancel;
+    CdnChunkCallback callback;
+    gpointer data;
+    goffset offset;
+  } RetiredRange;
+  g_autoptr(GArray) retired = g_array_new (FALSE, FALSE, sizeof (RetiredRange));
+  /* Mark every request first. Cancellation can dispatch a completion and
+   * remove its closure, so later phases operate only on copied callbacks. */
+  for (GSList *entry = self->active_requests; entry; entry = entry->next) {
+    FetchClosure *cl = entry->data;
+    if (cl->owner != owner || cl->reported) continue;
+    cl->reported = TRUE;
+    RetiredRange range = { g_object_ref (cl->cancel), cl->callback, cl->user_data, cl->offset };
+    g_array_append_val (retired, range);
+  }
+  g_autoptr(GError) error = g_error_new_literal (G_IO_ERROR, G_IO_ERROR_CANCELLED, "playback attempt retired");
+  for (guint i = 0; i < retired->len; i++) {
+    RetiredRange *range = &g_array_index (retired, RetiredRange, i);
+    g_cancellable_cancel (range->cancel);
+    range->callback (NULL, range->offset, error, range->data);
+    g_object_unref (range->cancel);
+  }
 }

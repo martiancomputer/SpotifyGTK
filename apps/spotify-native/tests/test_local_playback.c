@@ -41,6 +41,17 @@ void spotifygtk_audio_sink_flush (SpotifyAudioSink *self, guint64 seq)
 void spotifygtk_audio_sink_set_position (SpotifyAudioSink *self, guint64 seq,
                                          guint64 frames, gint rate)
 { (void) seq; g_assert_cmpint (rate, ==, 8000); self->start_frame = frames; }
+void
+spotifygtk_native_engine_control_set_source_info (
+    SpotifyNativeEngineControl *control, const gchar *codec, gint bitrate,
+    gint rate, gint bits)
+{
+  g_assert_nonnull (codec);
+  g_assert_cmpint (rate, ==, 8000);
+  (void)control;
+  (void)bitrate;
+  (void)bits;
+}
 void spotifygtk_native_engine_control_report_position (
   SpotifyNativeEngineControl *control, guint64 frames, gint rate)
 { (void) control; (void) frames; (void) rate; }

@@ -67,3 +67,28 @@ the problem and include the relevant time.
 
 For build dependencies and diagnostic builds, see the
 [build guide](building.md) and [engineering guide](README.md).
+
+## Search modes and content lists
+
+Search relevance in Settings offers Standard, Aggressive, and Strict modes.
+Standard keeps Spotify's order. Aggressive ranks combined artist and title or
+album matches locally. Strict requires every query term to match. Search accepts
+`artist:`, `track:`, and `album:` qualifiers, including quoted multiword values.
+
+For example, `artist:"i_o" track:"Warning"` narrows the requested fields.
+Unicode case, accents, and artist punctuation are normalized for local matching.
+Ties retain the original result order.
+
+Manage filters configures external subscriptions and personal exceptions.
+The [content-filter guide](content-filters.md) describes the list format,
+matching scopes, update controls, and temporary Reveal actions.
+
+## More audio options
+
+Playback settings include streaming quality, read-ahead profiles, crossfade,
+and Spotify track or album normalization. Additional DSP provides preamp,
+balance, mono, channel swapping, clipping protection, and equalizer headroom.
+The existing equalizer and output-format controls keep their behavior.
+
+See the [audio guide](audio.md) for supported backends, device selection,
+diagnostics, and validation limits.

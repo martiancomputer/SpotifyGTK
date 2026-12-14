@@ -9,13 +9,15 @@
  */
 
 #include "search_page.h"
-#include "layout_policy.h"
-#include <math.h>
-#include "track_list.h"
-#include "album_grid.h"
-#include "smooth_scroll.h"
-#include "settings.h"
 #include "../log_file.h"
+#include "album_grid.h"
+#include "content_filter.h"
+#include "layout_policy.h"
+#include "search_relevance.h"
+#include "settings.h"
+#include "smooth_scroll.h"
+#include "track_list.h"
+#include <math.h>
 
 #include "spotify/spclient.h"   /* build_search_uri */
 
@@ -43,8 +45,13 @@ struct _SpotifyGtkSearchPage {
   guint                track_count;
   JsonNode            *playlist_answer;
   gchar               *result_query;
+  gchar *track_query;
   gboolean             compact;
   gboolean             aggressive;
+  SpotifyGtkSearchMode search_mode;
+  gboolean reveal_filters;
+  GtkWidget *reveal_button;
+  GPtrArray *unfiltered;
 
   SpotifyNativeSession *session;
 
@@ -59,11 +66,14 @@ G_DEFINE_FINAL_TYPE (SpotifyGtkSearchPage, spotifygtk_search_page, GTK_TYPE_BOX)
 
 enum { TRACK_ACTIVATED, LOADING_CHANGED, N_SIGNALS };
 static guint signals[N_SIGNALS];
+static void render_filter_changes (SpotifyGtkSearchPage *self);
+static gboolean dispatch_search (gpointer user_data);
 
 typedef struct {
   GWeakRef page;
   guint64  serial;
   gchar   *query;
+  GPtrArray *initial;
 } SearchClosure;
 
 /* Case, spaces and punctuation should not prevent an artist query such as
@@ -80,33 +90,6 @@ search_key (const gchar *text)
     p = g_utf8_next_char (p);
   }
   return g_string_free (key, FALSE);
-}
-
-static guint
-search_rank (const SpotifyNativeTrack *track, const gchar *query_key)
-{
-  g_autofree gchar *artist = search_key (track ? track->artists : NULL);
-  g_autofree gchar *name = search_key (track ? track->name : NULL);
-  g_autofree gchar *album = search_key (track ? track->album : NULL);
-
-  if (*query_key && g_strcmp0 (artist, query_key) == 0) return 0;
-  if (*query_key && strstr (artist, query_key))         return 1;
-  if (*query_key && g_strcmp0 (name, query_key) == 0)  return 2;
-  if (*query_key && strstr (name, query_key))           return 3;
-  if (*query_key && g_strcmp0 (album, query_key) == 0) return 4;
-  if (*query_key && strstr (album, query_key))          return 5;
-  return 6;
-}
-
-static gint
-compare_search_tracks (gconstpointer a, gconstpointer b, gpointer user_data)
-{
-  const SpotifyNativeTrack *ta = *(SpotifyNativeTrack * const *) a;
-  const SpotifyNativeTrack *tb = *(SpotifyNativeTrack * const *) b;
-  const gchar *query_key = user_data;
-  guint ra = search_rank (ta, query_key);
-  guint rb = search_rank (tb, query_key);
-  return (ra > rb) - (ra < rb);
 }
 
 static JsonObject *
@@ -425,11 +408,15 @@ on_settings_changed (SpotifyGtkSettings *settings,
     sync_result_layout (self);
   }
   gboolean aggressive = spotifygtk_settings_get_aggressive_filtering (settings);
-  if (aggressive != self->aggressive) {
-    self->aggressive = aggressive;
-    if (self->playlist_answer)
-      render_playlists (self);
-  }
+  SpotifyGtkSearchMode mode = spotifygtk_settings_get_search_mode (settings);
+  if (mode != self->search_mode)
+    {
+      self->search_mode = mode;
+      self->aggressive = aggressive;
+      render_filter_changes (self);
+      if (self->playlist_answer)
+        render_playlists (self);
+    }
 }
 
 static void
@@ -483,6 +470,7 @@ on_tracks_loaded (GObject *source, GAsyncResult *result, gpointer user_data)
   g_autoptr(SpotifyGtkSearchPage) self = g_weak_ref_get (&cl->page);
   guint64 serial = cl->serial;
   g_autofree gchar *query = g_steal_pointer (&cl->query);
+  g_autoptr (GPtrArray) initial = g_steal_pointer (&cl->initial);
   g_weak_ref_clear (&cl->page);
   g_free (cl);
 
@@ -498,10 +486,18 @@ on_tracks_loaded (GObject *source, GAsyncResult *result, gpointer user_data)
   g_clear_object (&self->in_flight);
   set_searching (self, FALSE);
 
+  if (!tracks && initial
+      && !g_error_matches (err, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+    tracks = g_ptr_array_new_with_free_func (
+        (GDestroyNotify)spotifygtk_native_track_free);
   if (!tracks) {
     if (g_error_matches (err, G_IO_ERROR, G_IO_ERROR_CANCELLED))
       return;
-    g_autofree gchar *msg = g_strdup_printf ("Search failed: %s", err->message);
+    g_autofree gchar *msg = g_strdup_printf (
+        "Search failed: %s", err ? err->message : "No response was returned");
+    g_clear_pointer (&self->unfiltered, g_ptr_array_unref);
+    g_clear_pointer (&self->track_query, g_free);
+    gtk_widget_set_visible (self->reveal_button, FALSE);
     g_ptr_array_set_size (self->contexts, 0);
     self->album_count = 0;
     self->track_count = 0;
@@ -514,7 +510,70 @@ on_tracks_loaded (GObject *source, GAsyncResult *result, gpointer user_data)
     return;
   }
 
+  if (initial)
+    {
+      g_autoptr (GHashTable) seen = g_hash_table_new (g_str_hash, g_str_equal);
+      for (guint i = 0; i < initial->len; i++)
+        {
+          const SpotifyNativeTrack *track = initial->pdata[i];
+          if (track->uri)
+            g_hash_table_add (seen, track->uri);
+        }
+      for (guint i = 0; i < tracks->len && initial->len < SEARCH_RESULT_LIMIT;
+           i++)
+        {
+          const SpotifyNativeTrack *track = tracks->pdata[i];
+          if (track->uri && g_hash_table_add (seen, track->uri))
+            g_ptr_array_add (initial, spotifygtk_native_track_copy (track));
+        }
+      g_ptr_array_unref (tracks);
+      tracks = g_steal_pointer (&initial);
+    }
+  else if (spotifygtk_settings_get_search_mode (
+               spotifygtk_settings_get_default ())
+               != SPOTIFYGTK_SEARCH_STANDARD
+           && !strchr (query, ':'))
+    {
+      g_auto (GStrv) words = NULL;
+      gint count = 0;
+      if (g_shell_parse_argv (query, &count, &words, NULL) && count == 2)
+        {
+          g_autofree gchar *key = search_key (query);
+          gboolean exact = FALSE;
+          for (guint i = 0; i < tracks->len && !exact; i++)
+            {
+              const SpotifyNativeTrack *track = tracks->pdata[i];
+              g_autofree gchar *pair = g_strconcat (track->artists ?: "",
+                                                    track->name ?: "", NULL);
+              g_autofree gchar *pair_key = search_key (pair);
+              exact = g_str_equal (key, pair_key);
+            }
+          if (!exact)
+            {
+              g_strdelimit (words[0], "\"\\", ' ');
+              g_strdelimit (words[1], "\"\\", ' ');
+              g_autofree gchar *scoped = g_strdup_printf (
+                  "artist:\"%s\" track:\"%s\"", words[0], words[1]);
+              g_autofree gchar *uri
+                  = spotifygtk_spclient_build_search_uri (scoped);
+              SearchClosure *next = g_new0 (SearchClosure, 1);
+              g_weak_ref_init (&next->page, self);
+              next->serial = serial;
+              next->query = g_strdup (query);
+              next->initial = g_ptr_array_ref (tracks);
+              self->in_flight = g_cancellable_new ();
+              set_searching (self, TRUE);
+              spotifygtk_native_session_load_tracks (
+                  session, uri, 50, self->in_flight, on_tracks_loaded, next);
+              return;
+            }
+        }
+    }
+
   if (tracks->len == 0) {
+    g_clear_pointer (&self->unfiltered, g_ptr_array_unref);
+    g_clear_pointer (&self->track_query, g_free);
+    gtk_widget_set_visible (self->reveal_button, FALSE);
     g_ptr_array_set_size (self->contexts, 0);
     self->album_count = 0;
     self->track_count = 0;
@@ -532,27 +591,49 @@ on_tracks_loaded (GObject *source, GAsyncResult *result, gpointer user_data)
    * The old 20-track context needed a word-match filter because it contained
    * playback filler; applying that filter here would throw away Spotify's
    * fuzzy/semantic matches and make the expanded result set look small again. */
-  g_autoptr(GPtrArray) shown = g_ptr_array_ref (tracks);
+  g_clear_pointer (&self->unfiltered, g_ptr_array_unref);
+  self->unfiltered = g_ptr_array_ref (tracks);
+  guint hidden = 0;
+  g_autoptr (GPtrArray) ranked
+      = spotifygtk_search_ranked (tracks, query,
+                                  spotifygtk_settings_get_search_mode (
+                                      spotifygtk_settings_get_default ()));
+  g_autoptr (GPtrArray) shown = spotifygtk_content_filter_tracks (
+      spotifygtk_content_filter_get_default (), ranked,
+      SPOTIFYGTK_FILTER_SEARCH, self->reveal_filters, &hidden);
   self->track_count = shown->len;
-  if (spotifygtk_settings_get_aggressive_filtering (
-        spotifygtk_settings_get_default ())) {
-    g_autofree gchar *query_key = search_key (query);
-    g_ptr_array_sort_with_data (shown, compare_search_tracks, query_key);
-  }
 
   /* The albums shelf is the distinct albums present in these very results --
    * real matches, grouped, not a second query. */
-  show_message (self, NULL);
+  if (hidden)
+    {
+      g_autofree gchar *message
+          = g_strdup_printf ("%u results hidden by content filters", hidden);
+      show_message (self, message);
+    }
+  else
+    show_message (self, NULL);
+  gtk_widget_set_visible (self->reveal_button,
+                          hidden > 0 || self->reveal_filters);
   /* GtkListView anchors its first surviving track while a preceding virtual
    * header changes height. Growing the album shelf before replacing the old
    * tracks therefore moves the adjustment toward the middle of the page.
    * Empty the old rows first, settle the header's visible structure, then
    * publish the new rows in the same main-loop turn (no blank frame). */
-  spotifygtk_track_list_clear (self->results);
+  gboolean new_query = g_strcmp0 (self->track_query, query) != 0;
+  if (new_query)
+    spotifygtk_track_list_clear (self->results);
+  g_free (self->track_query);
+  self->track_query = g_strdup (query);
+  if (new_query)
+    gtk_widget_grab_focus (GTK_WIDGET (self->entry));
   render_albums (self, shown);
+  if (new_query)
+    spotifygtk_album_grid_reset_shelf (self->albums);
   sync_result_layout (self);
   spotifygtk_track_list_set_native_tracks (self->results, shown);
-  spotifygtk_track_list_scroll_to_top (self->results);
+  if (new_query)
+    spotifygtk_track_list_scroll_to_top (self->results);
   request_playlists (self, query);
 }
 
@@ -563,6 +644,12 @@ dispatch_search (gpointer user_data)
   self->debounce_id = 0;
 
   const gchar *query = gtk_editable_get_text (GTK_EDITABLE (self->entry));
+  if (g_strcmp0 (query, self->track_query))
+    {
+      self->reveal_filters = FALSE;
+      gtk_button_set_label (GTK_BUTTON (self->reveal_button),
+                            "Reveal hidden results");
+    }
 
   /* Any previous query is now obsolete: bump the serial so a late answer is
    * discarded, and cancel it so it stops occupying the session. */
@@ -578,17 +665,20 @@ dispatch_search (gpointer user_data)
   g_clear_pointer (&self->playlist_answer, json_node_unref);
 
   if (!query || !*query) {
-    set_searching (self, FALSE);
-    g_ptr_array_set_size (self->contexts, 0);
-    self->album_count = 0;
-    self->track_count = 0;
-    spotifygtk_album_grid_clear (self->albums);
-    spotifygtk_track_list_clear (self->results);
-    spotifygtk_track_list_scroll_to_top (self->results);
-    spotifygtk_track_list_set_status (self->results, NULL);
-    sync_result_layout (self);
-    show_message (self, NULL);
-    return G_SOURCE_REMOVE;
+      g_clear_pointer (&self->track_query, g_free);
+      g_clear_pointer (&self->unfiltered, g_ptr_array_unref);
+      gtk_widget_set_visible (self->reveal_button, FALSE);
+      set_searching (self, FALSE);
+      g_ptr_array_set_size (self->contexts, 0);
+      self->album_count = 0;
+      self->track_count = 0;
+      spotifygtk_album_grid_clear (self->albums);
+      spotifygtk_track_list_clear (self->results);
+      spotifygtk_track_list_scroll_to_top (self->results);
+      spotifygtk_track_list_set_status (self->results, NULL);
+      sync_result_layout (self);
+      show_message (self, NULL);
+      return G_SOURCE_REMOVE;
   }
 
   if (!self->session ||
@@ -660,7 +750,9 @@ spotifygtk_search_page_dispose (GObject *object)
   g_clear_object (&self->playlist_request);
   g_clear_pointer (&self->playlist_answer, json_node_unref);
   g_clear_pointer (&self->contexts, g_ptr_array_unref);
+  g_clear_pointer (&self->unfiltered, g_ptr_array_unref);
   g_clear_pointer (&self->result_query, g_free);
+  g_clear_pointer (&self->track_query, g_free);
   g_signal_handlers_disconnect_by_data (spotifygtk_settings_get_default (), self);
   g_clear_object (&self->session);
 
@@ -690,8 +782,65 @@ spotifygtk_search_page_class_init (SpotifyGtkSearchPageClass *klass)
 }
 
 static void
+render_filter_changes (SpotifyGtkSearchPage *self)
+{
+  if (self->unfiltered)
+    {
+      g_autoptr (GPtrArray) shown
+          = spotifygtk_search_ranked (self->unfiltered, self->track_query,
+                                      spotifygtk_settings_get_search_mode (
+                                          spotifygtk_settings_get_default ()));
+      guint hidden;
+      g_autoptr (GPtrArray) filtered = spotifygtk_content_filter_tracks (
+          spotifygtk_content_filter_get_default (), shown,
+          SPOTIFYGTK_FILTER_SEARCH, self->reveal_filters, &hidden);
+      self->track_count = filtered->len;
+      gtk_widget_set_visible (self->reveal_button,
+                              hidden > 0 || self->reveal_filters);
+      if (hidden)
+        {
+          g_autofree gchar *message = g_strdup_printf (
+              "%u results hidden by content filters", hidden);
+          show_message (self, message);
+        }
+      else
+        show_message (self, NULL);
+      render_albums (self, filtered);
+      sync_result_layout (self);
+      spotifygtk_track_list_set_native_tracks (self->results, filtered);
+    }
+}
+
+static void
+search_filters_changed (SpotifyGtkContentFilter *filter,
+                        SpotifyGtkSearchPage *self)
+{
+  render_filter_changes (self);
+  (void)filter;
+}
+static void
+reveal_filtered_results (GtkButton *button, gpointer data)
+{
+  SpotifyGtkSearchPage *self = data;
+  self->reveal_filters = !self->reveal_filters;
+  gtk_button_set_label (button, self->reveal_filters
+                                    ? "Apply content filters"
+                                    : "Reveal hidden results");
+  render_filter_changes (self);
+}
+
+static void
 spotifygtk_search_page_init (SpotifyGtkSearchPage *self)
 {
+  g_signal_connect_object (spotifygtk_content_filter_get_default (), "changed",
+                           G_CALLBACK (search_filters_changed), self, 0);
+
+  self->reveal_button = gtk_button_new_with_label ("Reveal hidden results");
+  gtk_widget_set_visible (self->reveal_button, FALSE);
+  g_signal_connect (self->reveal_button, "clicked",
+                    G_CALLBACK (reveal_filtered_results), self);
+  gtk_box_append (GTK_BOX (self), self->reveal_button);
+
   self->scrollbar_top = -1;
   gtk_orientable_set_orientation (GTK_ORIENTABLE (self), GTK_ORIENTATION_VERTICAL);
   gtk_widget_set_hexpand (GTK_WIDGET (self), TRUE);
@@ -701,12 +850,15 @@ spotifygtk_search_page_init (SpotifyGtkSearchPage *self)
   SpotifyGtkSettings *settings = spotifygtk_settings_get_default ();
   self->compact = spotifygtk_settings_get_compact_mode (settings);
   self->aggressive = spotifygtk_settings_get_aggressive_filtering (settings);
+  self->search_mode = spotifygtk_settings_get_search_mode (settings);
   g_signal_connect (settings, "changed", G_CALLBACK (on_settings_changed), self);
 
   /* The horizontal album shelf and tracks share one virtualised vertical
    * adjustment. The shelf header is its first list item, so neither section
    * can scroll underneath the other. */
   self->results = spotifygtk_track_list_new ();
+  g_object_set_data (G_OBJECT (self->results), "content-filter-search",
+                     GINT_TO_POINTER (1));
   /* Inset only track rows, leaving the shelf's horizontal viewport flush
    * with the page edges. The external vertical bar does not reserve width. */
   gtk_widget_add_css_class (GTK_WIDGET (self->results), "search-tracks");
@@ -756,6 +908,7 @@ spotifygtk_search_page_init (SpotifyGtkSearchPage *self)
   gtk_widget_set_margin_bottom (self->albums_section, 10);
   gtk_widget_set_visible (self->albums_section, FALSE);
   self->albums = spotifygtk_album_grid_new_shelf ();
+  g_object_set_data (G_OBJECT (self->albums), "content-filter-scope", GUINT_TO_POINTER (SPOTIFYGTK_FILTER_SEARCH));
   spotifygtk_album_grid_set_full_card_shelf (self->albums, TRUE);
   spotifygtk_album_grid_set_free_shelf_scroll (self->albums, TRUE);
   /* The shelf has the whole page width. Track-row insets below do not alter

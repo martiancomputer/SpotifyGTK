@@ -110,4 +110,6 @@ void spotifygtk_artist_page_set_playing_uri (SpotifyGtkArtistPage *self,
  * - track-activated  (SpotifyNativeTrack *track)
  */
 
+const gchar *spotifygtk_artist_page_get_uri (SpotifyGtkArtistPage *self);
+
 G_END_DECLS

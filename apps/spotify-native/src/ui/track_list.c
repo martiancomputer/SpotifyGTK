@@ -17,14 +17,15 @@
  */
 
 #include "track_list.h"
+#include "content_filter.h"
 #include "context_menu.h"
-#include "track_row.h"
 #include "cover_loader.h"
-#include "track_item.h"
-#include "smooth_scroll.h"
-#include "layout_policy.h"
 #include "frame_stats.h"
+#include "layout_policy.h"
+#include "smooth_scroll.h"
 #include "spotify/track_meta.h"
+#include "track_item.h"
+#include "track_row.h"
 #include <math.h>
 
 typedef struct {
@@ -1289,6 +1290,15 @@ factory_bind (GtkListItemFactory *factory, GtkListItem *list_item, gpointer user
 
   spotifygtk_track_row_set_native_track (row,
     spotifygtk_track_item_get_track (item), 0);
+  if (g_object_get_data (G_OBJECT (self), "content-filter-search"))
+    {
+      const gchar *reason = NULL;
+      gboolean downrank;
+      spotifygtk_content_filter_blocked (
+          spotifygtk_content_filter_get_default (), track,
+          SPOTIFYGTK_FILTER_SEARCH, &reason, &downrank);
+      gtk_widget_set_tooltip_text (GTK_WIDGET (row), reason);
+    }
   spotifygtk_track_row_set_show_album (row, self->show_album);
   spotifygtk_track_row_set_show_type (row, self->show_type);
   spotifygtk_track_row_set_number (row,
@@ -1529,6 +1539,7 @@ spotifygtk_track_list_init (SpotifyGtkTrackList *self)
                                    GTK_ORIENTATION_VERTICAL);
 
   self->vadj = gtk_scrolled_window_get_vadjustment (GTK_SCROLLED_WINDOW (scroller));
+
   if (self->vadj)
     g_signal_connect (self->vadj, "value-changed", G_CALLBACK (on_vadj_changed), self);
   if (self->vadj) {
@@ -2170,7 +2181,12 @@ spotifygtk_track_list_set_native_tracks (SpotifyGtkTrackList *self, GPtrArray *t
     g_object_set_data (G_OBJECT (self->list), "gtk4-enhanced-item-extents-groups-v1", NULL);
 
   gint64 splice_started_us = self->trace_scroll ? g_get_monotonic_time () : 0;
+  gboolean at_start = self->vadj
+                      && gtk_adjustment_get_value (self->vadj)
+                             <= gtk_adjustment_get_lower (self->vadj) + 1;
   g_list_store_splice (self->store, prefix, existing, items->pdata, items->len);
+  if (at_start && prefix && items->len)
+    gtk_list_view_scroll_to (self->list, 0, GTK_LIST_SCROLL_NONE, NULL);
   if (self->trace_scroll)
     g_message ("track-list-profile: replace old=%u new=%u build=%.1fms"
                " splice=%.1fms bound=%u",
@@ -2306,26 +2322,13 @@ spotifygtk_track_list_first_track (SpotifyGtkTrackList *self)
   return NULL;
 }
 
-gint
-spotifygtk_track_list_track_index (SpotifyGtkTrackList *self, const SpotifyNativeTrack *target)
-{
-  gint index = 0;
-  guint n = g_list_model_get_n_items (G_LIST_MODEL (self->store));
-  for (guint i = 0; i < n; i++) {
-    g_autoptr(SpotifyGtkTrackItem) item = g_list_model_get_item (G_LIST_MODEL (self->store), i);
-    const SpotifyNativeTrack *track = spotifygtk_track_item_get_track (item);
-    if (is_page_header_placeholder (track) || is_section_header_placeholder (track) ||
-        is_context_result (track))
-      continue;
-    if (track == target) return index;
-    index++;
-  }
-  return -1;
-}
-
 GPtrArray *
-spotifygtk_track_list_snapshot (SpotifyGtkTrackList *self)
+spotifygtk_track_list_snapshot_for_track (SpotifyGtkTrackList *self,
+                                          const SpotifyNativeTrack *target,
+                                          gint *index)
 {
+  if (index)
+    *index = -1;
   g_return_val_if_fail (SPOTIFYGTK_IS_TRACK_LIST (self), NULL);
 
   GPtrArray *out = g_ptr_array_new_with_free_func (
@@ -2336,12 +2339,23 @@ spotifygtk_track_list_snapshot (SpotifyGtkTrackList *self)
     g_autoptr(SpotifyGtkTrackItem) item =
       g_list_model_get_item (G_LIST_MODEL (self->store), i);
     const SpotifyNativeTrack *track = spotifygtk_track_item_get_track (item);
-    if (!is_page_header_placeholder (track) && !is_section_header_placeholder (track) &&
-        !is_context_result (track))
-      g_ptr_array_add (out, spotifygtk_native_track_copy (track));
+    if (!is_page_header_placeholder (track)
+        && !is_section_header_placeholder (track)
+        && !is_context_result (track))
+      {
+        if (index && track == target)
+          *index = (gint)out->len;
+        g_ptr_array_add (out, spotifygtk_native_track_copy (track));
+      }
   }
 
   return out;
+}
+
+GPtrArray *
+spotifygtk_track_list_snapshot (SpotifyGtkTrackList *self)
+{
+  return spotifygtk_track_list_snapshot_for_track (self, NULL, NULL);
 }
 
 void

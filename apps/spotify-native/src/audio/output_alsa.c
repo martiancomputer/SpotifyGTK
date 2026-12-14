@@ -26,20 +26,30 @@ alsa_write (SpotifyAudioOutput *self, const void *samples, gsize n_frames)
 {
 #if HAVE_ALSA
   AlsaData *data = self->backend_data;
-  snd_pcm_sframes_t written = snd_pcm_writei (data->handle, samples, n_frames);
-
-  if (written < 0) {
-    if (written == -EPIPE) {
-      /* Buffer underrun — recover and retry once. */
-      snd_pcm_prepare (data->handle);
-      written = snd_pcm_writei (data->handle, samples, n_frames);
+  gsize total = 0;
+  guint recoveries = 0;
+  gsize stride = (gsize)self->channels * self->format_bits / 8;
+  while (total < n_frames)
+    {
+      snd_pcm_sframes_t written = snd_pcm_writei (
+          data->handle, (const guint8 *)samples + total * stride,
+          n_frames - total);
+      if (written > 0)
+        {
+          total += written;
+          recoveries = 0;
+          continue;
+        }
+      if (written == -EINTR)
+        continue;
+      if (written < 0 && recoveries++ < 2
+          && snd_pcm_recover (data->handle, written, 1) >= 0)
+        continue;
+      g_warning ("ALSA could not complete an audio write: %s",
+                 written < 0 ? snd_strerror (written) : "no progress");
+      break;
     }
-    if (written < 0) {
-      g_warning ("ALSA write failed: %s", snd_strerror ((int) written));
-      return 0;
-    }
-  }
-  return (gsize) written;
+  return total;
 #else
   (void) self; (void) samples; (void) n_frames;
   return 0;
@@ -92,10 +102,13 @@ output_alsa_try_open (SpotifyAudioOutput *self, gint rate, gint channels)
 {
 #if HAVE_ALSA
   snd_pcm_t *handle = NULL;
-  if (snd_pcm_open (&handle, "default", SND_PCM_STREAM_PLAYBACK, 0) < 0) {
-    g_message ("ALSA unavailable: could not open default device");
-    return FALSE;
-  }
+  if (snd_pcm_open (&handle, self->device ? self->device : "default",
+                    SND_PCM_STREAM_PLAYBACK, 0)
+      < 0)
+    {
+      g_message ("ALSA unavailable: could not open default device");
+      return FALSE;
+    }
 
   snd_pcm_format_t format = self->format_bits == 24 ? SND_PCM_FORMAT_S24_3LE :
                             self->format_bits == 32 ? SND_PCM_FORMAT_S32_LE :

@@ -1,4 +1,5 @@
 #pragma once
+#include "audio/options.h"
 
 #include <gio/gio.h>
 
@@ -80,5 +81,8 @@ SpotifyNativePlayerState spotifygtk_player_service_get_state (SpotifyNativePlaye
  *   control the audio worker updates. The service does not know the track's
  *   duration — the UI pairs this with the duration it already has.
  */
+
+void spotifygtk_player_service_set_audio_options (
+    SpotifyNativePlayerService *self, const SpotifyAudioOptions *options);
 
 G_END_DECLS

@@ -67,4 +67,13 @@ gboolean spotifygtk_cdn_fetcher_cancel_request (SpotifyCdnFetcher *self,
  */
 gboolean spotifygtk_cdn_error_is_past_eof (const GError *error);
 
+typedef void (*SpotifyNormalizationCallback) (const gfloat values[4],
+                                              gpointer data);
+void spotifygtk_cdn_fetch_normalized_initial (
+    SpotifyCdnFetcher *self, const gchar *url, const guint8 key[AUDIO_KEY_LEN],
+    gsize length, gpointer owner, SpotifyNormalizationCallback normalization,
+    CdnChunkCallback callback, gpointer data);
+
+void spotifygtk_cdn_fetcher_retire_owner (SpotifyCdnFetcher *self, gpointer owner);
+
 G_END_DECLS

@@ -4,6 +4,7 @@
  * the real metadata/context callbacks, redirecting only message destinations.
  */
 #include <libsoup/soup.h>
+#include <stdio.h>
 
 static gchar *server_url;
 static SoupMessage *loopback_message_new (const gchar *method, const gchar *url);
@@ -137,6 +138,25 @@ serve_response (SoupServer *server, SoupServerMessage *message,
   gsize len;
   const gchar *data = g_bytes_get_data (representation, &len);
   soup_server_message_set_status (message, f->status, NULL);
+  if (f->status == 206)
+    {
+      const gchar *range = soup_message_headers_get_one (
+          soup_server_message_get_request_headers (message), "Range");
+      guint64 start = 0, end = 0;
+      if (range
+          && sscanf (range, "bytes=%" G_GUINT64_FORMAT "-%" G_GUINT64_FORMAT,
+                     &start, &end)
+                 == 2)
+        {
+          g_autofree gchar *content_range = g_strdup_printf (
+              "bytes %" G_GUINT64_FORMAT "-%" G_GUINT64_FORMAT
+              "/%" G_GUINT64_FORMAT,
+              start, start + g_bytes_get_size (f->body) - 1, end + 1);
+          soup_message_headers_replace (
+              soup_server_message_get_response_headers (message),
+              "Content-Range", content_range);
+        }
+    }
   soup_server_message_set_response (message, f->content_type,
                                     SOUP_MEMORY_COPY, data, len);
   if (!f->identity)
@@ -533,10 +553,91 @@ test_storage_status (gconstpointer data)
   fixture_clear (&f);
 }
 
+static void
+range_length_observed (SpotifyCdnFetcher *fetcher, gpointer owner,
+                        gint64 length, gpointer data)
+{
+  *(gint64 *) data = length;
+  (void) fetcher; (void) owner;
+}
+static void
+test_short_nonfinal_range (void)
+{
+  const guint8 payload[16] = {0}, key[16] = {0};
+  Fixture fixture = {0};
+  fixture_init (&fixture, g_bytes_new_static (payload, sizeof payload), "application/octet-stream", 206);
+  fixture.identity = TRUE;
+  g_autoptr(SpotifyCdnFetcher) fetcher = spotifygtk_cdn_fetcher_new ();
+  configure_catalogue_session (fetcher->session);
+  gint64 length = -1;
+  g_signal_connect (fetcher, "range-length", G_CALLBACK (range_length_observed), &length);
+  spotifygtk_cdn_fetch_chunk (fetcher, server_url, key, 4096, 32, &fixture, cdn_delivered, &fixture);
+  fixture_wait (&fixture);
+  g_assert_cmpint (length, ==, 4128);
+  fixture_clear (&fixture);
+}
+
+static gboolean normalization_received;
+static void
+normalization_values (const gfloat values[4], gpointer data)
+{
+  g_assert_cmpfloat (values[0], ==, -6);
+  g_assert_cmpfloat (values[1], ==, 1);
+  g_assert_cmpfloat (values[2], ==, -3);
+  g_assert_cmpfloat (values[3], ==, 1);
+  normalization_received = TRUE;
+  (void)data;
+}
+static void
+normalized_audio (GBytes *bytes, goffset offset, GError *error, gpointer data)
+{
+  Fixture *f = data;
+  g_assert_no_error (error);
+  g_assert_true (normalization_received);
+  gsize size;
+  const gchar *audio = g_bytes_get_data (bytes, &size);
+  g_assert_cmpuint (size, ==, 16);
+  g_assert_cmpmem (audio, 4, "OggS", 4);
+  g_assert_cmpint (offset, ==, 0);
+  f->done = TRUE;
+  g_main_loop_quit (f->loop);
+}
+static void
+test_spotify_normalization (void)
+{
+  guint8 plain[183] = { 0 }, key[16] = { 0 };
+  gfloat values[] = { -6, 1, -3, 1 };
+  for (guint i = 0; i < 4; i++)
+    {
+      guint32 bits;
+      memcpy (&bits, &values[i], 4);
+      bits = GUINT32_TO_LE (bits);
+      memcpy (plain + 144 + i * 4, &bits, 4);
+    }
+  memcpy (plain + 167, "OggS", 4);
+  GBytes *ciphertext = aes_ctr_decrypt (key, 0, plain, sizeof plain);
+  Fixture f = { 0 };
+  fixture_init (&f, ciphertext, "application/octet-stream", 206);
+  f.identity = TRUE;
+  g_autoptr (SpotifyCdnFetcher) fetcher = spotifygtk_cdn_fetcher_new ();
+  configure_catalogue_session (fetcher->session);
+  normalization_received = FALSE;
+  spotifygtk_cdn_fetch_normalized_initial (fetcher, server_url, key, 16, &f,
+                                           normalization_values,
+                                           normalized_audio, &f);
+  guint timer = g_timeout_add_seconds (5, timeout, NULL);
+  g_main_loop_run (f.loop);
+  g_source_remove (timer);
+  g_assert_true (f.done);
+  fixture_clear (&f);
+}
+
 int
 main (int argc, char **argv)
 {
   g_test_init (&argc, &argv, NULL);
+  g_test_add_func ("/playback/http/short-nonfinal-range", test_short_nonfinal_range);
+  g_test_add_func ("/playback/http/normalization", test_spotify_normalization);
   g_test_add_data_func ("/playback/http/cdn-idle-connection", GUINT_TO_POINTER (1), test_connection_after_idle);
   g_test_add_data_func ("/playback/http/storage-idle-connection", GUINT_TO_POINTER (0), test_connection_after_idle);
   const guint storage_statuses[] = { 200, 401, 403, 503 };

@@ -9,6 +9,7 @@
 
 struct _SpotifyNativePlayerService {
   GObject parent_instance;
+  SpotifyAudioOptions audio_options;
   GTask *task;
   GCancellable *cancellable;
   SpotifyNativeEngineControl *control;
@@ -508,6 +509,8 @@ start_uri_internal (SpotifyNativePlayerService *self,
   self->track_uri = g_strdup (track_uri);
   self->cancellable = g_cancellable_new ();
   self->control = spotifygtk_native_engine_control_new ();
+  spotifygtk_native_engine_control_set_audio_options (self->control,
+                                                      &self->audio_options);
   if (!keep_pause) self->paused_requested = FALSE;
   if (self->paused_requested)
     spotifygtk_native_engine_control_pause (self->control);
@@ -529,6 +532,8 @@ start_uri_internal (SpotifyNativePlayerService *self,
                                               self->volume_percent / 100.0);
   spotifygtk_native_engine_control_set_eq (self->control,
                                            self->eq_gains, self->eq_enabled);
+  spotifygtk_native_engine_control_set_audio_options (self->control,
+                                                      &self->audio_options);
   spotifygtk_native_engine_control_set_output_rate (self->control, self->output_rate);
   spotifygtk_native_engine_control_set_output_format (self->control,
                                                        self->output_bits, self->resampler_mode);
@@ -818,6 +823,7 @@ spotifygtk_player_service_class_init (SpotifyNativePlayerServiceClass *klass)
 
 static void spotifygtk_player_service_init (SpotifyNativePlayerService *self)
 {
+  self->audio_options = (SpotifyAudioOptions)SPOTIFY_AUDIO_OPTIONS_DEFAULT;
   self->inflight = g_ptr_array_new_with_free_func (inflight_track_free);
   self->state = SPOTIFYGTK_PLAYER_IDLE;
   self->volume_percent = 100;
@@ -898,4 +904,17 @@ spotifygtk_player_service_set_output_format (SpotifyNativePlayerService *self,
   if (self->control)
     spotifygtk_native_engine_control_set_output_format (self->control,
                                                          self->output_bits, self->resampler_mode);
+}
+
+void
+spotifygtk_player_service_set_audio_options (
+    SpotifyNativePlayerService *self, const SpotifyAudioOptions *options)
+{
+  self->audio_options = *options;
+  if (self->control)
+    spotifygtk_native_engine_control_set_audio_options (self->control,
+                                                        options);
+  for (guint i = 0; self->inflight && i < self->inflight->len; i++)
+    spotifygtk_native_engine_control_set_audio_options (
+        ((InflightTrack *)self->inflight->pdata[i])->control, options);
 }

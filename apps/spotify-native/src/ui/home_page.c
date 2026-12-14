@@ -1,9 +1,10 @@
 /* Personalised Home: bounded display-only shelves, no eager track hydration. */
 #include "home_page.h"
-#include "smooth_scroll.h"
-#include "settings.h"
-#include "cover_loader.h"
 #include "../log_file.h"
+#include "content_filter.h"
+#include "cover_loader.h"
+#include "settings.h"
+#include "smooth_scroll.h"
 #include <string.h>
 
 typedef struct {
@@ -25,6 +26,9 @@ typedef struct {
 
 struct _SpotifyGtkHomePage {
   GtkBox parent_instance;
+  guint filter_revision;
+  gboolean reveal_filters;
+  GtkWidget *filter_button;
   GtkLabel *greeting, *status;
   GtkWidget *status_box, *retry;
   GtkBox *content;
@@ -306,6 +310,8 @@ add_shelf (SpotifyGtkHomePage *self)
   gtk_widget_set_margin_bottom (GTK_WIDGET (s->subtitle), 12);
   gtk_box_append (GTK_BOX (s->box), GTK_WIDGET (s->subtitle));
   s->grid = spotifygtk_album_grid_new_shelf ();
+  g_object_set_data (G_OBJECT (s->grid), "content-filter-scope",
+    GUINT_TO_POINTER (SPOTIFYGTK_FILTER_DISCOVERY | SPOTIFYGTK_FILTER_RECOMMENDATIONS));
   spotifygtk_album_grid_set_home_style (s->grid);
   spotifygtk_album_grid_set_full_card_shelf (s->grid, TRUE);
   spotifygtk_album_grid_set_outer_viewport (s->grid, self->scroller);
@@ -356,6 +362,55 @@ spotifygtk_home_page_set_feed (SpotifyGtkHomePage *self, const SpotifyHomeFeed *
   }
   g_clear_pointer (&self->snapshot, g_bytes_unref);
   self->snapshot = g_bytes_ref (snapshot);
+  g_autoptr (SpotifyHomeFeed) visible_feed
+      = spotifygtk_content_filter_active (
+            spotifygtk_content_filter_get_default (),
+            SPOTIFYGTK_FILTER_DISCOVERY | SPOTIFYGTK_FILTER_RECOMMENDATIONS)
+            ? spotifygtk_home_feed_decode (snapshot)
+            : NULL;
+  guint hidden = 0;
+  for (guint section_index = 0;
+       visible_feed && section_index < visible_feed->sections->len;
+       section_index++)
+    {
+      SpotifyHomeSection *section
+          = visible_feed->sections->pdata[section_index];
+      g_autoptr (GPtrArray) demoted = g_ptr_array_new ();
+      guint i = 0;
+      while (i < section->cards->len)
+        {
+          SpotifyHomeCard *card = section->cards->pdata[i];
+          SpotifyNativeTrack item = { .uri = card->uri };
+          gboolean downrank = FALSE;
+          gboolean matched = spotifygtk_content_filter_blocked (
+              spotifygtk_content_filter_get_default (), &item,
+              SPOTIFYGTK_FILTER_DISCOVERY | SPOTIFYGTK_FILTER_RECOMMENDATIONS,
+              NULL, &downrank);
+          if (matched && !downrank)
+            hidden++;
+          if (matched && !self->reveal_filters)
+            {
+              if (downrank)
+                g_ptr_array_add (demoted,
+                                 g_ptr_array_steal_index (section->cards, i));
+              else
+                g_ptr_array_remove_index (section->cards, i);
+            }
+          else
+            i++;
+        }
+      for (guint j = 0; j < demoted->len; j++)
+        g_ptr_array_add (section->cards, demoted->pdata[j]);
+    }
+  gtk_widget_set_visible (self->filter_button,
+                          hidden > 0 || self->reveal_filters);
+  g_autofree gchar *filter_label
+      = self->reveal_filters
+            ? g_strdup ("Apply content filters")
+            : g_strdup_printf ("Reveal %u hidden items", hidden);
+  gtk_button_set_label (GTK_BUTTON (self->filter_button), filter_label);
+  if (visible_feed)
+    feed = visible_feed;
   guint count = MIN (feed->sections->len, SPOTIFYGTK_HOME_MAX_SECTIONS);
   gint jump = -1, fresh = -1;
   const SpotifyHomeCard *repeat = NULL;
@@ -735,8 +790,43 @@ create_rotation_tile (SpotifyGtkHomePage *self, const gchar *title, const gchar 
 }
 
 static void
+home_filters_changed (SpotifyGtkContentFilter *filter,
+                      SpotifyGtkHomePage *self)
+{
+  guint revision = spotifygtk_content_filter_revision (filter);
+  if (revision == self->filter_revision)
+    return;
+  self->filter_revision = revision;
+  if (!self->snapshot)
+    return;
+  g_autoptr (SpotifyHomeFeed) feed
+      = spotifygtk_home_feed_decode (self->snapshot);
+  g_clear_pointer (&self->snapshot, g_bytes_unref);
+  if (feed)
+    spotifygtk_home_page_set_feed (self, feed);
+  (void)filter;
+}
+
+static void
+reveal_home_filters (GtkButton *button, SpotifyGtkHomePage *self)
+{
+  self->reveal_filters = !self->reveal_filters;
+  if (!self->snapshot)
+    return;
+  g_autoptr (SpotifyHomeFeed) feed
+      = spotifygtk_home_feed_decode (self->snapshot);
+  g_clear_pointer (&self->snapshot, g_bytes_unref);
+  if (feed)
+    spotifygtk_home_page_set_feed (self, feed);
+  (void)button;
+}
+
+static void
 spotifygtk_home_page_init (SpotifyGtkHomePage *self)
 {
+  g_signal_connect_object (spotifygtk_content_filter_get_default (), "changed",
+                           G_CALLBACK (home_filters_changed), self, 0);
+
   self->shelves = g_ptr_array_new_with_free_func (g_free);
   self->grids = g_ptr_array_new ();
   self->covers_active = TRUE;
@@ -766,6 +856,11 @@ spotifygtk_home_page_init (SpotifyGtkHomePage *self)
   gtk_box_append (GTK_BOX (header), GTK_WIDGET (self->greeting));
   gtk_box_append (GTK_BOX (header), GTK_WIDGET (home_label ("Your music, right where you left it.", "dim-text")));
   gtk_box_append (self->content, header);
+  self->filter_button = gtk_button_new_with_label ("Reveal hidden items");
+  gtk_widget_set_visible (self->filter_button, FALSE);
+  g_signal_connect (self->filter_button, "clicked",
+                    G_CALLBACK (reveal_home_filters), self);
+  gtk_box_append (GTK_BOX (header), self->filter_button);
   self->status_box = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 12);
   self->status = GTK_LABEL (gtk_label_new ("Sign in to see your personalised Home. Local files are available in Library."));
   gtk_label_set_xalign (self->status, 0);

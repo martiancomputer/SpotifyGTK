@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include <gio/gio.h>
 #include <glib.h>
 
 G_BEGIN_DECLS
@@ -39,12 +40,14 @@ typedef struct {
    * cannot, and the caller lives with the tail playing out. */
   void     (*flush)   (SpotifyAudioOutput *self);
   void     (*close)   (SpotifyAudioOutput *self);
+  gint64 (*latency_us) (SpotifyAudioOutput *self);
 } AudioBackendVtable;
 
 struct _SpotifyAudioOutput {
   AudioBackendKind          kind;
   const AudioBackendVtable *vtable;
   gpointer                  backend_data;   /* backend-private state */
+  gchar *device;
   gint                      channels;
   gint                      format_bits;    /* signed little-endian PCM */
   guint8                   *pack_buffer;    /* reused for 24/32-bit widening */
@@ -81,5 +84,19 @@ gboolean output_pipewire_try_open (SpotifyAudioOutput *self, gint rate, gint cha
 gboolean output_pulse_try_open    (SpotifyAudioOutput *self, gint rate, gint channels);
 gboolean output_alsa_try_open     (SpotifyAudioOutput *self, gint rate, gint channels);
 gboolean output_wasapi_try_open   (SpotifyAudioOutput *self, gint rate, gint channels);
+
+typedef struct
+{
+  gchar *id;
+  gchar *name;
+} SpotifyAudioDevice;
+void spotifygtk_audio_device_free (gpointer device);
+void spotifygtk_output_list_devices_async (GCancellable *cancel,
+                                           GAsyncReadyCallback callback,
+                                           gpointer data);
+GPtrArray *spotifygtk_output_list_devices_finish (GAsyncResult *result,
+                                                  GError **error);
+void spotifygtk_output_set_device (const gchar *id, gboolean fallback);
+guint spotifygtk_output_device_generation (void);
 
 G_END_DECLS

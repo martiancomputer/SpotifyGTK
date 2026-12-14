@@ -17,6 +17,14 @@ they were recorded. Use the source and commit history to check later changes.
 The native application is written in C with GTK4/libadwaita. Rust, Glycin,
 Electron, and a Rust image runtime are intentionally not dependencies.
 
+## Current overhaul
+
+The [validation report](overhaul-validation.md) records the current search,
+collection synchronization, local-index, content-filter, audio, renderer, and
+memory work. The [filter guide](content-filters.md) and [audio guide](audio.md)
+describe the user controls and their limits. Historical investigations below
+retain their original context.
+
 ## Project shape
 
 ```text
@@ -642,3 +650,6 @@ cache and the CA bundle, and the optional libsoup probe runs from inside
 - [Connect research](../research/connect/) — Connect protocol notes.
 - [Windows README](../apps/spotify-native-windows/README.md) — Windows build.
 - [Third-party licenses](../THIRD_PARTY_LICENSES) — attribution obligations.
+
+The [LLVM residency report](llvm-residency.md) contains the independent mapping
+reproducer and the boundary of the upstream kernel investigation.

@@ -215,6 +215,7 @@ GPtrArray *spotifygtk_track_list_snapshot (SpotifyGtkTrackList *self);
 
 
 const SpotifyNativeTrack *spotifygtk_track_list_first_track (SpotifyGtkTrackList *self);
-gint spotifygtk_track_list_track_index (SpotifyGtkTrackList *self, const SpotifyNativeTrack *target);
+GPtrArray *spotifygtk_track_list_snapshot_for_track (
+    SpotifyGtkTrackList *self, const SpotifyNativeTrack *target, gint *index);
 
 G_END_DECLS

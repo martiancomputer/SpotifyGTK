@@ -5,6 +5,7 @@ audio_engine_sources = files(
   'decoder.c',
   'local_playback.c',
   'output.c',
+  'output_devices.c',
 )
 
 # One backend family per platform: the POSIX sound servers do not exist on

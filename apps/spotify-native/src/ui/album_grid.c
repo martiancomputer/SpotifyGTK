@@ -37,6 +37,7 @@
  */
 
 #include "album_grid.h"
+#include "content_filter.h"
 #include "context_menu.h"
 #include "cover_loader.h"
 #include "smooth_scroll.h"
@@ -1256,6 +1257,15 @@ card_apply_item (SpotifyGtkAlbumGrid *self, GtkWidget *card, SpotifyGtkAlbumItem
   if (!art || !title || !sub)
     return;
 
+  guint filter_scope = GPOINTER_TO_UINT (g_object_get_data (G_OBJECT (self), "content-filter-scope"));
+  if (filter_scope) {
+    SpotifyNativeTrack candidate = { .uri = item->uri };
+    const gchar *reason = NULL;
+    gboolean downrank;
+    spotifygtk_content_filter_blocked (spotifygtk_content_filter_get_default (), &candidate,
+      filter_scope, &reason, &downrank);
+    gtk_widget_set_tooltip_text (card, reason);
+  }
   gtk_label_set_text (GTK_LABEL (title), item->name ? item->name : "Unknown album");
   gtk_label_set_text (GTK_LABEL (sub), item->artist ? item->artist : "");
   /* Empty metadata must occupy the same caption slot as resolved metadata.
@@ -1522,6 +1532,29 @@ spotifygtk_album_grid_clear (SpotifyGtkAlbumGrid *self)
   g_list_store_remove_all (self->store);
 }
 
+void
+spotifygtk_album_grid_reset_shelf (SpotifyGtkAlbumGrid *self)
+{
+  if (self->wrap)
+    return;
+  spotifygtk_smooth_scroll_cancel (GTK_SCROLLED_WINDOW (self->scroller));
+  GtkListView *view = GTK_LIST_VIEW (self->view);
+  GtkSelectionModel *selection = gtk_list_view_get_model (view);
+  if (!selection)
+    return;
+  /* A new query has no meaningful anchor in the preceding query's rows.
+   * Reattach the same selection model to clear GTK's private anchor and
+   * pending focus-scroll request before it allocates the replacement. */
+  g_object_ref (selection);
+  gtk_list_view_set_model (view, NULL);
+  if (self->vadj)
+    gtk_adjustment_set_value (self->vadj,
+                              gtk_adjustment_get_lower (self->vadj));
+  gtk_list_view_set_model (view, selection);
+  g_object_unref (selection);
+  if (g_list_model_get_n_items (G_LIST_MODEL (self->store)))
+    gtk_list_view_scroll_to (view, 0, GTK_LIST_SCROLL_NONE, NULL);
+}
 
 /*
  * Add one card directly, rather than deriving it from a track list.
@@ -1581,33 +1614,44 @@ set_card_specs (SpotifyGtkAlbumGrid       *self,
     return;
   }
 
-  spotifygtk_album_grid_release_covers (self);
+  guint previous_count = g_list_model_get_n_items (G_LIST_MODEL (self->store));
+  guint common = 0;
+  while (common < MIN (previous_count, n_cards))
+    {
+      g_autoptr (SpotifyGtkAlbumItem) existing
+          = g_list_model_get_item (G_LIST_MODEL (self->store), common);
+      if (g_strcmp0 (existing->uri, cards[common].uri))
+        break;
+      update_card_metadata (
+          self, existing, cards[common].title ?: cards[common].uri,
+          cards[common].subtitle ?: "", cards[common].cover_id,
+          pending
+              && (g_str_has_prefix (cards[common].uri, "spotify:playlist:")
+                  || g_str_has_prefix (cards[common].uri, "spotify:artist:")));
+      common++;
+    }
+  if (!common)
+    spotifygtk_album_grid_release_covers (self);
 
   g_autofree gpointer *items = g_new0 (gpointer, MAX (n_cards, 1));
   guint n = 0;
-  for (guint i = 0; i < n_cards; i++) {
-    if (!cards[i].uri)
-      continue;
-    SpotifyGtkAlbumItem *item = album_item_new (
-      cards[i].uri,
-      cards[i].title ? cards[i].title : cards[i].uri,
-      cards[i].subtitle ? cards[i].subtitle : "",
-      cards[i].cover_id);
-    item->pending = pending &&
-      (g_str_has_prefix (cards[i].uri, "spotify:playlist:") ||
-       g_str_has_prefix (cards[i].uri, "spotify:artist:"));
-    items[n++] = item;
-  }
+  for (guint i = common; i < n_cards; i++)
+    {
+      if (!cards[i].uri)
+        continue;
+      SpotifyGtkAlbumItem *item = album_item_new (
+          cards[i].uri, cards[i].title ? cards[i].title : cards[i].uri,
+          cards[i].subtitle ? cards[i].subtitle : "", cards[i].cover_id);
+      item->pending
+          = pending
+            && (g_str_has_prefix (cards[i].uri, "spotify:playlist:")
+                || g_str_has_prefix (cards[i].uri, "spotify:artist:"));
+      items[n++] = item;
+    }
 
-  g_list_store_splice (self->store, 0,
-                       g_list_model_get_n_items (G_LIST_MODEL (self->store)),
-                       items, n);
+  g_list_store_splice (self->store, common, previous_count - common, items, n);
   if (self->outer_model) schedule_grid_settle (self);
 
-  if (self->full_card_shelf && self->vadj) {
-    spotifygtk_smooth_scroll_cancel (GTK_SCROLLED_WINDOW (self->scroller));
-    gtk_adjustment_set_value (self->vadj, gtk_adjustment_get_lower (self->vadj));
-  }
 
   for (guint i = 0; i < n; i++)
     g_object_unref (items[i]);

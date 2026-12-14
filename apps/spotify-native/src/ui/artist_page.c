@@ -1217,3 +1217,9 @@ spotifygtk_artist_page_new (void)
 {
   return g_object_new (SPOTIFYGTK_TYPE_ARTIST_PAGE, NULL);
 }
+
+const gchar *
+spotifygtk_artist_page_get_uri (SpotifyGtkArtistPage *self)
+{
+  return self->current_uri;
+}

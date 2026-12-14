@@ -28,7 +28,11 @@ struct _SpotifyGtkSettings {
   gchar *shortcuts[SPOTIFYGTK_SHORTCUT_COUNT];
 
   gboolean eq_enabled;
+  SpotifyAudioOptions audio_options;
+  gchar *output_device;
+  gboolean output_fallback;
   gboolean aggressive_filtering;
+  SpotifyGtkSearchMode search_mode;
   gboolean compact_mode;
   gboolean show_playlists_separately;
   gboolean page_crossfade;
@@ -105,6 +109,7 @@ spotifygtk_settings_finalize (GObject *object)
   SpotifyGtkSettings *self = SPOTIFYGTK_SETTINGS (object);
   spotifygtk_settings_flush (self);
   for (guint i = 0; i < SPOTIFYGTK_SHORTCUT_COUNT; i++) g_free (self->shortcuts[i]);
+  g_clear_pointer (&self->output_device, g_free);
   g_clear_pointer (&self->path, g_free);
   g_clear_pointer (&self->pins, g_ptr_array_unref);
   g_clear_pointer (&self->local_directories, g_ptr_array_unref);
@@ -170,9 +175,53 @@ load (SpotifyGtkSettings *self)
     }
   }
 
+  if (g_key_file_has_key (kf, SETTINGS_GROUP, "streaming-quality", NULL))
+    {
+      guint quality = g_key_file_get_integer (kf, SETTINGS_GROUP,
+                                              "streaming-quality", NULL);
+      if (quality == 96 || quality == 160 || quality == 320)
+        self->audio_options.quality = quality;
+    }
+  self->audio_options.crossfade_seconds = CLAMP (
+      g_key_file_get_integer (kf, SETTINGS_GROUP, "crossfade-seconds", NULL),
+      0, 12);
+  self->audio_options.normalization = CLAMP (
+      g_key_file_get_integer (kf, SETTINGS_GROUP, "normalization", NULL), 0,
+      2);
+  guint buffering
+      = g_key_file_get_integer (kf, SETTINGS_GROUP, "buffer-seconds", NULL);
+  if (buffering == 5 || buffering == 30 || buffering == 60)
+    self->audio_options.buffer_seconds = buffering;
+  self->audio_options.preamp_db = CLAMP (
+      g_key_file_get_double (kf, SETTINGS_GROUP, "preamp-db", NULL), -24, 6);
+  self->audio_options.balance = CLAMP (
+      g_key_file_get_double (kf, SETTINGS_GROUP, "channel-balance", NULL), -1,
+      1);
+  if (!isfinite (self->audio_options.preamp_db))
+    self->audio_options.preamp_db = 0;
+  if (!isfinite (self->audio_options.balance))
+    self->audio_options.balance = 0;
+  self->audio_options.mono
+      = g_key_file_get_boolean (kf, SETTINGS_GROUP, "mono", NULL);
+  self->audio_options.swap
+      = g_key_file_get_boolean (kf, SETTINGS_GROUP, "swap-channels", NULL);
+  self->audio_options.clipping_protection = g_key_file_get_boolean (
+      kf, SETTINGS_GROUP, "clipping-protection", NULL);
+  self->audio_options.eq_headroom
+      = g_key_file_get_boolean (kf, SETTINGS_GROUP, "eq-headroom", NULL);
+  self->output_device
+      = g_key_file_get_string (kf, SETTINGS_GROUP, "output-device", NULL);
+  if (g_key_file_has_key (kf, SETTINGS_GROUP, "output-fallback", NULL))
+    self->output_fallback
+        = g_key_file_get_boolean (kf, SETTINGS_GROUP, "output-fallback", NULL);
   self->eq_enabled = g_key_file_get_boolean (kf, SETTINGS_GROUP, "eq-enabled", NULL);
   self->aggressive_filtering =
     g_key_file_get_boolean (kf, SETTINGS_GROUP, "aggressive-filtering", NULL);
+  gint search_mode
+      = g_key_file_has_key (kf, SETTINGS_GROUP, "search-mode", NULL)
+            ? g_key_file_get_integer (kf, SETTINGS_GROUP, "search-mode", NULL)
+            : self->aggressive_filtering;
+  self->search_mode = CLAMP (search_mode, 0, 2);
   if (g_key_file_has_key (kf, SETTINGS_GROUP, "compact-mode", NULL))
     self->compact_mode =
       g_key_file_get_boolean (kf, SETTINGS_GROUP, "compact-mode", NULL);
@@ -223,7 +272,7 @@ load (SpotifyGtkSettings *self)
   g_autofree gdouble *g = g_key_file_get_double_list (kf, SETTINGS_GROUP,
                                                       "eq-gains", &n, NULL);
   for (gsize i = 0; g && i < n && i < SPOTIFYGTK_SETTINGS_EQ_BANDS; i++)
-    self->eq_gains[i] = CLAMP (g[i], -12.0, 12.0);
+    self->eq_gains[i] = isfinite (g[i]) ? CLAMP (g[i], -12.0, 12.0) : 0;
 
   /* Pins. The three lists are written together, but a hand-edited file may
    * disagree, so this walks the shortest and drops the rest rather than
@@ -282,6 +331,32 @@ save (SpotifyGtkSettings *self)
   g_key_file_set_integer (kf, SETTINGS_GROUP, "resampler-mode", self->resampler_mode);
   g_key_file_set_integer (kf, SETTINGS_GROUP, "renderer", self->renderer);
   g_key_file_set_boolean (kf, SETTINGS_GROUP, "eq-enabled", self->eq_enabled);
+  g_key_file_set_integer (kf, SETTINGS_GROUP, "search-mode",
+                          self->search_mode);
+  g_key_file_set_string (kf, SETTINGS_GROUP, "output-device",
+                         self->output_device ?: "");
+  g_key_file_set_boolean (kf, SETTINGS_GROUP, "output-fallback",
+                          self->output_fallback);
+  g_key_file_set_integer (kf, SETTINGS_GROUP, "crossfade-seconds",
+                          self->audio_options.crossfade_seconds);
+  g_key_file_set_integer (kf, SETTINGS_GROUP, "normalization",
+                          self->audio_options.normalization);
+  g_key_file_set_integer (kf, SETTINGS_GROUP, "streaming-quality",
+                          self->audio_options.quality);
+  g_key_file_set_integer (kf, SETTINGS_GROUP, "buffer-seconds",
+                          self->audio_options.buffer_seconds);
+  g_key_file_set_double (kf, SETTINGS_GROUP, "preamp-db",
+                         self->audio_options.preamp_db);
+  g_key_file_set_double (kf, SETTINGS_GROUP, "channel-balance",
+                         self->audio_options.balance);
+  g_key_file_set_boolean (kf, SETTINGS_GROUP, "mono",
+                          self->audio_options.mono);
+  g_key_file_set_boolean (kf, SETTINGS_GROUP, "swap-channels",
+                          self->audio_options.swap);
+  g_key_file_set_boolean (kf, SETTINGS_GROUP, "clipping-protection",
+                          self->audio_options.clipping_protection);
+  g_key_file_set_boolean (kf, SETTINGS_GROUP, "eq-headroom",
+                          self->audio_options.eq_headroom);
   g_key_file_set_boolean (kf, SETTINGS_GROUP, "aggressive-filtering",
                           self->aggressive_filtering);
   g_key_file_set_boolean (kf, SETTINGS_GROUP, "compact-mode",
@@ -369,6 +444,8 @@ save (SpotifyGtkSettings *self)
 static void
 spotifygtk_settings_init (SpotifyGtkSettings *self)
 {
+  self->audio_options = (SpotifyAudioOptions)SPOTIFY_AUDIO_OPTIONS_DEFAULT;
+  self->output_fallback = TRUE;
   self->theme       = SPOTIFYGTK_THEME_DARK;
   self->media_mode  = SPOTIFYGTK_MEDIA_FULL;
   self->sample_rate = SPOTIFYGTK_SAMPLE_RATE_DEFAULT;
@@ -644,7 +721,7 @@ gboolean
 spotifygtk_settings_get_aggressive_filtering (SpotifyGtkSettings *self)
 {
   g_return_val_if_fail (SPOTIFYGTK_IS_SETTINGS (self), FALSE);
-  return self->aggressive_filtering;
+  return self->search_mode != SPOTIFYGTK_SEARCH_STANDARD;
 }
 
 void
@@ -656,6 +733,8 @@ spotifygtk_settings_set_aggressive_filtering (SpotifyGtkSettings *self,
   if (self->aggressive_filtering == enabled)
     return;
   self->aggressive_filtering = enabled;
+  self->search_mode
+      = enabled ? SPOTIFYGTK_SEARCH_AGGRESSIVE : SPOTIFYGTK_SEARCH_STANDARD;
   save (self);
   g_signal_emit (self, signals[CHANGED], 0);
 }
@@ -843,6 +922,8 @@ spotifygtk_settings_set_eq_band (SpotifyGtkSettings *self, guint band, gdouble g
   g_return_if_fail (SPOTIFYGTK_IS_SETTINGS (self));
   if (band >= SPOTIFYGTK_SETTINGS_EQ_BANDS)
     return;
+  if (!isfinite (gain_db))
+    return;
   gdouble v = CLAMP (gain_db, -12.0, 12.0);
   if (self->eq_gains[band] == v)
     return;
@@ -982,4 +1063,85 @@ spotifygtk_settings_remove_pin (SpotifyGtkSettings *self, const gchar *uri)
       return;
     }
   }
+}
+
+SpotifyGtkSearchMode
+spotifygtk_settings_get_search_mode (SpotifyGtkSettings *self)
+{
+  return self->search_mode;
+}
+
+void
+spotifygtk_settings_set_search_mode (SpotifyGtkSettings *self,
+                                     SpotifyGtkSearchMode mode)
+{
+  if (mode > SPOTIFYGTK_SEARCH_STRICT || self->search_mode == mode)
+    return;
+  self->search_mode = mode;
+  self->aggressive_filtering = mode != SPOTIFYGTK_SEARCH_STANDARD;
+  save (self);
+  g_signal_emit (self, signals[CHANGED], 0);
+}
+
+const SpotifyAudioOptions *
+spotifygtk_settings_get_audio_options (SpotifyGtkSettings *self)
+{
+  return &self->audio_options;
+}
+void
+spotifygtk_settings_set_audio_options (SpotifyGtkSettings *self,
+                                       const SpotifyAudioOptions *options)
+{
+  SpotifyAudioOptions next = *options;
+  if (next.normalization > 2 || next.crossfade_seconds > 12)
+    return;
+  if (next.quality != 96 && next.quality != 160 && next.quality != 320)
+    return;
+  if (next.buffer_seconds != 5 && next.buffer_seconds != 30
+      && next.buffer_seconds != 60)
+    return;
+  if (!isfinite (next.preamp_db) || !isfinite (next.balance))
+    return;
+  next.preamp_db = CLAMP (next.preamp_db, -24, 6);
+  next.balance = CLAMP (next.balance, -1, 1);
+  const SpotifyAudioOptions *old = &self->audio_options;
+  if (next.quality == old->quality
+      && next.buffer_seconds == old->buffer_seconds
+      && next.crossfade_seconds == old->crossfade_seconds
+      && next.normalization == old->normalization
+      && next.preamp_db == old->preamp_db && next.balance == old->balance
+      && next.mono == old->mono && next.swap == old->swap
+      && next.clipping_protection == old->clipping_protection
+      && next.eq_headroom == old->eq_headroom)
+    return;
+  self->audio_options = next;
+  save (self);
+  g_signal_emit (self, signals[CHANGED], 0);
+}
+
+const gchar *
+spotifygtk_settings_get_output_device (SpotifyGtkSettings *self)
+{
+  return self->output_device;
+}
+gboolean
+spotifygtk_settings_get_output_fallback (SpotifyGtkSettings *self)
+{
+  return self->output_fallback;
+}
+void
+spotifygtk_settings_set_output_device (SpotifyGtkSettings *self,
+                                       const gchar *id, gboolean fallback)
+{
+  if (id && strlen (id) > 1024)
+    return;
+  if (g_strcmp0 (id, self->output_device) == 0
+      && self->output_fallback == fallback)
+    return;
+  gchar *copy = g_strdup (id);
+  g_free (self->output_device);
+  self->output_device = copy;
+  self->output_fallback = fallback;
+  save (self);
+  g_signal_emit (self, signals[CHANGED], 0);
 }

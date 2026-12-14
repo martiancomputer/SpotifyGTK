@@ -79,12 +79,27 @@ pulse_close (SpotifyAudioOutput *self)
 #endif
 }
 
+static gint64
+pulse_latency_us (SpotifyAudioOutput *self)
+{
+#if HAVE_PULSE
+  PulseData *data = self->backend_data;
+  int error = 0;
+  pa_usec_t latency = pa_simple_get_latency (data->stream, &error);
+  return latency == (pa_usec_t)-1 ? -1 : (gint64)latency;
+#else
+  return -1;
+#endif
+}
+
 static const AudioBackendVtable PULSE_VTABLE = {
-  .write      = pulse_write,
-  .set_volume = NULL,   /* volume handled via PulseAudio's per-stream cork/volume API later */
-  .drain      = pulse_drain,
-  .flush      = pulse_flush,
-  .close      = pulse_close,
+  .write = pulse_write,
+  .set_volume = NULL, /* volume handled via PulseAudio's per-stream cork/volume
+                         API later */
+  .drain = pulse_drain,
+  .flush = pulse_flush,
+  .close = pulse_close,
+  .latency_us = pulse_latency_us,
 };
 
 gboolean
@@ -99,9 +114,9 @@ output_pulse_try_open (SpotifyAudioOutput *self, gint rate, gint channels)
   };
 
   int error = 0;
-  pa_simple *stream = pa_simple_new (
-    NULL, "SpotifyGTK", PA_STREAM_PLAYBACK, NULL,
-    "Music playback", &spec, NULL, NULL, &error);
+  pa_simple *stream
+      = pa_simple_new (NULL, "SpotifyGTK", PA_STREAM_PLAYBACK, self->device,
+                       "Music playback", &spec, NULL, NULL, &error);
 
   if (!stream) {
     g_message ("PulseAudio unavailable: %s", pa_strerror (error));

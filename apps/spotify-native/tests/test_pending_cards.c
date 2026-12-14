@@ -47,3 +47,21 @@ int main (int argc, char **argv)
   g_test_add_func ("/cards/artist-playlist-pending", test_artist_and_playlist_pending);
   return g_test_run ();
 }
+
+/* Policy is outside this card recycling fixture. Its grids have no filter
+ * scope, so the widget must never consult the application filter service. */
+SpotifyGtkContentFilter *
+spotifygtk_content_filter_get_default (void)
+{
+  g_assert_not_reached ();
+}
+
+gboolean
+spotifygtk_content_filter_blocked (SpotifyGtkContentFilter *self,
+                                   const SpotifyNativeTrack *track,
+                                   SpotifyGtkFilterScope scope,
+                                   const gchar **reason,
+                                   gboolean *downrank)
+{
+  g_assert_not_reached ();
+}

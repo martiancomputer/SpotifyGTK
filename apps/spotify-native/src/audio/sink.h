@@ -131,4 +131,22 @@ gint spotifygtk_audio_sink_device_rate (SpotifyAudioSink *self);
  */
 void spotifygtk_audio_sink_shutdown (SpotifyAudioSink *self);
 
+typedef struct
+{
+  gint source_rate, decoded_bits, output_rate, output_bits;
+  gint resampler_mode;
+  gboolean resampling;
+  guint64 queued_frames, underruns;
+  gboolean running, paused;
+  gchar backend[32], device[128];
+  SpotifyAudioOptions options;
+  SpotifyAudioSourceInfo source;
+  gint64 latency_us;
+} SpotifyAudioDiagnostics;
+void spotifygtk_audio_sink_diagnostics (SpotifyAudioSink *self,
+                                        SpotifyAudioDiagnostics *diagnostics);
+
+void spotifygtk_audio_sink_enable_diagnostics (SpotifyAudioSink *self,
+                                               gboolean enabled);
+
 G_END_DECLS

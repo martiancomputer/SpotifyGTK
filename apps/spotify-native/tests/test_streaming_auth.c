@@ -19,6 +19,8 @@
 #include "spotify/clienttoken.h"
 #include "native_engine.h"
 #include "audio/sink.h"
+#include "ui/local_catalog.h"
+#include "ui/settings.h"
 #if SPOTIFYGTK_TEST_VORBISENC
 #include <vorbis/vorbisenc.h>
 #endif
@@ -801,6 +803,106 @@ test_storage_resolve_repeated_cdnurl_parsing (void)
   g_byte_array_free (response, TRUE);
 }
 
+static void
+test_device_failure_checkpoint (void)
+{
+  SpotifyNativeEngineControl *control = spotifygtk_native_engine_control_new ();
+  spotifygtk_native_engine_control_report_position (control, 1000, 1000);
+  spotifygtk_native_engine_control_report_buffered_position (control, 5000, 1000);
+  spotifygtk_native_engine_control_discard_buffered (control);
+  g_assert_cmpint (spotifygtk_native_engine_control_get_resume_position_ms (control), ==, 1000);
+  spotifygtk_native_engine_control_request_seek (control, 0);
+  gint64 target;
+  g_assert_true (spotifygtk_native_engine_control_take_seek (control, &target));
+  spotifygtk_native_engine_control_discard_buffered (control);
+  g_assert_cmpint (spotifygtk_native_engine_control_get_resume_position_ms (control), ==, 0);
+  spotifygtk_native_engine_control_free (control);
+}
+
+static void
+test_additional_dsp (void)
+{
+  SpotifyNativeEngineControl *control
+      = spotifygtk_native_engine_control_new ();
+  gint16 pcm[2048];
+  for (guint i = 0; i < G_N_ELEMENTS (pcm); i++)
+    pcm[i] = i % 2 ? -4000 : 12000;
+  gint16 original[2048];
+  memcpy (original, pcm, sizeof pcm);
+  spotifygtk_native_engine_control_apply_volume (control, pcm, 1024, 2);
+  g_assert_cmpmem (pcm, sizeof pcm, original, sizeof original);
+  SpotifyAudioOptions options = SPOTIFY_AUDIO_OPTIONS_DEFAULT;
+  options.mono = TRUE;
+  options.preamp_db = -6.020599913;
+  spotifygtk_native_engine_control_set_audio_options (control, &options);
+  spotifygtk_native_engine_control_apply_volume (control, pcm, 1024, 2);
+  g_assert_cmpint (ABS (pcm[2046] - 2000), <=, 1);
+  g_assert_cmpint (ABS (pcm[2047] - 2000), <=, 1);
+  options.mono = FALSE;
+  options.preamp_db = 0;
+  options.swap = TRUE;
+  spotifygtk_native_engine_control_set_audio_options (control, &options);
+  memcpy (pcm, original, sizeof pcm);
+  spotifygtk_native_engine_control_apply_volume (control, pcm, 1024, 2);
+  g_assert_cmpint (pcm[2046], ==, -4000);
+  g_assert_cmpint (pcm[2047], ==, 12000);
+  spotifygtk_native_engine_control_free (control);
+}
+
+static void
+test_null_output_integration (void)
+{
+  const gchar *device = g_getenv ("SPOTIFYGTK_TEST_OUTPUT_DEVICE");
+  if (!device) { g_test_skip ("Requires an explicitly supplied isolated null output"); return; }
+  guint seconds = 1;
+  const gchar *duration = g_getenv ("SPOTIFYGTK_AUDIO_TEST_SECONDS");
+  if (duration) seconds = CLAMP (g_ascii_strtoull (duration, NULL, 10), 1, 30);
+  spotifygtk_output_set_device (device, FALSE);
+  SpotifyAudioSink *sink = spotifygtk_audio_sink_get ();
+  SpotifyNativeEngineControl *controls[2];
+  guint64 slots[2];
+  for (guint i = 0; i < 2; i++) {
+    controls[i] = spotifygtk_native_engine_control_new ();
+    SpotifyAudioOptions options = SPOTIFY_AUDIO_OPTIONS_DEFAULT;
+    options.crossfade_seconds = 1;
+    spotifygtk_native_engine_control_set_audio_options (controls[i], &options);
+    spotifygtk_native_engine_control_set_output_rate (controls[i], 96000);
+    spotifygtk_native_engine_control_set_output_format (controls[i], 24, 0);
+    spotifygtk_native_engine_control_pause (controls[i]);
+    slots[i] = spotifygtk_audio_sink_begin_track (sink, controls[i], NULL);
+    guint rate = i ? 48000 : 44100;
+    for (guint offset = 0; offset < rate * seconds; offset += 512) {
+      PcmFrame *frame = g_new0 (PcmFrame, 1);
+      frame->channels = 2; frame->sample_rate = rate; frame->n_frames = MIN (512, rate * seconds - offset);
+      frame->samples = g_new (gint16, frame->n_frames * 2);
+      for (guint j = 0; j < frame->n_frames; j++)
+        frame->samples[2*j] = frame->samples[2*j+1] = 6000 * sin (2 * G_PI * 440 * (offset+j) / rate);
+      g_assert_true (spotifygtk_audio_sink_push (sink, slots[i], frame));
+    }
+    spotifygtk_audio_sink_end_track (sink, slots[i]);
+  }
+  spotifygtk_native_engine_control_resume (controls[0]);
+  spotifygtk_native_engine_control_resume (controls[1]);
+  const gchar *index_root = g_getenv ("SPOTIFYGTK_TEST_INDEX_ROOT");
+  if (index_root) {
+    spotifygtk_settings_add_local_directory (spotifygtk_settings_get_default (), index_root);
+    spotifygtk_local_catalog_get_default ();
+  }
+  gint64 deadline = g_get_monotonic_time () + (seconds * 2 + 10) * G_USEC_PER_SEC;
+  while (!spotifygtk_audio_sink_track_done (sink, slots[1]) && g_get_monotonic_time () < deadline)
+    { while (g_main_context_iteration (NULL, FALSE)); g_usleep (1000); }
+  g_assert_false (spotifygtk_audio_sink_failed (sink));
+  g_assert_true (spotifygtk_audio_sink_track_done (sink, slots[1]));
+  SpotifyAudioDiagnostics diagnostics;
+  spotifygtk_audio_sink_diagnostics (sink, &diagnostics);
+  g_assert_cmpint (diagnostics.output_rate, ==, 96000);
+  g_assert_cmpint (diagnostics.output_bits, ==, 24);
+  g_assert_cmpstr (diagnostics.backend, ==, "PulseAudio");
+  g_assert_cmpuint (diagnostics.underruns, ==, 0);
+  spotifygtk_audio_sink_shutdown (sink);
+  for (guint i = 0; i < 2; i++) spotifygtk_native_engine_control_free (controls[i]);
+}
+
 int
 main (int argc, char *argv[])
 {
@@ -808,6 +910,9 @@ main (int argc, char *argv[])
   g_test_add_data_func ("/playback/recovery/signed-url", GUINT_TO_POINTER (0), test_stream_recovery);
   g_test_add_data_func ("/playback/recovery/expired-credentials", GUINT_TO_POINTER (1), test_stream_recovery);
   g_test_add_func ("/playback/recovery/refusal-bounded", test_recovery_refusal_is_bounded);
+  g_test_add_func ("/audio/null-output", test_null_output_integration);
+  g_test_add_func ("/audio/device-failure-checkpoint", test_device_failure_checkpoint);
+  g_test_add_func ("/audio/additional-dsp", test_additional_dsp);
   g_test_add_func ("/playback/recovery/cancel-and-stale", test_recovery_cancellation_and_stale_range);
   g_test_add_func ("/playback/recovery/checkpoint", test_resume_checkpoint);
   g_test_add_func ("/playback/recovery/initial-seek-no-zero-pcm", test_initial_resume_seek);

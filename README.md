@@ -52,7 +52,9 @@ add your music folders in Settings.
 ## Help and documentation
 
 The [user guide](docs/user-guide.md) covers playback, playlists, local files,
-appearance, and common problems.
+appearance, and common problems. The [audio guide](docs/audio.md) explains sound
+settings, and the [content-filter guide](docs/content-filters.md) covers
+subscriptions and personal rules.
 
 For development and technical details, see the
 [engineering guide](docs/README.md) and [build instructions](docs/building.md).

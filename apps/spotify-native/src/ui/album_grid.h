@@ -164,6 +164,7 @@ void spotifygtk_album_grid_reload_covers (SpotifyGtkAlbumGrid *self);
 gboolean spotifygtk_album_grid_remove_uri (SpotifyGtkAlbumGrid *self, const gchar *uri);
 
 void spotifygtk_album_grid_clear (SpotifyGtkAlbumGrid *self);
+void spotifygtk_album_grid_reset_shelf (SpotifyGtkAlbumGrid *self);
 
 /* Inset the cards while leaving the scrollbar flush with the widget edge.
  * Use this rather than a margin on the widget itself, which would push the

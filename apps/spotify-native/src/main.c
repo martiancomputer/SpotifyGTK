@@ -50,27 +50,28 @@
  *   token silently until it needs a refresh or you revoke it)
  */
 
+#include "audio/decoder.h"
+#include "audio/dsp.h"
+#include "audio/output.h"
+#include "audio/resampler.h"
+#include "audio/sink.h"
 #include "config.h"
-#include "spotify/shannon.h"
+#include "log_file.h"
+#include "native_engine.h"
 #include "spotify/ap.h"
-#include "spotify/native_auth.h"
-#include "spotify/clienttoken.h"
-#include "spotify/login5.h"
-#include "spotify/spclient.h"
-#include "spotify/session.h"
 #include "spotify/audio_key.h"
 #include "spotify/cdn.h"
-#include "spotify/mercury.h"
+#include "spotify/clienttoken.h"
 #include "spotify/collection.h"
+#include "spotify/login5.h"
+#include "spotify/mercury.h"
+#include "spotify/native_auth.h"
 #include "spotify/playlist.h"
 #include "spotify/protobuf_min.h"
-#include "audio/decoder.h"
-#include "audio/sink.h"
-#include "audio/dsp.h"
-#include "audio/resampler.h"
-#include "audio/output.h"
-#include "native_engine.h"
-#include "log_file.h"
+#include "spotify/session.h"
+#include "spotify/shannon.h"
+#include "spotify/spclient.h"
+#include <math.h>
 
 #include <glib.h>
 #include <string.h>
@@ -88,6 +89,12 @@ struct _SpotifyNativeEngineControl {
   GMutex  lock;
   GCond   cond;
   gboolean paused;
+  SpotifyAudioOptions audio_options;
+  SpotifyAudioSourceInfo source_info;
+  gdouble extra_gain;
+  gdouble extra_gain_target;
+  gdouble normalization[2];
+  gdouble channel_matrix[4];
   gdouble  volume;         /* 0.0 - 1.0 */
   gboolean volume_dirty;   /* set by the UI, cleared once the output applies it */
   guint64  played_frames;  /* cumulative PCM frames written to the device */
@@ -123,6 +130,10 @@ spotifygtk_native_engine_control_new (void)
   g_atomic_ref_count_init (&control->refs);
   g_mutex_init (&control->lock);
   g_cond_init (&control->cond);
+  control->audio_options = (SpotifyAudioOptions)SPOTIFY_AUDIO_OPTIONS_DEFAULT;
+  control->extra_gain = control->extra_gain_target = 1.0;
+  control->normalization[0] = control->normalization[1] = 1.0;
+  control->channel_matrix[0] = control->channel_matrix[3] = 1.0;
   control->volume = 1.0;
   control->volume_dirty = TRUE;   /* apply once as soon as the output opens */
   control->eq = spotifygtk_eq_new ();
@@ -235,6 +246,31 @@ spotifygtk_native_engine_control_set_volume (SpotifyNativeEngineControl *control
   g_mutex_unlock (&control->lock);
 }
 
+static gdouble
+additional_gain_locked (SpotifyNativeEngineControl *control)
+{
+  const SpotifyAudioOptions *options = &control->audio_options;
+  gdouble headroom = 0;
+  if ((options->eq_headroom || options->clipping_protection)
+      && control->eq_enabled)
+    {
+      gdouble frequencies[512], response[512];
+      gint rate = control->output_rate > 0   ? control->output_rate
+                  : control->sample_rate > 0 ? control->sample_rate
+                                             : 44100;
+      gdouble maximum = MIN (20000.0, rate * 0.49);
+      for (guint i = 0; i < G_N_ELEMENTS (frequencies); i++)
+        frequencies[i] = 20 * pow (maximum / 20, i / 511.0);
+      spotifygtk_eq_response_curve (control->eq_gains, rate, frequencies,
+                                    response, G_N_ELEMENTS (frequencies));
+      for (guint i = 0; i < G_N_ELEMENTS (response); i++)
+        headroom = MAX (headroom, response[i]);
+      if (headroom > 0)
+        headroom += 0.5;
+    }
+  return pow (10, (options->preamp_db - headroom) / 20);
+}
+
 void
 spotifygtk_native_engine_control_set_eq (SpotifyNativeEngineControl *control,
                                          const gdouble *gains_db, gboolean enabled)
@@ -246,6 +282,7 @@ spotifygtk_native_engine_control_set_eq (SpotifyNativeEngineControl *control,
     memcpy (control->eq_gains, gains_db, sizeof control->eq_gains);
   control->eq_enabled = enabled;
   control->eq_dirty = TRUE;
+  control->extra_gain_target = additional_gain_locked (control);
   g_mutex_unlock (&control->lock);
 }
 
@@ -258,6 +295,7 @@ spotifygtk_native_engine_control_set_output_rate (SpotifyNativeEngineControl *co
   if (!control) return;
   g_mutex_lock (&control->lock);
   control->output_rate = rate_hz > 0 ? rate_hz : 0;
+  control->extra_gain_target = additional_gain_locked (control);
   g_mutex_unlock (&control->lock);
 }
 
@@ -312,6 +350,64 @@ spotifygtk_native_engine_control_apply_eq (SpotifyNativeEngineControl *control,
     spotifygtk_eq_set (control->eq, gains, enabled);
 
   spotifygtk_eq_process (control->eq, samples, n_frames, channels, rate);
+}
+
+void
+spotifygtk_native_engine_control_set_source_info (
+    SpotifyNativeEngineControl *control, const gchar *codec, gint bitrate,
+    gint rate, gint bits)
+{
+  if (!control)
+    return;
+  g_mutex_lock (&control->lock);
+  if (g_strcmp0 (control->source_info.codec, codec ?: "Unknown") == 0 &&
+      control->source_info.bitrate == bitrate && control->source_info.sample_rate == rate &&
+      control->source_info.source_bits == bits) {
+    g_mutex_unlock (&control->lock);
+    return;
+  }
+  g_strlcpy (control->source_info.codec, codec ?: "Unknown",
+             sizeof control->source_info.codec);
+  control->source_info.bitrate = bitrate;
+  control->source_info.sample_rate = rate;
+  control->source_info.source_bits = bits;
+  control->extra_gain_target = additional_gain_locked (control);
+  g_mutex_unlock (&control->lock);
+}
+void
+spotifygtk_native_engine_control_get_source_info (
+    SpotifyNativeEngineControl *control, SpotifyAudioSourceInfo *info)
+{
+  memset (info, 0, sizeof *info);
+  if (!control)
+    return;
+  g_mutex_lock (&control->lock);
+  *info = control->source_info;
+  g_mutex_unlock (&control->lock);
+}
+
+void
+spotifygtk_native_engine_control_set_audio_options (
+    SpotifyNativeEngineControl *control, const SpotifyAudioOptions *options)
+{
+  if (!control)
+    return;
+  g_mutex_lock (&control->lock);
+  control->audio_options = *options;
+  control->extra_gain_target = additional_gain_locked (control);
+  g_mutex_unlock (&control->lock);
+}
+
+void
+spotifygtk_native_engine_control_get_audio_options (
+    SpotifyNativeEngineControl *control, SpotifyAudioOptions *options)
+{
+  *options = (SpotifyAudioOptions)SPOTIFY_AUDIO_OPTIONS_DEFAULT;
+  if (!control)
+    return;
+  g_mutex_lock (&control->lock);
+  *options = control->audio_options;
+  g_mutex_unlock (&control->lock);
 }
 
 gdouble
@@ -374,6 +470,16 @@ spotifygtk_native_engine_control_report_buffered_position (
   control->buffered_frames = frames;
   control->buffered_rate = sample_rate;
   control->seek_in_progress = FALSE;
+  g_mutex_unlock (&control->lock);
+}
+
+void
+spotifygtk_native_engine_control_discard_buffered (SpotifyNativeEngineControl *control)
+{
+  if (!control) return;
+  g_mutex_lock (&control->lock);
+  control->buffered_frames = control->played_frames;
+  control->buffered_rate = control->sample_rate;
   g_mutex_unlock (&control->lock);
 }
 
@@ -447,9 +553,79 @@ spotifygtk_native_engine_control_apply_volume (SpotifyNativeEngineControl *contr
 
   g_mutex_lock (&control->lock);
   gdouble volume = control->volume;
+  SpotifyAudioOptions options = control->audio_options;
+  gdouble target
+      = control->extra_gain_target
+        * (control->audio_options.normalization > 0
+                   && control->audio_options.normalization <= 2
+               ? control
+                     ->normalization[control->audio_options.normalization - 1]
+               : 1.0);
+  gdouble extra = control->extra_gain;
+  gdouble matrix[4];
+  memcpy (matrix, control->channel_matrix, sizeof matrix);
   control->volume_dirty = FALSE;
   g_mutex_unlock (&control->lock);
 
+  if (options.mono || options.swap || options.balance != 0 || target != 1.0
+      || extra != 1.0 || options.clipping_protection || matrix[0] != 1
+      || matrix[1] != 0 || matrix[2] != 0 || matrix[3] != 1)
+    {
+      gdouble volume_gain = volume * volume * volume;
+      gdouble peak = 1;
+      if (options.clipping_protection)
+        for (gsize i = 0; i < n_frames * (gsize)channels; i++)
+          peak = MAX (peak, abs (samples[i]));
+      gdouble limited = options.clipping_protection
+                            ? MIN (target, 32767.0 / peak)
+                            : target;
+      for (gsize i = 0; i < n_frames; i++)
+        {
+          extra += CLAMP (limited - extra, -0.002, 0.002);
+          gdouble gain
+              = volume_gain
+                * (options.clipping_protection ? MIN (extra, limited) : extra);
+          if (channels == 2)
+            {
+              gdouble desired[4] = { 1, 0, 0, 1 };
+              if (options.swap)
+                {
+                  desired[0] = desired[3] = 0;
+                  desired[1] = desired[2] = 1;
+                }
+              if (options.mono)
+                for (guint k = 0; k < 4; k++)
+                  desired[k] = 0.5;
+              gdouble left_gain
+                  = options.balance > 0 ? 1 - options.balance : 1;
+              gdouble right_gain
+                  = options.balance < 0 ? 1 + options.balance : 1;
+              desired[0] *= left_gain;
+              desired[1] *= left_gain;
+              desired[2] *= right_gain;
+              desired[3] *= right_gain;
+              for (guint k = 0; k < 4; k++)
+                matrix[k] += CLAMP (desired[k] - matrix[k], -0.004, 0.004);
+              gdouble left = (samples[2 * i] * matrix[0]
+                              + samples[2 * i + 1] * matrix[1])
+                             * gain;
+              gdouble right = (samples[2 * i] * matrix[2]
+                               + samples[2 * i + 1] * matrix[3])
+                              * gain;
+              samples[2 * i] = CLAMP (lrint (left), -32768, 32767);
+              samples[2 * i + 1] = CLAMP (lrint (right), -32768, 32767);
+            }
+          else
+            for (gint ch = 0; ch < channels; ch++)
+              samples[i * channels + ch] = CLAMP (
+                  lrint (samples[i * channels + ch] * gain), -32768, 32767);
+        }
+      g_mutex_lock (&control->lock);
+      control->extra_gain = extra;
+      memcpy (control->channel_matrix, matrix, sizeof matrix);
+      g_mutex_unlock (&control->lock);
+      return;
+    }
   if (volume >= 1.0)
     return;                       /* unity: leave the buffer untouched */
 
@@ -641,6 +817,8 @@ typedef struct {
   SpotifyDecoder     *stream_decoder;
   guint64             stream_frames;
   guint64             stream_position_frames;
+  gboolean stream_length_known;
+  gint64 stream_logical_length;
   /*
    * This track's slot in the sink. The device, the writer and the queued audio
    * all live there now, above any one track -- see audio/sink.h. What stays
@@ -943,6 +1121,8 @@ stream_queue_frame (LiveTestState *state, PcmFrame *frame)
     state->stream_position_frames += frames;
     spotifygtk_native_engine_control_report_buffered_position (
       state->control, state->stream_position_frames, rate);
+    if (spotifygtk_audio_sink_failed (state->sink))
+      spotifygtk_native_engine_control_discard_buffered (state->control);
   }
 
   /*
@@ -989,28 +1169,40 @@ stream_decode_chunk (LiveTestState *state, GBytes *decrypted_chunk, gboolean fin
   guint frames_pulled = 0;
   PcmFrame *frame = NULL;
   while ((frame = spotifygtk_decoder_pull (state->stream_decoder)) != NULL) {
-    /* Eat the post-seek shortfall before anything reaches the device. */
-    if (state->seek_target_frame > 0) {
-      guint64 target = state->seek_target_frame - 1;
-      gint64 end = spotifygtk_decoder_get_pcm_position (state->stream_decoder);
-      if (end < 0 || (guint64) end < frame->n_frames || (guint64) end <= target) {
-        pcm_frame_free (frame);
-        continue;
-      }
-      guint64 start = (guint64) end - frame->n_frames;
-      gsize drop = target > start ? target - start : 0;
-      gsize keep = frame->n_frames - drop;
-      if (drop)
-        memmove (frame->samples, frame->samples + drop * (gsize) frame->channels,
-                 keep * (gsize) frame->channels * sizeof (gint16));
-      frame->n_frames = keep;
-      state->seek_target_frame = 0;
-      state->stream_position_frames = start + drop;
-      spotifygtk_audio_sink_set_position (state->sink, state->sink_seq,
-                                           state->stream_position_frames, frame->sample_rate);
-      spotifygtk_native_engine_control_report_position (
-        state->control, state->stream_position_frames, frame->sample_rate);
-    }
+      if (!frames_pulled)
+        spotifygtk_native_engine_control_set_source_info (
+            state->control, "Ogg Vorbis",
+            spotifygtk_decoder_get_bitrate_nominal (state->stream_decoder),
+            frame->sample_rate, 0);
+      /* Eat the post-seek shortfall before anything reaches the device. */
+      if (state->seek_target_frame > 0)
+        {
+          guint64 target = state->seek_target_frame - 1;
+          gint64 end
+              = spotifygtk_decoder_get_pcm_position (state->stream_decoder);
+          if (end < 0 || (guint64)end < frame->n_frames
+              || (guint64)end <= target)
+            {
+              pcm_frame_free (frame);
+              continue;
+            }
+          guint64 start = (guint64)end - frame->n_frames;
+          gsize drop = target > start ? target - start : 0;
+          gsize keep = frame->n_frames - drop;
+          if (drop)
+            memmove (frame->samples,
+                     frame->samples + drop * (gsize)frame->channels,
+                     keep * (gsize)frame->channels * sizeof (gint16));
+          frame->n_frames = keep;
+          state->seek_target_frame = 0;
+          state->stream_position_frames = start + drop;
+          spotifygtk_audio_sink_set_position (state->sink, state->sink_seq,
+                                              state->stream_position_frames,
+                                              frame->sample_rate);
+          spotifygtk_native_engine_control_report_position (
+              state->control, state->stream_position_frames,
+              frame->sample_rate);
+        }
 
     gsize frame_count = frame->n_frames;
     if (!stream_queue_frame (state, frame))
@@ -1231,7 +1423,9 @@ on_seek_landing_chunk (GBytes *decrypted_chunk, goffset offset, GError *error, g
    * the VBR estimate, and one to add the tail margin after discovering EOF. */
   gboolean overshot = shortfall < 0;
   gboolean far_short = shortfall > (gint64) rate * SEEK_REFINE_SEC;
-  gboolean near_eof = clen < CDN_FULL_DOWNLOAD_CHUNK;
+  gboolean near_eof = state->stream_length_known &&
+    (offset >= state->stream_logical_length ||
+     (guint64) (state->stream_logical_length - offset) <= clen);
   if (refinements < SEEK_MAX_REFINES && landed_frames > 0 && req_off > 0 &&
       (overshot || far_short || near_eof)) {
     gdouble bytes_per_frame = (gdouble) req_off / (gdouble) landed_frames;
@@ -1303,7 +1497,9 @@ on_seek_landing_chunk (GBytes *decrypted_chunk, goffset offset, GError *error, g
   gboolean ok = stream_decode_chunk (state, hdr, FALSE);
   g_bytes_unref (hdr);
 
-  gboolean final_landing = clen < CDN_FULL_DOWNLOAD_CHUNK;
+  gboolean final_landing = state->stream_length_known &&
+    (offset >= state->stream_logical_length ||
+     (guint64) (state->stream_logical_length - offset) <= clen);
   if (ok) {
     GBytes *tail = g_bytes_new (cdata + page_off, clen - page_off);
     /* A short 206 response is the final range. Mark it final here instead of
@@ -1932,6 +2128,32 @@ on_audio_key_attempt_timeout (gpointer user_data)
  * instead of the sum.
  */
 static void
+on_cdn_range_length (SpotifyCdnFetcher *fetcher, gpointer owner, gint64 length, gpointer data)
+{
+  LiveTestState *state = owner;
+  if (state && run_is_current (state)) {
+    state->stream_length_known = TRUE;
+    state->stream_logical_length = length;
+  }
+  (void) fetcher; (void) data;
+}
+
+static void
+on_spotify_normalization (const gfloat values[4], gpointer data)
+{
+  LiveTestState *state = data;
+  if (!run_is_current (state) || !state->control)
+    return;
+  g_mutex_lock (&state->control->lock);
+  state->control->source_info.normalization_available = TRUE;
+  state->control->normalization[0]
+      = MIN (pow (10, values[0] / 20.0), 1.0 / values[1]);
+  state->control->normalization[1]
+      = MIN (pow (10, values[2] / 20.0), 1.0 / values[3]);
+  g_mutex_unlock (&state->control->lock);
+}
+
+static void
 maybe_fetch_initial_chunk (LiveTestState *state)
 {
   if (!state->audio_key_ready || !state->cdn_url)
@@ -1941,6 +2163,17 @@ maybe_fetch_initial_chunk (LiveTestState *state)
              "(logical offset 0 -> physical offset 167)...");
   report_progress (state, SPOTIFYGTK_ENGINE_BUFFERING,
                    "Audio key received; buffering the first audio range.");
+  SpotifyAudioOptions options;
+  spotifygtk_native_engine_control_get_audio_options (state->control,
+                                                      &options);
+  if (options.normalization)
+    {
+      spotifygtk_cdn_fetch_normalized_initial (
+          state->cdn_fetcher, state->cdn_url, state->audio_key,
+          CDN_DECODE_PROBE_LENGTH, state, on_spotify_normalization,
+          on_cdn_initial_chunk_result, state);
+      return;
+    }
   spotifygtk_cdn_fetch_chunk (state->cdn_fetcher, state->cdn_url, state->audio_key,
                               0, CDN_DECODE_PROBE_LENGTH,
                               state,
@@ -2085,14 +2318,20 @@ on_track_metadata_result (const SpclientAudioFile *files, guint n_files, GError 
   if (files) {
     g_message ("[live-test] TRACK METADATA SUCCEEDED -- found %u files:", n_files);
     gint best_idx = -1;
+    SpotifyAudioOptions options;
+    spotifygtk_native_engine_control_get_audio_options (state->control,
+                                                        &options);
+    guint max_format = options.quality == 96    ? 0
+                       : options.quality == 160 ? 1
+                                                : 2;
     for (guint i = 0; i < n_files; i++) {
       g_message ("  file[%u]: format=%" G_GUINT64_FORMAT " = %s",
                  i, files[i].format, audio_format_label (files[i].format));
       
       /* OGG_VORBIS_320 = 2, OGG_VORBIS_160 = 1, OGG_VORBIS_96 = 0 */
-      if (files[i].format == 2) best_idx = i;
-      else if (best_idx == -1 && files[i].format == 1) best_idx = i;
-      else if (best_idx == -1 && files[i].format == 0) best_idx = i;
+      if (files[i].format <= max_format
+          && (best_idx < 0 || files[i].format > files[best_idx].format))
+        best_idx = i;
     }
     
     if (best_idx != -1) {
@@ -2571,8 +2810,10 @@ wire_session_to_state (LiveTestState *state, SpotifyApSession *session)
     engine_mercury_session = session;
   }
 
-  if (!engine_cdn)
+  if (!engine_cdn) {
     engine_cdn = spotifygtk_cdn_fetcher_new ();
+    g_signal_connect (engine_cdn, "range-length", G_CALLBACK (on_cdn_range_length), NULL);
+  }
   state->cdn_fetcher = engine_cdn;
   spotifygtk_cdn_fetcher_set_cancellable (state->cdn_fetcher, state->cancellable);
 
@@ -3643,6 +3884,7 @@ run_live_test (const gchar *token, GCancellable *cancellable,
    * definition no longer this run's concern. Other gapless runs remain
    * registered and continue receiving their own callbacks. */
   unregister_active_run (&state);
+  if (state.cdn_fetcher) spotifygtk_cdn_fetcher_retire_owner (state.cdn_fetcher, &state);
 
   /*
    * The caller's cancellable is deliberately NOT cancelled here.

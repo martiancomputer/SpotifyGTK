@@ -309,15 +309,20 @@ extract_audio_files_from_track (const guint8 *track_data, gsize track_len,
   const guint8 *current_gid = parent_gid;
   gsize current_gid_len = parent_gid_len;
 
-  /* First pass: find gid (field 1) of the current track, if any */
+  static const guint8 empty_gid[16] = { 0 };
+
+  /* A valid alternative ID overrides the inherited track ID. */
   gsize temp_pos = 0;
   while (pb_read_field (track_data, track_len, &temp_pos, &field_num, &wire_type,
                         &field_data, &field_len, &field_varint)) {
-    if (field_num == 1 && wire_type == PB_WIRE_LENGTH_DELIMITED) {
-      current_gid = field_data;
-      current_gid_len = field_len;
-      break;
-    }
+      if (field_num == 1 && wire_type == PB_WIRE_LENGTH_DELIMITED
+          && field_len == sizeof empty_gid
+          && memcmp (field_data, empty_gid, sizeof empty_gid) != 0)
+        {
+          current_gid = field_data;
+          current_gid_len = field_len;
+          break;
+        }
   }
 
   /* Second pass: extract files or recurse */
@@ -332,15 +337,16 @@ extract_audio_files_from_track (const guint8 *track_data, gsize track_len,
       pb_find_bytes_field (field_data, field_len, 1, &file_id_data, &file_id_len);
       pb_find_varint_field (field_data, field_len, 2, &format);
 
-      if (file_id_data && file_id_len == 20) {
-        SpclientAudioFile af;
-        memset (&af, 0, sizeof(af));
-        memcpy (af.file_id, file_id_data, 20);
-        if (current_gid && current_gid_len == 16)
+      if (file_id_data && file_id_len == 20 && current_gid
+          && current_gid_len == 16)
+        {
+          SpclientAudioFile af;
+          memset (&af, 0, sizeof (af));
+          memcpy (af.file_id, file_id_data, 20);
           memcpy (af.track_gid, current_gid, 16);
-        af.format = format;
-        g_array_append_val (files, af);
-      }
+          af.format = format;
+          g_array_append_val (files, af);
+        }
     } else if (field_num == 13 && wire_type == PB_WIRE_LENGTH_DELIMITED) {
       extract_audio_files_from_track (field_data, field_len, current_gid, current_gid_len, files);
     }
