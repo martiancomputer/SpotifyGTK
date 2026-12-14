@@ -309,3 +309,20 @@ if get_option('tests')
     message('Skipping dh-key-agreement test -- built without OpenSSL, dh.c is a no-op')
   endif
 endif
+
+if get_option('tests')
+  test_search_relevance = executable('test-search-relevance',
+    'test_search_relevance.c', '../src/ui/search_relevance.c',
+    include_directories: [config_inc, include_directories('../src')],
+    dependencies: [glib_dep, gio_dep, json_glib_dep],
+  )
+  test('search-relevance', test_search_relevance)
+
+  test_collection_sync = executable('test-collection-sync',
+    'test_collection_sync.c', '../src/ui/collection_sync.c',
+    include_directories: [config_inc, include_directories('../src')],
+    dependencies: [glib_dep, gio_dep],
+  )
+  test('collection-sync', test_collection_sync)
+
+endif
