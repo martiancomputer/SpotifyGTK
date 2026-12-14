@@ -326,3 +326,23 @@ if get_option('tests')
   test('collection-sync', test_collection_sync)
 
 endif
+
+if get_option('tests')
+  test_filter_rules = executable('test-filter-rules',
+    'test_filter_rules.c', '../src/ui/filter_rules.c',
+    include_directories: [config_inc, include_directories('../src')],
+    dependencies: [glib_dep, gio_dep, json_glib_dep],
+  )
+  test('filter-rules', test_filter_rules, timeout: 30)
+
+  if enable_gui and gtk4_dep.found()
+    test_content_filter = executable('test-content-filter',
+      'test_content_filter.c', '../src/ui/filter_rules.c', '../src/ui/dialog_host.c', dialog_presentation_test_sources,
+      include_directories: [config_inc, include_directories('../src')],
+      dependencies: [glib_dep, gio_dep, soup_dep, json_glib_dep, gtk4_dep, adw_check, m_dep],
+      c_args: ['-Wno-unused-parameter'],
+    )
+    test('content-filter-subscriptions', test_content_filter, timeout: 15)
+  endif
+
+endif
