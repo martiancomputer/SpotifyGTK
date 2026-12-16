@@ -67,7 +67,8 @@ remain constrained by the pipeline's 16-bit decoded PCM representation.
 
 ## Diagnostics
 
-Open Advanced and diagnostics → Audio diagnostics to inspect the current path.
+Open Settings → Audio → Advanced and diagnostics → Audio diagnostics to inspect
+the current path.
 The view reports source codec, nominal bitrate and source properties where known,
 decoded PCM depth, negotiated output rate and depth, backend, selected output,
 resampler selection, additional DSP configuration, read-ahead utilization,

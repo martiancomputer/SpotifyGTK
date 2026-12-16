@@ -342,6 +342,17 @@ build_group (const gchar *title)
   return group;
 }
 
+static GtkWidget *
+build_subgroup (const gchar *title)
+{
+  GtkWidget *group = build_group (title);
+  GtkWidget *heading = gtk_widget_get_first_child (group);
+  gtk_widget_remove_css_class (heading, "section-heading");
+  gtk_widget_add_css_class (heading, "normal-text");
+  gtk_widget_add_css_class (heading, "heading");
+  return group;
+}
+
 /* One row: title on the left, control on the right, optional subtitle. */
 static GtkWidget *
 build_row (const gchar *title, const gchar *subtitle, GtkWidget *control)
@@ -1405,9 +1416,12 @@ spotifygtk_settings_page_init (SpotifyGtkSettingsPage *self)
   gtk_box_append (GTK_BOX (content), local_group);
 
   /* ── Audio ─────────────────────────────────────────────────── */
+  GtkWidget *audio_section = build_group ("Audio");
+  GtkWidget *audio_sections = gtk_box_new (GTK_ORIENTATION_VERTICAL, 20);
+  gtk_box_append (GTK_BOX (audio_section), audio_sections);
   const SpotifyAudioOptions *audio_options
       = spotifygtk_settings_get_audio_options (self->settings);
-  GtkWidget *playback_group = build_group ("Playback");
+  GtkWidget *playback_group = build_subgroup ("Playback");
   const gchar *qualities[]
       = { "96 kbps Vorbis", "160 kbps Vorbis", "320 kbps Vorbis", NULL };
   GtkWidget *quality = build_dropdown (qualities,
@@ -1454,8 +1468,8 @@ spotifygtk_settings_page_init (SpotifyGtkSettingsPage *self)
                              "Seconds of overlap when the next track is "
                              "buffered. Zero keeps gapless playback.",
                              crossfade));
-  gtk_box_append (GTK_BOX (content), playback_group);
-  GtkWidget *audio_group = build_group ("Output");
+  gtk_box_append (GTK_BOX (audio_sections), playback_group);
+  GtkWidget *audio_group = build_subgroup ("Output");
   const gchar *default_devices[] = { "System default", NULL };
   GtkWidget *devices = build_dropdown (default_devices, 0, TRUE);
   GtkListItemFactory *device_factory = gtk_signal_list_item_factory_new ();
@@ -1523,16 +1537,13 @@ spotifygtk_settings_page_init (SpotifyGtkSettingsPage *self)
                              "Quality or speed when converting sample rates.",
                              resampler_dd));
 
-  GtkWidget *eq_heading = gtk_label_new ("Equalizer");
-  gtk_widget_add_css_class (eq_heading, "normal-text");
-  gtk_label_set_xalign (GTK_LABEL (eq_heading), 0.0);
-  gtk_widget_set_margin_top (eq_heading, 4);
-  gtk_box_append (GTK_BOX (audio_group), eq_heading);
-  gtk_box_append (GTK_BOX (audio_group), build_equalizer (self));
+  gtk_box_append (GTK_BOX (audio_sections), audio_group);
 
-  gtk_box_append (GTK_BOX (content), audio_group);
+  GtkWidget *equalizer_group = build_subgroup ("Equalizer");
+  gtk_box_append (GTK_BOX (equalizer_group), build_equalizer (self));
+  gtk_box_append (GTK_BOX (audio_sections), equalizer_group);
 
-  GtkWidget *dsp_group = build_group ("Additional DSP");
+  GtkWidget *dsp_group = build_subgroup ("Additional DSP");
   GtkWidget *preamp = gtk_spin_button_new_with_range (-24, 6, 0.5);
   gtk_spin_button_set_value (GTK_SPIN_BUTTON (preamp),
                              audio_options->preamp_db);
@@ -1563,8 +1574,8 @@ spotifygtk_settings_page_init (SpotifyGtkSettingsPage *self)
       gtk_box_append (GTK_BOX (dsp_group),
                       build_row (dsp_labels[i], "", toggle));
     }
-  gtk_box_append (GTK_BOX (content), dsp_group);
-  GtkWidget *advanced = build_group ("Advanced and diagnostics");
+  gtk_box_append (GTK_BOX (audio_sections), dsp_group);
+  GtkWidget *advanced = build_subgroup ("Advanced and diagnostics");
   GtkWidget *diagnostics = gtk_button_new_with_label ("Audio diagnostics");
   g_signal_connect (diagnostics, "clicked",
                     G_CALLBACK (show_audio_diagnostics), self);
@@ -1573,7 +1584,8 @@ spotifygtk_settings_page_init (SpotifyGtkSettingsPage *self)
       build_row ("Current audio path",
                  "Source, negotiated output, buffers, and processing.",
                  diagnostics));
-  gtk_box_append (GTK_BOX (content), advanced);
+  gtk_box_append (GTK_BOX (audio_sections), advanced);
+  gtk_box_append (GTK_BOX (content), audio_section);
 
   /* ── Performance ───────────────────────────────────────────── */
   GtkWidget *perf_group = build_group ("Performance");
