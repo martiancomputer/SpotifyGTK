@@ -1950,6 +1950,202 @@ test_card_playback_sync (void)
   gtk_window_destroy (GTK_WINDOW (control));
 }
 
+static PlaylistPickRead *
+picker_read_fixture (SpotifyGtkNativeWindow *window, const gchar *uri)
+{
+  PlaylistPickRead *read = g_new0 (PlaylistPickRead, 1);
+  g_weak_ref_init (&read->window, window);
+  read->account_generation = window->account_generation;
+  read->root_revision = window->playlist_picker->root_revision;
+  read->uri = g_strdup (uri);
+  return read;
+}
+
+static void
+picker_head_fixture (SpotifyGtkNativeWindow *window, const gchar *uri,
+                     const gchar *name, gboolean writable,
+                     PlaylistPickRead *read)
+{
+  g_autoptr (GByteArray) attrs = g_byte_array_new ();
+  pb_write_bytes_field (attrs, 1, (const guint8 *)name, strlen (name));
+  g_autoptr (GByteArray) caps = g_byte_array_new ();
+  pb_write_varint_field (caps, 5, writable);
+  g_autoptr (GByteArray) head = g_byte_array_new ();
+  pb_write_message_field (head, 3, attrs->data, attrs->len);
+  pb_write_message_field (head, 18, caps->data, caps->len);
+  g_autoptr (GPtrArray) parts
+      = g_ptr_array_new_with_free_func ((GDestroyNotify)g_bytes_unref);
+  g_ptr_array_add (parts, g_bytes_new (head->data, head->len));
+  MercuryResponse response = { .status_code = 200, .parts = parts };
+  pick_head_loaded (&response, read ?: picker_read_fixture (window, uri));
+}
+
+static void
+test_playlist_picker_cache (void)
+{
+  SpotifyGtkNativeWindow *window = spotifygtk_native_window_new (NULL);
+  g_autofree gchar *local = spotifygtk_device_playlists_create (
+      window->device_playlists, "Cached local");
+  g_autoptr (GPtrArray) local_list
+      = spotifygtk_device_playlists_list (window->device_playlists);
+  guint local_count = 0;
+  for (guint i = 0; i < local_list->len; i++)
+    local_count
+        += !((SpotifyGtkDevicePlaylistInfo *)local_list->pdata[i])->overlay;
+  SpotifyNativeTrack song = { .uri = "spotify:track:0000000000000000000001",
+                              .name = "Song",
+                              .artists = "Fixture" };
+  g_autoptr (GtkPopover) first
+      = GTK_POPOVER (g_object_ref_sink (gtk_popover_new ()));
+  on_list_add_to_playlist (NULL, &song, first, window);
+  PlaylistPick *cache = window->playlist_picker;
+  SpotifyPlaylistEntry entries[] = {
+    { .uri = "spotify:playlist:0000000000000000000001", .name = "Editable" },
+    { .uri = "spotify:playlist:0000000000000000000002", .name = "Read only" },
+    { .uri = "spotify:playlist:0000000000000000000003", .name = "Pending" }
+  };
+  cache->loading = TRUE;
+  on_playlists_listed (TRUE, 200, entries, G_N_ELEMENTS (entries),
+                       picker_read_fixture (window, NULL));
+  picker_head_fixture (window, entries[0].uri, "Cached editable", TRUE, NULL);
+  picker_head_fixture (window, entries[1].uri, "Cached read only", FALSE,
+                       NULL);
+  g_autoptr (GHashTable) old = pick_existing_items (cache);
+  SpotifyGtkTrackItem *editable = g_hash_table_lookup (old, entries[0].uri);
+  g_assert_true (g_object_get_data (G_OBJECT (editable), "picker-resolved")
+                 != NULL);
+  g_assert_cmpuint (g_list_model_get_n_items (
+                        G_LIST_MODEL (gtk_list_view_get_model (cache->view))),
+                    ==, local_count + 2);
+  /* Completing a head with the same values updates freshness without
+   * rebinding. */
+  picker_head_fixture (window, entries[0].uri, "Cached editable", TRUE, NULL);
+  g_autoptr (GHashTable) unchanged = pick_existing_items (cache);
+  g_assert_true (g_hash_table_lookup (unchanged, entries[0].uri) == editable);
+  g_clear_object (&first);
+  SpotifyGtkTrackItem *pending = g_hash_table_lookup (old, entries[2].uri);
+  pick_queue_details (cache, editable);
+  g_assert_cmpuint (g_queue_get_length (&cache->pending), ==, 0);
+  pick_queue_details (cache, pending);
+  pick_queue_details (cache, pending);
+  g_assert_cmpuint (g_queue_get_length (&cache->pending), ==, 1);
+  pick_clear_queued (cache);
+  g_assert_cmpuint (g_queue_get_length (&cache->pending), ==, 0);
+  pick_queue_details (cache, pending);
+  g_assert_cmpuint (g_queue_get_length (&cache->pending), ==, 1);
+  g_free (g_queue_pop_head (&cache->pending));
+  cache->active++;
+  PlaylistPickRead *late = picker_read_fixture (window, entries[2].uri);
+  g_autoptr (GtkPopover) second
+      = GTK_POPOVER (g_object_ref_sink (gtk_popover_new ()));
+  on_list_add_to_playlist (NULL, &song, second, window);
+  g_assert_true (window->playlist_picker == cache);
+  /* A warm open needs no transport, including while temporarily offline. */
+  SpotifyNativeSession *session = g_steal_pointer (&window->session);
+  on_playlist_pick_map (GTK_WIDGET (second), cache);
+  window->session = session;
+  g_assert_true (cache->loaded);
+  g_autoptr (GHashTable) reused = pick_existing_items (cache);
+  g_assert_true (g_hash_table_lookup (reused, entries[0].uri) == editable);
+  g_assert_cmpuint (g_queue_get_length (&cache->pending), ==, 0);
+  /* An in-flight root read is also shared with the newly opened popup. */
+  cache->loaded = FALSE;
+  cache->loading = TRUE;
+  session = g_steal_pointer (&window->session);
+  on_playlist_pick_map (GTK_WIDGET (second), cache);
+  window->session = session;
+  cache->loaded = TRUE;
+  cache->loading = FALSE;
+  /* A request started by the dismissed menu still warms the shared model. */
+  g_clear_object (&second);
+  picker_head_fixture (window, entries[2].uri, "Late cached playlist", TRUE,
+                       late);
+  g_assert_cmpuint (cache->active, ==, 0);
+  g_autoptr (GtkPopover) third
+      = GTK_POPOVER (g_object_ref_sink (gtk_popover_new ()));
+  on_list_add_to_playlist (NULL, &song, third, window);
+  g_assert_true (window->playlist_picker == cache);
+  g_assert_cmpuint (g_list_model_get_n_items (
+                        G_LIST_MODEL (gtk_list_view_get_model (cache->view))),
+                    ==, local_count + 2);
+  SpotifyNativeTrack local_song
+      = { .uri = "local:track:cache-fixture", .name = "Device song" };
+  g_autoptr (GtkPopover) device
+      = GTK_POPOVER (g_object_ref_sink (gtk_popover_new ()));
+  on_list_add_to_playlist (NULL, &local_song, device, window);
+  g_assert_cmpuint (g_list_model_get_n_items (
+                        G_LIST_MODEL (gtk_list_view_get_model (cache->view))),
+                    ==, local_count + 3);
+  g_autoptr (GHashTable) all = pick_existing_items (cache);
+  SpotifyGtkTrackItem *readonly = g_hash_table_lookup (all, entries[1].uri);
+  g_assert_true (pick_item_writable (cache, readonly));
+  g_assert_null (g_object_get_data (G_OBJECT (readonly), "picker-writable"));
+  g_autoptr (GtkPopover) remote
+      = GTK_POPOVER (g_object_ref_sink (gtk_popover_new ()));
+  on_list_add_to_playlist (NULL, &song, remote, window);
+  g_assert_false (pick_item_writable (cache, readonly));
+  g_assert_cmpuint (g_list_model_get_n_items (
+                        G_LIST_MODEL (gtk_list_view_get_model (cache->view))),
+                    ==, local_count + 2);
+  playlist_picker_identity (window, entries[0].uri, "Renamed playlist", NULL,
+                            -1);
+  g_autoptr (GHashTable) renamed = pick_existing_items (cache);
+  g_assert_cmpstr (spotifygtk_track_item_get_track (
+                       g_hash_table_lookup (renamed, entries[0].uri))
+                       ->name,
+                   ==, "Renamed playlist");
+  g_autofree gchar *new_local = spotifygtk_device_playlists_create (
+      window->device_playlists, "Added after warmup");
+  playlist_picker_invalidate (window);
+  cache->loaded = TRUE;
+  cache->loaded_at = g_get_monotonic_time ();
+  session = g_steal_pointer (&window->session);
+  on_playlist_pick_map (GTK_WIDGET (remote), cache);
+  window->session = session;
+  g_assert_cmpuint (g_list_model_get_n_items (
+                        G_LIST_MODEL (gtk_list_view_get_model (cache->view))),
+                    ==, local_count + 3);
+  PlaylistPickRead *old_root = picker_read_fixture (window, NULL);
+  playlist_picker_invalidate (window);
+  playlist_picker_seed (window, entries, G_N_ELEMENTS (entries));
+  guint members = g_list_model_get_n_items (G_LIST_MODEL (cache->store));
+  on_playlists_listed (TRUE, 200, NULL, 0, old_root);
+  g_assert_cmpuint (g_list_model_get_n_items (G_LIST_MODEL (cache->store)), ==, members);
+  gint64 *denied_at = g_object_get_data (G_OBJECT (readonly), "picker-updated");
+  *denied_at = g_get_monotonic_time () - 6 * G_TIME_SPAN_MINUTE;
+  session = g_steal_pointer (&window->session);
+  on_playlist_pick_map (GTK_WIDGET (remote), cache);
+  window->session = session;
+  g_assert_cmpuint (g_queue_get_length (&cache->pending), ==, 1);
+  g_free (g_queue_pop_head (&cache->pending));
+  cache->active++;
+  picker_head_fixture (window, entries[1].uri, "Now editable", TRUE, NULL);
+  g_autoptr(GHashTable) granted = pick_existing_items (cache);
+  g_assert_nonnull (g_object_get_data (G_OBJECT (g_hash_table_lookup (granted, entries[1].uri)), "picker-writable"));
+  playlist_picker_identity (window, entries[0].uri, NULL, NULL, 0);
+  g_autoptr(GHashTable) invalidated = pick_existing_items (cache);
+  g_assert_false (pick_item_writable (cache, g_hash_table_lookup (invalidated, entries[0].uri)));
+  g_assert_cmpuint (g_queue_get_length (&cache->pending), ==, 1);
+  g_free (g_queue_pop_head (&cache->pending));
+  cache->active++;
+  picker_head_fixture (window, entries[0].uri, "Renamed playlist", FALSE, NULL);
+  g_autoptr(GHashTable) denied = pick_existing_items (cache);
+  g_assert_null (g_object_get_data (G_OBJECT (g_hash_table_lookup (denied, entries[0].uri)), "picker-writable"));
+  /* Generation guards reject completion from the previous signed-in account.
+   */
+  PlaylistPickRead *stale = picker_read_fixture (window, NULL);
+  g_clear_pointer (&window->playlist_picker, playlist_pick_free);
+  window->account_generation++;
+  g_autoptr (GtkPopover) other
+      = GTK_POPOVER (g_object_ref_sink (gtk_popover_new ()));
+  on_list_add_to_playlist (NULL, &song, other, window);
+  on_playlists_listed (TRUE, 200, entries, G_N_ELEMENTS (entries), stale);
+  g_assert_cmpuint (
+      g_list_model_get_n_items (G_LIST_MODEL (window->playlist_picker->store)),
+      ==, 0);
+  gtk_window_destroy (GTK_WINDOW (window));
+}
+
 static void
 test_playlist_owner_guard (void)
 {
@@ -3014,6 +3210,7 @@ main (int argc, char **argv)
   g_test_add_data_func ("/ui/playlists/picker-narrow-light", GINT_TO_POINTER (850),
                         test_playlist_picker_and_shared_create);
   g_test_add_func ("/ui/playlists/owner-guard", test_playlist_owner_guard);
+  g_test_add_func ("/ui/playlists/cached-picker", test_playlist_picker_cache);
   g_test_add_func ("/ui/playlists/add-refreshes-cached-contents", test_playlist_add_refreshes_cached_contents);
   g_test_add_func ("/ui/artist/release-order", test_artist_release_order);
   g_test_add_func ("/ui/artist/release-layout", test_artist_release_layout);

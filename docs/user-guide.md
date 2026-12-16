@@ -27,7 +27,11 @@ artists. Search and sorting controls help narrow the collection.
 
 Use a song's context menu to like it, queue it, or add it to a playlist.
 Hover over Add to Playlist to search existing playlists or choose New Playlist.
-Choosing an existing playlist adds the song directly.
+Choosing an existing playlist adds the song directly. Reopening the picker reuses
+its list and verified edit permissions for the current signed-in session. Fresh
+cached details do not trigger another read on each open. Stale entries refresh
+in the background, and playlist changes or signing out invalidate the relevant
+cached state. Artwork is loaded for visible rows and released when the menu closes.
 
 New Playlist opens the creation flow for a Spotify playlist or a device playlist.
 You can choose an image, adjust its crop and zoom, or skip the image step.
