@@ -478,10 +478,11 @@ spotifygtk_context_page_init (SpotifyGtkContextPage *self)
   GtkWidget *hero_text = gtk_box_new (GTK_ORIENTATION_VERTICAL, 12);
   gtk_widget_set_hexpand (hero_text, TRUE);
   gtk_widget_set_valign (hero_text, GTK_ALIGN_CENTER);
+  GtkWidget *hero_heading = gtk_box_new (GTK_ORIENTATION_VERTICAL, 0);
   self->expanded_kind = GTK_LABEL (gtk_label_new (""));
   gtk_widget_add_css_class (GTK_WIDGET (self->expanded_kind), "dim-text");
   gtk_label_set_xalign (self->expanded_kind, 0);
-  gtk_box_append (GTK_BOX (hero_text), GTK_WIDGET (self->expanded_kind));
+  gtk_box_append (GTK_BOX (hero_heading), GTK_WIDGET (self->expanded_kind));
   self->expanded_title = GTK_LABEL (gtk_label_new (""));
   gtk_widget_add_css_class (GTK_WIDGET (self->expanded_title), "title-text");
   gtk_widget_add_css_class (GTK_WIDGET (self->expanded_title), "context-hero-title");
@@ -490,7 +491,8 @@ spotifygtk_context_page_init (SpotifyGtkContextPage *self)
   gtk_label_set_wrap_mode (self->expanded_title, PANGO_WRAP_WORD_CHAR);
   gtk_label_set_lines (self->expanded_title, 2);
   gtk_label_set_ellipsize (self->expanded_title, PANGO_ELLIPSIZE_END);
-  gtk_box_append (GTK_BOX (hero_text), GTK_WIDGET (self->expanded_title));
+  gtk_box_append (GTK_BOX (hero_heading), GTK_WIDGET (self->expanded_title));
+  gtk_box_append (GTK_BOX (hero_text), hero_heading);
 
   /* Keep the action and release details on one baseline below the title.
    * The metadata yields its width first, so neither long credits nor a narrow

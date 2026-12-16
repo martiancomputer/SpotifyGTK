@@ -393,10 +393,29 @@ build_row (const gchar *title, const gchar *subtitle, GtkWidget *control)
   return row;
 }
 
+static void
+configure_dropdown_popup (GtkWidget *widget, gint popup_width)
+{
+  if (GTK_IS_POPOVER (widget)) {
+    gtk_widget_add_css_class (widget, "settings-dropdown-menu");
+    if (popup_width > 0)
+      gtk_widget_set_size_request (gtk_popover_get_child (GTK_POPOVER (widget)),
+                                    popup_width, -1);
+  }
+  if (GTK_IS_SCROLLED_WINDOW (widget)) {
+    gtk_scrolled_window_set_overlay_scrolling (GTK_SCROLLED_WINDOW (widget), FALSE);
+    return;
+  }
+  for (GtkWidget *child = gtk_widget_get_first_child (widget); child;
+       child = gtk_widget_get_next_sibling (child))
+    configure_dropdown_popup (child, popup_width);
+}
+
 static GtkWidget *
 build_dropdown (const gchar * const *options, guint selected, gboolean enabled)
 {
   GtkWidget *dropdown = gtk_drop_down_new_from_strings (options);
+  configure_dropdown_popup (dropdown, 0);
   gtk_drop_down_set_selected (GTK_DROP_DOWN (dropdown), selected);
   gtk_widget_set_sensitive (dropdown, enabled);
   if (!enabled)
@@ -540,7 +559,8 @@ device_label_setup (GtkSignalListItemFactory *factory, GtkListItem *item,
   GtkWidget *label = gtk_label_new (NULL);
   gtk_label_set_xalign (GTK_LABEL (label), 0);
   gtk_label_set_ellipsize (GTK_LABEL (label), PANGO_ELLIPSIZE_END);
-  gtk_label_set_max_width_chars (GTK_LABEL (label), 26);
+  guint width = GPOINTER_TO_UINT (data);
+  gtk_label_set_max_width_chars (GTK_LABEL (label), width ? width : 26);
   gtk_list_item_set_child (item, label);
   (void)factory;
   (void)data;
@@ -1479,6 +1499,14 @@ spotifygtk_settings_page_init (SpotifyGtkSettingsPage *self)
                     NULL);
   gtk_drop_down_set_factory (GTK_DROP_DOWN (devices), device_factory);
   g_object_unref (device_factory);
+  GtkListItemFactory *device_list_factory = gtk_signal_list_item_factory_new ();
+  g_signal_connect (device_list_factory, "setup", G_CALLBACK (device_label_setup),
+                    GUINT_TO_POINTER (40));
+  g_signal_connect (device_list_factory, "bind", G_CALLBACK (device_label_bind),
+                    NULL);
+  gtk_drop_down_set_list_factory (GTK_DROP_DOWN (devices), device_list_factory);
+  g_object_unref (device_list_factory);
+  configure_dropdown_popup (devices, 360);
   g_signal_connect (devices, "notify::selected",
                     G_CALLBACK (on_output_device_selected), NULL);
   gtk_box_append (

@@ -73,6 +73,14 @@ measurements. Documentation-only changes do not require rebuilding the app.
   for every item in a collection. Preserve offscreen widget and texture eviction.
 - Prefer shared media-card widgets and theme-aware styling over page-specific
   duplicates. Keep title and subtitle bounds aligned with the cover-art column.
+- Settings dropdowns and menus must use slim, rectangular scrollbars in a
+  dedicated gutter with balanced edge spacing. Do not introduce oversized
+  pill-shaped scrollbar tracks or let scrollbars overlap option labels.
+  Bound long labels with ellipsis, provide their full text on hover, and keep
+  popup sizing and keyboard navigation consistent with the rest of the app.
+- Keep related typography tightly grouped: album/playlist type labels belong
+  close to their display titles. Reserve larger gaps for separate sections or
+  control rows, rather than empty space inside a heading.
 - Preserve playlist order, local track identities, playback queues, and the
   separation between device-only data and server-owned data.
 - Keep platform differences in the shared source behind appropriate abstractions.
