@@ -78,6 +78,11 @@ measurements. Documentation-only changes do not require rebuilding the app.
   pill-shaped scrollbar tracks or let scrollbars overlap option labels.
   Bound long labels with ellipsis, provide their full text on hover, and keep
   popup sizing and keyboard navigation consistent with the rest of the app.
+- Discrete action buttons must be compact and sized to their labels. Do not
+  stretch actions such as Add, Refresh, Save, Import, or Export into full-width,
+  edge-to-edge bars across settings pages or dialogs. Place each action beside
+  its related control or in a compact action row, normally aligned to the right;
+  group related actions together and keep consistent padding and spacing.
 - Keep related typography tightly grouped: album/playlist type labels belong
   close to their display titles. Reserve larger gaps for separate sections or
   control rows, rather than empty space inside a heading.
