@@ -1472,6 +1472,8 @@ spotifygtk_settings_page_init (SpotifyGtkSettingsPage *self)
       build_row ("Audio device",
                  "Device changes apply at the next track boundary.", devices));
   GtkWidget *device_refresh = gtk_button_new_with_label ("Refresh devices");
+  gtk_widget_set_halign (device_refresh, GTK_ALIGN_END);
+  gtk_widget_set_margin_end (device_refresh, 16);
   g_signal_connect (device_refresh, "clicked",
                     G_CALLBACK (refresh_output_devices), devices);
   gtk_box_append (GTK_BOX (audio_group), device_refresh);
