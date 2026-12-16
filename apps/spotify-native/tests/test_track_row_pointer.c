@@ -145,11 +145,15 @@ test_metadata_width (void)
     .album = "An Original Soundtrack Selection with a Long Album Name",
   };
   spotifygtk_track_row_set_native_track (row, &track, 1);
+  gtk_widget_measure (GTK_WIDGET (row), GTK_ORIENTATION_HORIZONTAL, -1, NULL, NULL, NULL, NULL);
+  gtk_widget_measure (GTK_WIDGET (row), GTK_ORIENTATION_VERTICAL, 1200, NULL, NULL, NULL, NULL);
   gtk_widget_allocate (GTK_WIDGET (row), 1200, 80, -1, NULL);
   g_assert_cmpint (gtk_widget_get_width (GTK_WIDGET (row->metadata_label)), >, 1000);
   g_assert_false (pango_layout_is_ellipsized (gtk_label_get_layout (row->metadata_label)));
   g_assert_false (pango_layout_is_ellipsized (gtk_label_get_layout (row->title_label)));
 
+  gtk_widget_measure (GTK_WIDGET (row), GTK_ORIENTATION_HORIZONTAL, -1, NULL, NULL, NULL, NULL);
+  gtk_widget_measure (GTK_WIDGET (row), GTK_ORIENTATION_VERTICAL, 350, NULL, NULL, NULL, NULL);
   gtk_widget_allocate (GTK_WIDGET (row), 350, 80, -1, NULL);
   g_assert_true (pango_layout_is_ellipsized (gtk_label_get_layout (row->metadata_label)));
   g_assert_true (pango_layout_is_ellipsized (gtk_label_get_layout (row->title_label)));

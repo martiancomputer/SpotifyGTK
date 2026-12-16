@@ -5,6 +5,7 @@
 #include "../src/ui/artwork_viewer.h"
 #include "../src/ui/track_row.h"
 #include "../src/ui/track_item.h"
+#include "../src/ui/playback_indicator.h"
 #include "../src/spotify/catalog_snapshot.h"
 
 static void
@@ -723,7 +724,9 @@ assert_card_text_alignment (GtkWidget *card, GtkWidget *window)
   g_assert_cmpfloat_with_epsilon (t.origin.x, a.origin.x, 0.5);
   g_assert_cmpfloat_with_epsilon (s.origin.x, a.origin.x, 0.5);
   g_assert_cmpfloat_with_epsilon (t.size.width, a.size.width, 0.5);
-  g_assert_cmpfloat_with_epsilon (s.size.width, a.size.width, 0.5);
+  /* The subtitle shares its artwork-width slot with the playback marker. */
+  g_assert_cmpfloat_with_epsilon (s.size.width + gtk_widget_get_margin_end (sub),
+                                 a.size.width, 0.5);
 }
 
 static void
@@ -1757,6 +1760,137 @@ test_playlist_add_refreshes_cached_contents (void)
   g_autofree gchar *dismissed_key = spotifygtk_catalog_context_key (uri, 200);
   g_assert_cmpstr (fresh_key, !=, dismissed_key);
   gtk_window_destroy (GTK_WINDOW (window));
+}
+
+static guint
+check_card_playback (GtkWidget *widget, GHashTable *contexts, gboolean playing)
+{
+  guint count = 0;
+  GtkWidget *indicator
+      = g_object_get_data (G_OBJECT (widget), "playback-indicator");
+  const gchar *uri = g_object_get_data (G_OBJECT (widget), "album-uri");
+  if (uri && indicator)
+    {
+      gboolean expected = g_hash_table_contains (contexts, uri);
+      g_assert_cmpint (gtk_widget_get_visible (indicator), ==, expected);
+      SpotifyGtkPlaybackIndicator *state
+          = g_object_get_data (G_OBJECT (indicator), "playback-indicator");
+      g_assert_cmpint (state->current, ==, expected);
+      if (!expected || !playing || !gtk_widget_get_mapped (indicator))
+        g_assert_cmpuint (state->tick, ==, 0);
+      else
+        g_assert_cmpuint (state->tick, !=, 0);
+      count++;
+    }
+  for (GtkWidget *child = gtk_widget_get_first_child (widget); child;
+       child = gtk_widget_get_next_sibling (child))
+    count += check_card_playback (child, contexts, playing);
+  return count;
+}
+
+static void
+test_card_playback_sync (void)
+{
+  SpotifyGtkNativeWindow *control = spotifygtk_native_window_new (NULL);
+  GtkWidget *host = gtk_window_new ();
+  gtk_window_set_default_size (GTK_WINDOW (host), 1000, 700);
+  SpotifyGtkAlbumGrid *grid = spotifygtk_album_grid_new_grid ();
+  wire_album_grid_common (control, grid);
+  gtk_widget_set_size_request (GTK_WIDGET (grid), 900, 600);
+  gtk_window_set_child (GTK_WINDOW (host), GTK_WIDGET (grid));
+  SpotifyGtkCardSpec cards[] = {
+    { "spotify:album:0000000000000000000001", "Album A", "Album" },
+    { "spotify:playlist:0000000000000000000001", "Playlist", "Playlist" },
+    { "spotify:artist:0000000000000000000001", "Artist A", "Artist" },
+    { "spotify:artist:0000000000000000000002", "Credited artist", "Artist" },
+    { "spotify:album:0000000000000000000002", "Album B", "Album" },
+    { "spotify:artist:0000000000000000000003", "Artist B", "Artist" }
+  };
+  spotifygtk_album_grid_set_cards (grid, cards, G_N_ELEMENTS (cards));
+  gtk_window_present (GTK_WINDOW (host));
+  settle ();
+  g_autoptr (GVariant) credits = g_variant_ref_sink (g_variant_new_parsed (
+      "[('Artist A', 'spotify:artist:0000000000000000000001'), ('Guest', "
+      "'spotify:artist:0000000000000000000002')]"));
+  SpotifyNativeTrack track = { .uri = "spotify:track:0000000000000000000001",
+                               .name = "Song A",
+                               .album_uri = (gchar *)cards[0].uri,
+                               .artist_uri = (gchar *)cards[2].uri,
+                               .artist_credits = credits };
+  remember_display_track (control, &track);
+  control->current_track_uri = g_strdup (track.uri);
+  control->play_context_uri = g_strdup (cards[1].uri);
+  on_player_state_changed (control->player, SPOTIFYGTK_PLAYER_PLAYING, "",
+                           control);
+  settle ();
+  g_assert_cmpuint (g_hash_table_size (control->card_playback_contexts), ==,
+                    4);
+  g_assert_cmpuint (check_card_playback (GTK_WIDGET (grid),
+                                         control->card_playback_contexts,
+                                         TRUE),
+                    ==, 6);
+  save_preview (host, "card-playback-playing.png");
+  on_player_state_changed (control->player, SPOTIFYGTK_PLAYER_PAUSED, "",
+                           control);
+  settle ();
+  check_card_playback (GTK_WIDGET (grid), control->card_playback_contexts,
+                       FALSE);
+  /* A newly built Home shelf inherits the current paused state before bind. */
+  GtkWidget *second = gtk_window_new ();
+  SpotifyGtkAlbumGrid *shelf = spotifygtk_album_grid_new_shelf ();
+  on_home_grid_added (control->home_page, shelf, control);
+  spotifygtk_album_grid_set_cards (shelf, cards, 2);
+  gtk_window_set_child (GTK_WINDOW (second), GTK_WIDGET (shelf));
+  gtk_window_present (GTK_WINDOW (second));
+  settle ();
+  g_assert_cmpuint (check_card_playback (GTK_WIDGET (shelf),
+                                         control->card_playback_contexts,
+                                         FALSE),
+                    ==, 2);
+  on_player_state_changed (control->player, SPOTIFYGTK_PLAYER_PLAYING, "",
+                           control);
+  settle ();
+  check_card_playback (GTK_WIDGET (shelf), control->card_playback_contexts,
+                       TRUE);
+  /* Reusing card widgets for a different model must remove old markers. */
+  SpotifyGtkCardSpec reordered[]
+      = { cards[5], cards[4], cards[3], cards[2], cards[1], cards[0] };
+  spotifygtk_album_grid_set_cards (grid, reordered, G_N_ELEMENTS (reordered));
+  settle ();
+  check_card_playback (GTK_WIDGET (grid), control->card_playback_contexts,
+                       TRUE);
+  SpotifyNativeTrack next = { .uri = "spotify:track:0000000000000000000002",
+                              .name = "Song B",
+                              .album_uri = (gchar *)cards[4].uri,
+                              .artist_uri = (gchar *)cards[5].uri };
+  remember_display_track (control, &next);
+  g_free (control->current_track_uri);
+  control->current_track_uri = g_strdup (next.uri);
+  g_free (control->play_context_uri);
+  control->play_context_uri = g_strdup (cards[5].uri);
+  on_player_state_changed (control->player, SPOTIFYGTK_PLAYER_PLAYING, "",
+                           control);
+  settle ();
+  g_assert_cmpuint (g_hash_table_size (control->card_playback_contexts), ==,
+                    2);
+  check_card_playback (GTK_WIDGET (grid), control->card_playback_contexts,
+                       TRUE);
+  check_card_playback (GTK_WIDGET (shelf), control->card_playback_contexts,
+                       TRUE);
+  gtk_widget_set_visible (GTK_WIDGET (grid), FALSE);
+  settle ();
+  check_card_playback (GTK_WIDGET (grid), control->card_playback_contexts,
+                       TRUE);
+  gtk_widget_set_visible (GTK_WIDGET (grid), TRUE);
+  settle ();
+  check_card_playback (GTK_WIDGET (grid), control->card_playback_contexts,
+                       TRUE);
+  on_player_state_changed (control->player, SPOTIFYGTK_PLAYER_IDLE, "", control);
+  check_card_playback (GTK_WIDGET (grid), control->card_playback_contexts,
+                       FALSE);
+  gtk_window_destroy (GTK_WINDOW (second));
+  gtk_window_destroy (GTK_WINDOW (host));
+  gtk_window_destroy (GTK_WINDOW (control));
 }
 
 static void
@@ -2804,6 +2938,7 @@ main (int argc, char **argv)
   g_test_add_func ("/ui/home/large-feed", test_home_large_feed);
   g_test_add_func ("/ui/home/dashboard-responsive", test_home_dashboard);
   g_test_add_func ("/ui/cards/shared-library-search-design", test_shared_card_design);
+  g_test_add_func ("/ui/cards/playback-sync", test_card_playback_sync);
   g_test_add_func ("/ui/settings/account-actions", test_account_and_actions);
   g_test_add_func ("/ui/artist/follow-alignment", test_artist_follow_alignment);
   g_test_add_data_func ("/ui/artist/glass-boundary", GUINT_TO_POINTER (0), test_artist_glass_boundary);

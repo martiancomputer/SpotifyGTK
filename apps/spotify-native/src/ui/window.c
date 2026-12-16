@@ -146,6 +146,11 @@ struct _SpotifyGtkNativeWindow {
   GtkWidget *header_handle;
   GHashTable *held_shortcuts;
   guint last_nonzero_volume;
+  /* One immutable playback snapshot, shared by weakly registered card grids. */
+  GPtrArray *card_grids; /* borrowed; weakly registered */
+  GHashTable *card_playback_contexts;
+  gboolean card_playing;
+
   /* Every track list wired through wire_track_list(), so a liked mark can be
    * fanned out to all of them: one track can be on screen in more than one
    * list at a time. Borrowed -- the lists belong to their pages. */
@@ -1988,6 +1993,8 @@ static void set_row_liked_for_uri (SpotifyGtkNativeWindow *self,
                                   const gchar *uri, gboolean liked);
 static void note_local_write (SpotifyGtkNativeWindow *self);
 static void broadcast_playing_uri (SpotifyGtkNativeWindow *self);
+static void sync_card_playback (SpotifyGtkNativeWindow *self, const gchar *uri,
+                                const gchar *context, gboolean playing);
 static void on_playlist_artwork_edit (SpotifyGtkAlbumGrid *grid, const gchar *uri, const gchar *name,
                                       const gchar *cover_id, gpointer data);
 static void on_album_rename (SpotifyGtkAlbumGrid *grid, const gchar *uri,
@@ -3861,8 +3868,22 @@ on_pinned_activated (SpotifyGtkSidebar *sidebar, const gchar *uri, gpointer user
  * page the entry appeared, the signal was emitted, and nothing was listening.
  */
 static void
+on_wired_grid_gone (gpointer data, GObject *grid)
+{
+  SpotifyGtkNativeWindow *self = data;
+  if (self->card_grids) g_ptr_array_remove_fast (self->card_grids, grid);
+}
+
+static void
 wire_album_grid_common (SpotifyGtkNativeWindow *self, SpotifyGtkAlbumGrid *grid)
 {
+  if (!self->card_grids) self->card_grids = g_ptr_array_new ();
+  if (!g_ptr_array_find (self->card_grids, grid, NULL)) {
+    g_ptr_array_add (self->card_grids, grid);
+    g_object_weak_ref (G_OBJECT (grid), on_wired_grid_gone, self);
+  }
+  spotifygtk_album_grid_set_playback_contexts (grid, self->card_playback_contexts,
+                                               self->card_playing);
   g_signal_connect (grid, "album-toggle-pin", G_CALLBACK (on_album_toggle_pin), self);
   g_signal_connect (grid, "album-rename", G_CALLBACK (on_album_rename), self);
   g_signal_connect (grid, "playlist-artwork", G_CALLBACK (on_playlist_artwork_edit), self);
@@ -4572,6 +4593,7 @@ static void
 clear_remote_playback_ui (SpotifyGtkNativeWindow *self)
 {
   self->remote_mode = FALSE;
+  sync_card_playback (self, NULL, NULL, FALSE);
   if (self->player && self->playback_bar)
     spotifygtk_playback_bar_set_volume (self->playback_bar,
       spotifygtk_player_service_get_volume (self->player));
@@ -4621,6 +4643,8 @@ on_remote_metadata (GObject *source, GAsyncResult *result, gpointer data)
       remember_display_track (self, track);
       self->current_track_duration_ms = track->duration_ms;
       show_now_playing (self, track);
+      sync_card_playback (self, request->uri, self->remote_state ? self->remote_state->context_uri : NULL,
+                          self->remote_state && self->remote_state->playing);
       prune_display_tracks (self);
       break;
     }
@@ -4663,6 +4687,7 @@ on_connect_playback_changed (SpotifyNativeSession *session, gpointer data)
   spotifygtk_liked_songs_page_set_playing_uri (self->liked_page, state->track_uri, state->playing);
   spotifygtk_context_page_set_playing_uri (self->context_page, state->track_uri, state->playing);
   spotifygtk_artist_page_set_playing_uri (self->artist_page, state->track_uri, state->playing);
+  sync_card_playback (self, state->track_uri, state->context_uri, state->playing);
   mpris_emit_player_changed (self, "PlaybackStatus");
   if (changed && state->track_uri) {
     self->remote_metadata_generation++;
@@ -6013,6 +6038,76 @@ on_session_transfer_requested (SpotifyNativeSession *session, const gchar *uri,
       on_transfer_track_resolved, a);
 }
 
+static void
+add_card_context (GHashTable *contexts, const gchar *uri)
+{
+  if (uri
+      && (g_str_has_prefix (uri, "spotify:album:")
+          || g_str_has_prefix (uri, "spotify:playlist:")
+          || g_str_has_prefix (uri, "spotify:artist:")
+          || g_str_has_prefix (uri, "local:album:")
+          || g_str_has_prefix (uri, "local:playlist:")))
+    g_hash_table_add (contexts, g_strdup (uri));
+}
+
+static void
+sync_card_playback (SpotifyGtkNativeWindow *self, const gchar *uri,
+                    const gchar *context, gboolean playing)
+{
+  GHashTable *contexts
+      = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, NULL);
+  const SpotifyNativeTrack *track
+      = uri && self->display_tracks
+            ? g_hash_table_lookup (self->display_tracks, uri)
+            : NULL;
+  for (guint i = 0;
+       uri && !track && self->play_context && i < self->play_context->len; i++)
+    {
+      const SpotifyNativeTrack *candidate = self->play_context->pdata[i];
+      if (g_strcmp0 (candidate->uri, uri) == 0)
+        track = candidate;
+    }
+  if (uri)
+    add_card_context (contexts, context);
+  if (track)
+    {
+      add_card_context (contexts, track->album_uri);
+      add_card_context (contexts, track->artist_uri);
+      if (track->artist_credits
+          && g_variant_is_of_type (track->artist_credits,
+                                   G_VARIANT_TYPE ("a(ss)")))
+        {
+          GVariantIter iter;
+          const gchar *name, *artist;
+          guint count = 0;
+          g_variant_iter_init (&iter, track->artist_credits);
+          while (count++ < 64
+                 && g_variant_iter_next (&iter, "(&s&s)", &name, &artist))
+            add_card_context (contexts, artist);
+        }
+    }
+  gboolean same = self->card_playback_contexts
+                  && self->card_playing == !!playing
+                  && g_hash_table_size (contexts)
+                         == g_hash_table_size (self->card_playback_contexts);
+  GHashTableIter keys;
+  gpointer key;
+  g_hash_table_iter_init (&keys, contexts);
+  while (same && g_hash_table_iter_next (&keys, &key, NULL))
+    same = g_hash_table_contains (self->card_playback_contexts, key);
+  if (same)
+    {
+      g_hash_table_unref (contexts);
+      return;
+    }
+  g_clear_pointer (&self->card_playback_contexts, g_hash_table_unref);
+  self->card_playback_contexts = contexts;
+  self->card_playing = !!playing;
+  for (guint i = 0; self->card_grids && i < self->card_grids->len; i++)
+    spotifygtk_album_grid_set_playback_contexts (self->card_grids->pdata[i],
+                                                 contexts, playing);
+}
+
 /*
  * Tell every list which row is current.
  *
@@ -6049,6 +6144,10 @@ broadcast_playing_uri (SpotifyGtkNativeWindow *self)
   spotifygtk_liked_songs_page_set_playing_uri (self->liked_page, uri, is_playing);
   spotifygtk_context_page_set_playing_uri (self->context_page, uri, is_playing);
   spotifygtk_artist_page_set_playing_uri (self->artist_page, uri, is_playing);
+  SpotifyNativePlayerState state = spotifygtk_player_service_get_state (self->player);
+  sync_card_playback (self, (state == SPOTIFYGTK_PLAYER_IDLE || state == SPOTIFYGTK_PLAYER_ERROR ||
+                             state == SPOTIFYGTK_PLAYER_UNAVAILABLE) ? NULL : uri,
+                      self->play_context_uri, is_playing);
 }
 
 /* === Player state === */
@@ -6099,6 +6198,7 @@ on_player_state_changed (SpotifyNativePlayerService *player,
   spotifygtk_liked_songs_page_set_playing_uri (self->liked_page, uri, is_playing);
   spotifygtk_context_page_set_playing_uri (self->context_page, uri, is_playing);
   spotifygtk_artist_page_set_playing_uri (self->artist_page, uri, is_playing);
+  sync_card_playback (self, uri, self->play_context_uri, is_playing);
 
   if (state == SPOTIFYGTK_PLAYER_ERROR) {
     g_warning ("Player error: %s", message);
@@ -8393,6 +8493,12 @@ spotifygtk_native_window_dispose (GObject *object)
   g_clear_pointer (&self->liked_building, g_hash_table_unref);
   /* Unhook first: a weak-ref callback firing after this point would write
    * into a window that is already going away. */
+  if (self->card_grids) {
+    for (guint i = 0; i < self->card_grids->len; i++)
+      g_object_weak_unref (G_OBJECT (self->card_grids->pdata[i]), on_wired_grid_gone, self);
+    g_clear_pointer (&self->card_grids, g_ptr_array_unref);
+  }
+  g_clear_pointer (&self->card_playback_contexts, g_hash_table_unref);
   if (self->track_lists) {
     for (guint i = 0; i < self->track_lists->len; i++)
       g_object_weak_unref (G_OBJECT (g_ptr_array_index (self->track_lists, i)),

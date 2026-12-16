@@ -37,6 +37,7 @@
  */
 
 #include "album_grid.h"
+#include "playback_indicator.h"
 #include "content_filter.h"
 #include "context_menu.h"
 #include "cover_loader.h"
@@ -204,6 +205,8 @@ struct _SpotifyGtkAlbumGrid {
   guint          settle_id;
   gint64         last_scroll_us;
   gboolean       scrolling;
+  GHashTable   *playback_contexts;
+  gboolean      playback_running;
   GPtrArray     *bound_cards;   /* borrowed GtkWidget*, live bindings */
   gboolean       window_valid;
   guint          window_first;  /* inclusive model positions */
@@ -1173,7 +1176,13 @@ factory_setup (GtkListItemFactory *factory, GtkListItem *list_item, gpointer use
   gtk_label_set_single_line_mode (GTK_LABEL (sub), TRUE);
   gtk_label_set_ellipsize (GTK_LABEL (sub), PANGO_ELLIPSIZE_END);
   gtk_label_set_max_width_chars (GTK_LABEL (sub), 20);
-  gtk_box_append (GTK_BOX (box), sub);
+  GtkWidget *status = gtk_overlay_new ();
+  gtk_widget_set_margin_end (sub, 18);
+  gtk_overlay_set_child (GTK_OVERLAY (status), sub);
+  GtkWidget *indicator = spotifygtk_playback_indicator_new ();
+  gtk_overlay_add_overlay (GTK_OVERLAY (status), indicator);
+  gtk_box_append (GTK_BOX (box), status);
+  g_object_set_data (G_OBJECT (card), "playback-indicator", indicator);
 
   g_object_set_data (G_OBJECT (card), "art",   art);
   g_signal_connect (card, "destroy", G_CALLBACK (on_card_destroy), NULL);
@@ -1249,6 +1258,36 @@ factory_bind (GtkListItemFactory *factory, GtkListItem *list_item, gpointer user
  * is already on screen when its details arrive updates the same way it would
  * have on a fresh bind. */
 static void
+card_update_playback (SpotifyGtkAlbumGrid *self, GtkWidget *card)
+{
+  GtkWidget *indicator
+      = g_object_get_data (G_OBJECT (card), "playback-indicator");
+  const gchar *uri = g_object_get_data (G_OBJECT (card), "album-uri");
+  gboolean current = uri && self->playback_contexts
+                     && g_hash_table_contains (self->playback_contexts, uri);
+  spotifygtk_playback_indicator_set (indicator, current,
+                                     self->playback_running);
+}
+
+void
+spotifygtk_album_grid_set_playback_contexts (SpotifyGtkAlbumGrid *self,
+                                             GHashTable *contexts,
+                                             gboolean playing)
+{
+  g_return_if_fail (SPOTIFYGTK_IS_ALBUM_GRID (self));
+  if (contexts == self->playback_contexts
+      && self->playback_running == !!playing)
+    return;
+  if (contexts)
+    g_hash_table_ref (contexts);
+  g_clear_pointer (&self->playback_contexts, g_hash_table_unref);
+  self->playback_contexts = contexts;
+  self->playback_running = !!playing;
+  for (guint i = 0; self->bound_cards && i < self->bound_cards->len; i++)
+    card_update_playback (self, self->bound_cards->pdata[i]);
+}
+
+static void
 card_apply_item (SpotifyGtkAlbumGrid *self, GtkWidget *card, SpotifyGtkAlbumItem *item)
 {
   GtkWidget *art   = g_object_get_data (G_OBJECT (card), "art");
@@ -1274,6 +1313,8 @@ card_apply_item (SpotifyGtkAlbumGrid *self, GtkWidget *card, SpotifyGtkAlbumItem
 
   g_object_set_data_full (G_OBJECT (card), "album-uri", g_strdup (item->uri), g_free);
   g_object_set_data_full (G_OBJECT (card), "album-name", g_strdup (item->name), g_free);
+
+  card_update_playback (self, card);
 
   /* Resolving metadata is not a new artwork binding. Preserve both a displayed
    * cover and its in-flight request when the cover identity is unchanged.
@@ -1308,6 +1349,7 @@ factory_unbind (GtkListItemFactory *factory, GtkListItem *list_item, gpointer us
   if (!card)
     return;
 
+  spotifygtk_playback_indicator_set (g_object_get_data (G_OBJECT (card), "playback-indicator"), FALSE, FALSE);
   g_object_set_data (G_OBJECT (card), "bound-album-item", NULL);
   g_object_set_data (G_OBJECT (card), "bound-position", NULL);
 
@@ -1835,6 +1877,7 @@ spotifygtk_album_grid_dispose (GObject *object)
   g_clear_object (&self->outer_model);
   g_clear_object (&self->outer_factory);
   g_clear_pointer (&self->bound_cards, g_ptr_array_unref);
+  g_clear_pointer (&self->playback_contexts, g_hash_table_unref);
   g_clear_pointer (&self->filter_text, g_free);
   g_clear_object (&self->filter);
 

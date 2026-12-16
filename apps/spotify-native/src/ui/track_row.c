@@ -3,6 +3,7 @@
  */
 
 #include "track_row.h"
+#include "playback_indicator.h"
 
 /* Width of the like slot, so the hearts line up across rows. */
 #define ROW_LIKE_WIDTH 22
@@ -148,12 +149,6 @@ spotifygtk_track_row_class_init (SpotifyGtkTrackRowClass *klass)
 #define EQ_HEIGHT    11
 #define EQ_WIDTH     (EQ_BARS * EQ_BAR_WIDTH + (EQ_BARS - 1) * EQ_BAR_GAP)
 
-/* Each bar runs on its own phase so they never move in lockstep. Periods are
- * deliberately not integer multiples of one another, so the group does not
- * visibly repeat on a short cycle. */
-static const gdouble EQ_PERIODS[EQ_BARS] = { 0.62, 0.43, 0.81 };
-static const gdouble EQ_PHASES[EQ_BARS]  = { 0.0,  0.5,  0.25 };
-
 static void
 eq_draw (GtkDrawingArea *area, cairo_t *cr, int width, int height, gpointer user_data)
 {
@@ -169,20 +164,7 @@ eq_draw (GtkDrawingArea *area, cairo_t *cr, int width, int height, gpointer user
   gdouble origin = CLAMP (width - (text_width + EQ_WIDTH) / 2.0,
                           0.0, MAX (0, width - EQ_WIDTH));
 
-  /* Accent green, matching .eq-bar in the stylesheet. Drawn rather than
-   * styled because the heights change per frame. */
-  cairo_set_source_rgb (cr, 0.114, 0.725, 0.329);
-
-  for (int i = 0; i < EQ_BARS; i++) {
-    gdouble t = seconds / EQ_PERIODS[i] + EQ_PHASES[i];
-    /* sin -> 0..1, then 25%..100% of the available height. */
-    gdouble level = 0.25 + 0.75 * (0.5 + 0.5 * sin (t * 2.0 * G_PI));
-    gdouble h = level * height;
-    gdouble x = origin + i * (EQ_BAR_WIDTH + EQ_BAR_GAP);
-
-    cairo_rectangle (cr, x, height - h, EQ_BAR_WIDTH, h);
-  }
-  cairo_fill (cr);
+  spotifygtk_playback_bars_paint (cr, origin, seconds, height);
 
 }
 
