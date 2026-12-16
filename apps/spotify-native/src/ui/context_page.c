@@ -484,7 +484,11 @@ spotifygtk_context_page_init (SpotifyGtkContextPage *self)
   gtk_box_append (GTK_BOX (hero_text), GTK_WIDGET (self->expanded_kind));
   self->expanded_title = GTK_LABEL (gtk_label_new (""));
   gtk_widget_add_css_class (GTK_WIDGET (self->expanded_title), "title-text");
+  gtk_widget_add_css_class (GTK_WIDGET (self->expanded_title), "context-hero-title");
   gtk_label_set_xalign (self->expanded_title, 0);
+  gtk_label_set_wrap (self->expanded_title, TRUE);
+  gtk_label_set_wrap_mode (self->expanded_title, PANGO_WRAP_WORD_CHAR);
+  gtk_label_set_lines (self->expanded_title, 2);
   gtk_label_set_ellipsize (self->expanded_title, PANGO_ELLIPSIZE_END);
   gtk_box_append (GTK_BOX (hero_text), GTK_WIDGET (self->expanded_title));
 
@@ -731,6 +735,7 @@ spotifygtk_context_page_load (SpotifyGtkContextPage *self,
   gtk_label_set_text (self->title_label, title ? title : "");
   gtk_label_set_text (self->expanded_kind, kind ? kind : "");
   gtk_label_set_text (self->expanded_title, title ? title : "");
+  gtk_widget_set_tooltip_text (GTK_WIDGET (self->expanded_title), title);
   if (g_str_has_prefix (uri, "spotify:playlist:") &&
       (!title || !*title || g_str_has_prefix (title, "spotify:"))) {
     g_autofree gchar *cached_name = NULL, *cover = NULL;
@@ -738,6 +743,7 @@ spotifygtk_context_page_load (SpotifyGtkContextPage *self,
     const gchar *display = cached_name ? cached_name : "Playlist";
     gtk_label_set_text (self->title_label, display);
     gtk_label_set_text (self->expanded_title, display);
+    gtk_widget_set_tooltip_text (GTK_WIDGET (self->expanded_title), display);
   }
   /* Already showing this exactly — don't re-fetch on a repeat navigation. */
   if (same_context && !self->context_dirty && !self->in_flight &&

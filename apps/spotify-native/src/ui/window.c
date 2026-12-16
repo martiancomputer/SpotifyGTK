@@ -7074,6 +7074,8 @@ static const gchar *theme_body =
   /* ── Typography ────────────────────────────────────────────── */
   ".title-text { color: @fg_strong; font-weight: 800; font-size: 30px;"
   "  letter-spacing: -0.5px; }"
+  ".context-hero-title { font-size: 80px; font-weight: 900;"
+  "  letter-spacing: -2.5px; }"
   ".greeting { color: @fg_dim; font-size: 14px; }"
   ".section-heading { color: @fg_strong; font-size: 19px; font-weight: 700; }"
   ".normal-text { color: @fg; font-size: 15px; }"
