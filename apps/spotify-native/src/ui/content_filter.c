@@ -1065,6 +1065,14 @@ transfer_personal_rules (GtkButton *button, gpointer data)
                           personal_import_selected, g_object_ref (m->dialog));
 }
 
+static void
+status_visibility_changed (GtkLabel *label, GParamSpec *pspec, gpointer data)
+{
+  gtk_widget_set_visible (GTK_WIDGET (label), *gtk_label_get_text (label) != '\0');
+  (void)pspec;
+  (void)data;
+}
+
 void
 spotifygtk_content_filter_manage (SpotifyGtkContentFilter *self,
                                   gpointer parent_window)
@@ -1073,11 +1081,12 @@ spotifygtk_content_filter_manage (SpotifyGtkContentFilter *self,
   spotifygtk_dialog_prepare (dialog);
   adw_dialog_set_title (dialog, "Content filters");
   adw_dialog_set_content_width (dialog, 660);
-  adw_dialog_set_content_height (dialog, 680);
+  adw_dialog_set_content_height (dialog, -1);
   GtkWidget *outer = gtk_box_new (GTK_ORIENTATION_VERTICAL, 12);
   gtk_box_append (GTK_BOX (outer), adw_header_bar_new ());
   GtkWidget *scroll = gtk_scrolled_window_new ();
-  gtk_widget_set_vexpand (scroll, TRUE);
+  gtk_scrolled_window_set_propagate_natural_height (GTK_SCROLLED_WINDOW (scroll), TRUE);
+  gtk_scrolled_window_set_max_content_height (GTK_SCROLLED_WINDOW (scroll), 600);
   gtk_scrolled_window_set_policy (GTK_SCROLLED_WINDOW (scroll),
                                   GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
   gtk_scrolled_window_set_overlay_scrolling (GTK_SCROLLED_WINDOW (scroll),
@@ -1147,6 +1156,9 @@ spotifygtk_content_filter_manage (SpotifyGtkContentFilter *self,
   gtk_box_append (GTK_BOX (box), transfer);
   m->status = GTK_LABEL (gtk_label_new (""));
   gtk_label_set_wrap (m->status, TRUE);
+  gtk_widget_set_visible (GTK_WIDGET (m->status), FALSE);
+  g_signal_connect (m->status, "notify::label",
+                    G_CALLBACK (status_visibility_changed), NULL);
   gtk_box_append (GTK_BOX (box), GTK_WIDGET (m->status));
   adw_dialog_set_child (dialog, outer);
   rebuild_manager (dialog);
