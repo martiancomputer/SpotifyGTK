@@ -1455,8 +1455,7 @@ spotifygtk_settings_page_init (SpotifyGtkSettingsPage *self)
                              "Applies when the next stream is opened.",
                              quality));
   const gchar *profiles[]
-      = { "Low latency · 5 seconds", "Balanced · 30 seconds",
-          "High resilience · 60 seconds", NULL };
+      = { "5 seconds", "30 seconds", "60 seconds", NULL };
   GtkWidget *buffer
       = build_dropdown (profiles,
                         audio_options->buffer_seconds == 5    ? 0

@@ -840,6 +840,7 @@ rebuild_manager (AdwDialog *dialog)
         }
       gtk_box_append (GTK_BOX (box), scopes);
       GtkWidget *remove = gtk_button_new_with_label ("Remove subscription");
+      gtk_widget_set_halign (remove, GTK_ALIGN_END);
       gtk_widget_set_sensitive (remove, !s->fetching);
       g_object_set_data (G_OBJECT (remove), "subscription", s);
       g_signal_connect (remove, "clicked", G_CALLBACK (remove_subscription),
@@ -1095,18 +1096,24 @@ spotifygtk_content_filter_manage (SpotifyGtkContentFilter *self,
   m->url = GTK_ENTRY (url);
   gtk_entry_set_placeholder_text (m->url, "HTTPS filter subscription URL");
   gtk_box_append (GTK_BOX (box), url);
+  GtkWidget *subscription_actions = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 8);
+  gtk_widget_set_halign (subscription_actions, GTK_ALIGN_END);
   GtkWidget *add = gtk_button_new_with_label ("Add subscription");
   g_signal_connect (add, "clicked", G_CALLBACK (add_subscription), m);
-  gtk_box_append (GTK_BOX (box), add);
+  gtk_box_append (GTK_BOX (subscription_actions), add);
   GtkWidget *refresh = gtk_button_new_with_label ("Refresh subscriptions");
   g_signal_connect (refresh, "clicked", G_CALLBACK (refresh_subscriptions), m);
-  gtk_box_append (GTK_BOX (box), refresh);
+  gtk_box_append (GTK_BOX (subscription_actions), refresh);
+  gtk_box_append (GTK_BOX (box), subscription_actions);
+  GtkWidget *interval_row = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 12);
   GtkWidget *interval = gtk_spin_button_new_with_range (1, 168, 1);
   gtk_spin_button_set_value (GTK_SPIN_BUTTON (interval), self->interval_hours);
   GtkWidget *label = gtk_label_new ("Update interval in hours");
   gtk_label_set_xalign (GTK_LABEL (label), 0);
-  gtk_box_append (GTK_BOX (box), label);
-  gtk_box_append (GTK_BOX (box), interval);
+  gtk_widget_set_hexpand (label, TRUE);
+  gtk_box_append (GTK_BOX (interval_row), label);
+  gtk_box_append (GTK_BOX (interval_row), interval);
+  gtk_box_append (GTK_BOX (box), interval_row);
   g_signal_connect (interval, "value-changed", G_CALLBACK (interval_changed),
                     m);
   m->lists = GTK_BOX (gtk_box_new (GTK_ORIENTATION_VERTICAL, 12));
@@ -1125,8 +1132,8 @@ spotifygtk_content_filter_manage (SpotifyGtkContentFilter *self,
   GtkWidget *save = gtk_button_new_with_label ("Save personal rules");
   m->save_button = save;
   g_signal_connect (save, "clicked", G_CALLBACK (save_personal), m);
-  gtk_box_append (GTK_BOX (box), save);
   GtkWidget *transfer = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 8);
+  gtk_widget_set_halign (transfer, GTK_ALIGN_END);
   GtkWidget *import = gtk_button_new_with_label ("Import rules");
   GtkWidget *export = gtk_button_new_with_label ("Export rules");
   g_object_set_data (G_OBJECT (export), "export", GINT_TO_POINTER (1));
@@ -1136,6 +1143,7 @@ spotifygtk_content_filter_manage (SpotifyGtkContentFilter *self,
                     m);
   gtk_box_append (GTK_BOX (transfer), import);
   gtk_box_append (GTK_BOX (transfer), export);
+  gtk_box_append (GTK_BOX (transfer), save);
   gtk_box_append (GTK_BOX (box), transfer);
   m->status = GTK_LABEL (gtk_label_new (""));
   gtk_label_set_wrap (m->status, TRUE);
