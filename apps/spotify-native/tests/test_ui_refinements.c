@@ -1776,6 +1776,16 @@ check_card_playback (GtkWidget *widget, GHashTable *contexts, gboolean playing)
       SpotifyGtkPlaybackIndicator *state
           = g_object_get_data (G_OBJECT (indicator), "playback-indicator");
       g_assert_cmpint (state->current, ==, expected);
+      if (expected && gtk_widget_get_mapped (indicator)) {
+        GtkWidget *root = GTK_WIDGET (gtk_widget_get_root (widget));
+        graphene_rect_t art = bounds (g_object_get_data (G_OBJECT (widget), "art"), root);
+        graphene_rect_t sub = bounds (g_object_get_data (G_OBJECT (widget), "sub"), root);
+        graphene_rect_t marker = bounds (indicator, root);
+        g_assert_cmpfloat_with_epsilon (marker.origin.x + marker.size.width,
+                                       art.origin.x + art.size.width, 0.5);
+        g_assert_cmpfloat_with_epsilon (marker.origin.y + marker.size.height / 2,
+                                       sub.origin.y + sub.size.height / 2, 1);
+      }
       if (!expected || !playing || !gtk_widget_get_mapped (indicator))
         g_assert_cmpuint (state->tick, ==, 0);
       else
@@ -1830,6 +1840,11 @@ test_card_playback_sync (void)
                                          TRUE),
                     ==, 6);
   save_preview (host, "card-playback-playing.png");
+  /* A wide cell must not move the marker beyond the actual cover column. */
+  GtkWidget *wide_card = find_class (GTK_WIDGET (grid), "media-card");
+  gtk_widget_set_halign (gtk_button_get_child (GTK_BUTTON (wide_card)), GTK_ALIGN_FILL);
+  settle ();
+  check_card_playback (GTK_WIDGET (grid), control->card_playback_contexts, TRUE);
   on_player_state_changed (control->player, SPOTIFYGTK_PLAYER_PAUSED, "",
                            control);
   settle ();

@@ -90,10 +90,12 @@ card_column_allocate (GtkWidget *widget, gint width, gint height, gint baseline)
     gint minimum_width = 0, minimum_height = 0;
     gtk_widget_measure (child, GTK_ORIENTATION_HORIZONTAL, -1,
                         &minimum_width, NULL, NULL, NULL);
-    gint child_width = MAX (width, minimum_width);
+    /* The cell may stretch, but its image remains CARD_ART_PX wide. Allocate
+     * captions and status overlays in that same centered image column. */
+    gint child_width = MAX (CARD_ART_PX, minimum_width);
     spotifygtk_widget_measure_fit (child, GTK_ORIENTATION_VERTICAL, child_width,
                                     &minimum_height, NULL, NULL, NULL);
-    graphene_point_t point = GRAPHENE_POINT_INIT (0, y);
+    graphene_point_t point = GRAPHENE_POINT_INIT ((width - child_width) / 2, y);
     gtk_widget_allocate (child, child_width, MAX (slots[i], minimum_height), -1,
                          gsk_transform_translate (NULL, &point));
     y += slots[i] + CARD_GAP_PX;
