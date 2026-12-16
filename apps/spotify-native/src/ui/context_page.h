@@ -68,6 +68,13 @@ void spotifygtk_context_page_load (SpotifyGtkContextPage *self,
                                    const gchar           *cover_id,
                                    GdkTexture            *preview);
 
+/* Confirmed server append. Invalidates this URI's browsing snapshot and updates
+ * its displayed rows without rebuilding the list. Disk revision invalidation
+ * belongs to the operation completion, even if this page no longer exists. */
+void spotifygtk_context_page_playlist_track_added (
+    SpotifyGtkContextPage *self, const gchar *uri,
+    const SpotifyNativeTrack *track);
+
 /* Inner track list, so the window wires play-context and the row context menu
  * to it exactly as it does for search and liked songs. */
 SpotifyGtkTrackList *spotifygtk_context_page_get_list (SpotifyGtkContextPage *self);

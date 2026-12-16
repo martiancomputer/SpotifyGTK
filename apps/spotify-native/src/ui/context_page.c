@@ -65,6 +65,7 @@ struct _SpotifyGtkContextPage {
   gchar                *hero_cover_id;    /* owned; requested only in artwork view */
   guint                 generation;
   gboolean              loading;
+  gboolean              context_dirty;
   gboolean              layout_initialized;
   gboolean              compact;
 };
@@ -739,7 +740,7 @@ spotifygtk_context_page_load (SpotifyGtkContextPage *self,
     gtk_label_set_text (self->expanded_title, display);
   }
   /* Already showing this exactly — don't re-fetch on a repeat navigation. */
-  if (same_context && !self->in_flight &&
+  if (same_context && !self->context_dirty && !self->in_flight &&
       !g_str_has_prefix (uri, "local:")) {
     if (cover_id && g_strcmp0 (cover_id, self->context_cover_id) != 0) {
       g_free (self->context_cover_id);
@@ -756,6 +757,7 @@ spotifygtk_context_page_load (SpotifyGtkContextPage *self,
     return;
   }
 
+  self->context_dirty = FALSE;
   g_free (self->context_cover_id);
   self->context_cover_id = g_strdup (cover_id);
   g_clear_pointer (&self->hero_cover_id, g_free);
@@ -862,6 +864,42 @@ spotifygtk_context_page_load (SpotifyGtkContextPage *self,
 
   spotifygtk_native_session_load_tracks (self->session, uri, CONTEXT_PAGE_LIMIT,
                                          self->in_flight, on_tracks_loaded, cl);
+}
+
+/* Apply a confirmed append without replacing rows or losing the scroll anchor.
+ * The next visit reloads the complete server sequence, rather than taking the
+ * same-URI shortcut or an obsolete in-memory snapshot. */
+void
+spotifygtk_context_page_playlist_track_added (SpotifyGtkContextPage *self,
+                                              const gchar *uri,
+                                              const SpotifyNativeTrack *track)
+{
+  g_return_if_fail (SPOTIFYGTK_IS_CONTEXT_PAGE (self));
+  g_return_if_fail (uri && track);
+  g_hash_table_remove (self->cached_contexts, uri);
+  for (GList *node = self->cache_order->head; node; node = node->next)
+    if (g_strcmp0 (node->data, uri) == 0) {
+      g_free (node->data);
+      g_queue_delete_link (self->cache_order, node);
+      break;
+    }
+  if (g_strcmp0 (self->current_uri, uri) != 0)
+    return;
+  self->context_dirty = TRUE;
+  if (self->in_flight) {
+    /* A read started before this mutation cannot publish its old sequence.
+     * load() cancels it and advances the page generation before reloading. */
+    g_autofree gchar *title = g_strdup (gtk_label_get_text (self->title_label));
+    g_autofree gchar *kind = g_strdup (self->current_kind);
+    g_autofree gchar *cover = g_strdup (self->context_cover_id);
+    g_autofree gchar *target = g_strdup (uri);
+    spotifygtk_context_page_load (self, target, title, kind, cover, NULL);
+    return;
+  }
+  g_autoptr(GPtrArray) visible = spotifygtk_track_list_snapshot (self->list);
+  spotifygtk_track_list_insert_native_track (self->list, visible->len, track);
+  g_ptr_array_add (visible, spotifygtk_native_track_copy (track));
+  update_expanded_metadata (self, visible);
 }
 
 void

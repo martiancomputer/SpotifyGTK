@@ -5,6 +5,7 @@
 #include "../src/ui/artwork_viewer.h"
 #include "../src/ui/track_row.h"
 #include "../src/ui/track_item.h"
+#include "../src/spotify/catalog_snapshot.h"
 
 static void
 settle (void)
@@ -1679,6 +1680,85 @@ test_liked_remove_preserves_anchor (void)
   gtk_window_destroy (GTK_WINDOW (window));
 }
 
+static PlaylistPickAdd *
+playlist_add_result_fixture (SpotifyGtkNativeWindow *window, GtkPopover *popover,
+                              const gchar *uri)
+{
+  SpotifyNativeTrack track = { .uri = "spotify:track:0000000000000000000002",
+                               .name = "New song", .artists = "Fixture",
+                               .device_index = 7 };
+  PlaylistPick pick = { .window = window, .popover = popover, .track = &track,
+                        .account_generation = window->account_generation };
+  return playlist_pick_add_new (&pick, uri);
+}
+
+static void
+test_playlist_add_refreshes_cached_contents (void)
+{
+  const gchar *uri = "spotify:playlist:0000000000000000000001";
+  SpotifyGtkNativeWindow *window = spotifygtk_native_window_new (NULL);
+  SpotifyNativeTrack first = { .uri = "spotify:track:0000000000000000000001",
+                              .name = "Original song", .artists = "Fixture" };
+  SpotifyNativeTrack added = { .uri = "spotify:track:0000000000000000000002",
+                              .name = "New song", .artists = "Fixture" };
+  g_autoptr(GPtrArray) tracks = g_ptr_array_new ();
+  g_ptr_array_add (tracks, &first);
+  g_autofree gchar *old_key = spotifygtk_catalog_context_key (uri, 200);
+  g_autoptr(GBytes) bytes = spotifygtk_catalog_tracks_pack (tracks);
+  spotifygtk_catalog_cache_put (old_key, bytes, spotifygtk_catalog_cache_epoch ());
+  spotifygtk_context_page_load (window->context_page, uri, "Playlist fixture",
+                                "Playlist", NULL, NULL);
+  SpotifyGtkTrackList *list = spotifygtk_context_page_get_list (window->context_page);
+  g_autoptr(GPtrArray) original = spotifygtk_track_list_snapshot (list);
+  g_assert_cmpuint (original->len, ==, 1);
+  GtkListView *view = GTK_LIST_VIEW (find_type (GTK_WIDGET (list), GTK_TYPE_LIST_VIEW));
+  GListModel *model = G_LIST_MODEL (gtk_list_view_get_model (view));
+  guint first_position = g_list_model_get_n_items (model) - 1;
+  g_autoptr(GObject) first_item = g_list_model_get_item (model, first_position);
+  const gchar *other_uri = "spotify:playlist:0000000000000000000009";
+  g_autofree gchar *other_key = spotifygtk_catalog_context_key (other_uri, 200);
+
+  g_autoptr(GtkPopover) popover = GTK_POPOVER (g_object_ref_sink (gtk_popover_new ()));
+  on_list_add_to_playlist (NULL, &added, popover, window);
+  PlaylistPick *pick = g_object_get_data (G_OBJECT (popover), "pick");
+  pick->adding = TRUE;
+  on_playlist_pick_add_done (FALSE, 503,
+      playlist_add_result_fixture (window, popover, uri));
+  g_assert_false (pick->adding);
+  g_autofree gchar *failed_key = spotifygtk_catalog_context_key (uri, 200);
+  g_assert_cmpstr (old_key, ==, failed_key);
+  on_playlist_pick_add_done (TRUE, 200,
+      playlist_add_result_fixture (window, popover, uri));
+  g_autofree gchar *fresh_key = spotifygtk_catalog_context_key (uri, 200);
+  g_assert_cmpstr (old_key, !=, fresh_key);
+  g_autoptr(GPtrArray) immediately = spotifygtk_track_list_snapshot (list);
+  g_assert_cmpuint (immediately->len, ==, 2);
+  g_autoptr(GObject) same_item = g_list_model_get_item (model, first_position);
+  g_assert_true (same_item == first_item);
+  g_autofree gchar *other_after = spotifygtk_catalog_context_key (other_uri, 200);
+  g_assert_cmpstr (other_key, ==, other_after);
+  g_assert_cmpstr (((SpotifyNativeTrack *)immediately->pdata[1])->name, ==, "New song");
+  g_assert_cmpuint (((SpotifyNativeTrack *)immediately->pdata[1])->device_index, ==, 0);
+  /* Supply the post-write server snapshot, then reopen the same URI. The
+   * page's repeated-navigation shortcut must not keep the old displayed row. */
+  g_ptr_array_add (tracks, &added);
+  g_clear_pointer (&bytes, g_bytes_unref);
+  bytes = spotifygtk_catalog_tracks_pack (tracks);
+  spotifygtk_catalog_cache_put (fresh_key, bytes, spotifygtk_catalog_cache_epoch ());
+  spotifygtk_context_page_load (window->context_page, uri, "Playlist fixture",
+                                "Playlist", NULL, NULL);
+  g_autoptr(GPtrArray) refreshed = spotifygtk_track_list_snapshot (list);
+  g_assert_cmpuint (refreshed->len, ==, 2);
+  g_assert_cmpstr (((SpotifyNativeTrack *)refreshed->pdata[1])->name, ==, "New song");
+
+  PlaylistPickAdd *dismissed = playlist_add_result_fixture (window, popover, uri);
+  g_clear_object (&popover);
+  on_playlist_pick_add_done (TRUE, 200, dismissed);
+  g_autofree gchar *dismissed_key = spotifygtk_catalog_context_key (uri, 200);
+  g_assert_cmpstr (fresh_key, !=, dismissed_key);
+  gtk_window_destroy (GTK_WINDOW (window));
+}
+
 static void
 test_playlist_owner_guard (void)
 {
@@ -2742,6 +2822,7 @@ main (int argc, char **argv)
   g_test_add_data_func ("/ui/playlists/picker-narrow-light", GINT_TO_POINTER (850),
                         test_playlist_picker_and_shared_create);
   g_test_add_func ("/ui/playlists/owner-guard", test_playlist_owner_guard);
+  g_test_add_func ("/ui/playlists/add-refreshes-cached-contents", test_playlist_add_refreshes_cached_contents);
   g_test_add_func ("/ui/artist/release-order", test_artist_release_order);
   g_test_add_func ("/ui/artist/release-layout", test_artist_release_layout);
   g_test_add_data_func ("/ui/artist/large-discography", GUINT_TO_POINTER (14), test_artist_large_discography);

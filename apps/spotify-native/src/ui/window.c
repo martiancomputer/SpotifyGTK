@@ -3127,6 +3127,17 @@ typedef struct {
 } PlaylistPick;
 
 typedef struct { GWeakRef popover; gchar *uri; } PlaylistPickRead;
+
+/* The write outlives its submenu. Keep its destination and account even if
+ * the user dismisses the popover while the request is pending. */
+typedef struct {
+  GWeakRef popover;
+  GWeakRef window;
+  gchar *playlist_uri;
+  SpotifyNativeTrack *track;
+  guint account_generation;
+} PlaylistPickAdd;
+
 static void playlist_pick_pump (PlaylistPick *pick);
 
 static void
@@ -3207,24 +3218,55 @@ pick_search_changed (GtkSearchEntry *entry, gpointer data)
   playlist_pick_pump (pick);
 }
 
+static PlaylistPickAdd *
+playlist_pick_add_new (PlaylistPick *pick, const gchar *uri)
+{
+  PlaylistPickAdd *add = g_new0 (PlaylistPickAdd, 1);
+  g_weak_ref_init (&add->popover, pick->popover);
+  g_weak_ref_init (&add->window, pick->window);
+  add->playlist_uri = g_strdup (uri);
+  add->track = spotifygtk_native_track_copy (pick->track);
+  /* A source device-playlist position is not part of the server append. */
+  add->track->device_index = 0;
+  add->account_generation = pick->account_generation;
+  return add;
+}
+
 static void
 on_playlist_pick_add_done (gboolean ok, gint32 status, gpointer data)
 {
-  GWeakRef *weak = data;
-  g_autoptr(GtkPopover) popover = g_weak_ref_get (weak);
+  PlaylistPickAdd *add = data;
+  g_autoptr(SpotifyGtkNativeWindow) window = g_weak_ref_get (&add->window);
+  g_autoptr(GtkPopover) popover = g_weak_ref_get (&add->popover);
   PlaylistPick *pick = popover ? g_object_get_data (G_OBJECT (popover), "pick") : NULL;
+  g_message ("playlist: add song %s (status %d)", ok ? "succeeded" : "failed", status);
+  /* The write remains real even if its menu has already been dismissed. */
+  if (ok) {
+    spotifygtk_catalog_context_invalidate (add->playlist_uri);
+    if (window && window->account_generation == add->account_generation) {
+      note_local_write (window);
+      spotifygtk_context_page_playlist_track_added (
+          window->context_page, add->playlist_uri, add->track);
+    }
+  }
   if (pick && pick->window) {
-    if (ok || pick->account_generation != pick->window->account_generation)
+    if (ok || add->account_generation != pick->window->account_generation)
       pick_dismiss_menu (pick);
     else {
       pick->adding = FALSE;
       gtk_widget_set_sensitive (GTK_WIDGET (pick->view), TRUE);
       gtk_widget_set_sensitive (GTK_WIDGET (pick->search), TRUE);
-      gtk_label_set_text (pick->status, "Could not add this song. Try again.");
+      g_autofree gchar *message = g_strdup_printf (
+          "Could not add this song (status %d). Try again.", status);
+      gtk_label_set_text (pick->status, message);
       gtk_widget_set_visible (GTK_WIDGET (pick->status), TRUE);
     }
   }
-  g_weak_ref_clear (weak); g_free (weak); (void) status;
+  g_weak_ref_clear (&add->popover);
+  g_weak_ref_clear (&add->window);
+  g_free (add->playlist_uri);
+  spotifygtk_native_track_free (add->track);
+  g_free (add);
 }
 
 static void
@@ -3244,15 +3286,20 @@ pick_add_track (PlaylistPick *pick, SpotifyGtkTrackItem *item)
     pick->window->playlists_loaded = FALSE;
   } else {
     SpotifyMercury *mercury = spotifygtk_native_session_get_mercury (pick->window->session);
-    if (!mercury) return;
+    if (!mercury) {
+      gtk_label_set_text (pick->status, "Reconnect to Spotify to add this song.");
+      gtk_widget_set_visible (GTK_WIDGET (pick->status), TRUE);
+      return;
+    }
     const gchar *tracks[] = { pick->track->uri };
     pick->adding = TRUE;
     gtk_widget_set_sensitive (GTK_WIDGET (pick->view), FALSE);
     gtk_widget_set_sensitive (GTK_WIDGET (pick->search), FALSE);
     gtk_label_set_text (pick->status, "Adding song…");
     gtk_widget_set_visible (GTK_WIDGET (pick->status), TRUE);
-    GWeakRef *weak = g_new0 (GWeakRef, 1); g_weak_ref_init (weak, pick->popover);
-    spotifygtk_playlist_add_tracks (mercury, uri, tracks, 1, on_playlist_pick_add_done, weak);
+    spotifygtk_playlist_add_tracks (mercury, uri, tracks, 1,
+                                    on_playlist_pick_add_done,
+                                    playlist_pick_add_new (pick, uri));
     return;
   }
   pick_dismiss_menu (pick);
