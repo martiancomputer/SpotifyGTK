@@ -47,6 +47,11 @@ main README for dependencies, the nightly profile, and GTK version requirements.
 Use `-Denable_gui=false` for an engine-only build. Windows build instructions
 are in `apps/spotify-native-windows/README.md`.
 
+Use `apps/spotify-native/build` for application development, feature work, and
+experiments. Reconfigure that directory in place for diagnostic builds. Do not
+create alternate application build directories or separate feature checkouts
+unless the user explicitly requests one.
+
 The optional Linux enhanced-GTK script also uses `apps/spotify-native/build`,
 not a separate application output directory. It stages the fork privately and
 clears cached dependencies when reconfiguring that normal build directory.
