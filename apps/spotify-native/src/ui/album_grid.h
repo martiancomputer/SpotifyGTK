@@ -186,7 +186,7 @@ void spotifygtk_album_grid_log_stats (SpotifyGtkAlbumGrid *self,
 
 /* Signal: album-activated (const gchar *uri, const gchar *name) */
 
-/* Immutable shared URI set for the active playlist, album and credited artists.
+/* Immutable shared URI set identifying the originating playback context only.
  * Paused playback retains its marker without an animation callback. */
 void spotifygtk_album_grid_set_playback_contexts (SpotifyGtkAlbumGrid *self,
                                                   GHashTable *contexts,

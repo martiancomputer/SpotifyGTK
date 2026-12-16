@@ -15,9 +15,10 @@ changed in Settings. The app saves the last song and playback position so you
 can resume later.
 
 Album, playlist, and artist cards show green playback bars in their lower-right
-corner. The marker follows the current song's album and credited artists as well
-as its source playlist. Pausing freezes the bars; changing or stopping playback
-updates them across Home, Search, and Library.
+corner. Only the album, playlist, or artist where playback started is marked.
+Other albums and artists containing the song remain unmarked. Pausing freezes
+the bars; changing the source or stopping playback updates them across Home,
+Search, and Library.
 
 ## Library and playlists
 

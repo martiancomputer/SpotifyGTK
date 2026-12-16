@@ -1834,17 +1834,28 @@ test_card_playback_sync (void)
                            control);
   settle ();
   g_assert_cmpuint (g_hash_table_size (control->card_playback_contexts), ==,
-                    4);
+                    1);
   g_assert_cmpuint (check_card_playback (GTK_WIDGET (grid),
                                          control->card_playback_contexts,
                                          TRUE),
                     ==, 6);
+  g_assert_true (
+      g_hash_table_contains (control->card_playback_contexts, cards[1].uri));
+  g_assert_false (
+      g_hash_table_contains (control->card_playback_contexts, cards[0].uri));
+  g_assert_false (
+      g_hash_table_contains (control->card_playback_contexts, cards[2].uri));
+  g_assert_false (
+      g_hash_table_contains (control->card_playback_contexts, cards[3].uri));
   save_preview (host, "card-playback-playing.png");
   /* A wide cell must not move the marker beyond the actual cover column. */
-  GtkWidget *wide_card = find_class (GTK_WIDGET (grid), "media-card");
-  gtk_widget_set_halign (gtk_button_get_child (GTK_BUTTON (wide_card)), GTK_ALIGN_FILL);
+  GtkWidget *wide_card = gtk_widget_get_ancestor (
+      find_label (GTK_WIDGET (grid), "Playlist"), GTK_TYPE_BUTTON);
+  gtk_widget_set_halign (gtk_button_get_child (GTK_BUTTON (wide_card)),
+                         GTK_ALIGN_FILL);
   settle ();
-  check_card_playback (GTK_WIDGET (grid), control->card_playback_contexts, TRUE);
+  check_card_playback (GTK_WIDGET (grid), control->card_playback_contexts,
+                       TRUE);
   on_player_state_changed (control->player, SPOTIFYGTK_PLAYER_PAUSED, "",
                            control);
   settle ();
@@ -1882,12 +1893,35 @@ test_card_playback_sync (void)
   g_free (control->current_track_uri);
   control->current_track_uri = g_strdup (next.uri);
   g_free (control->play_context_uri);
+  control->play_context_uri = g_strdup (cards[1].uri);
+  on_player_state_changed (control->player, SPOTIFYGTK_PLAYER_PLAYING, "",
+                           control);
+  settle ();
+  g_assert_cmpuint (g_hash_table_size (control->card_playback_contexts), ==,
+                    1);
+  g_assert_true (
+      g_hash_table_contains (control->card_playback_contexts, cards[1].uri));
+  check_card_playback (GTK_WIDGET (grid), control->card_playback_contexts,
+                       TRUE);
+  /* Explicitly changing the source transfers the marker to that card alone. */
+  g_free (control->play_context_uri);
+  control->play_context_uri = g_strdup (cards[4].uri);
+  on_player_state_changed (control->player, SPOTIFYGTK_PLAYER_PLAYING, "",
+                           control);
+  settle ();
+  g_assert_cmpuint (g_hash_table_size (control->card_playback_contexts), ==,
+                    1);
+  g_assert_true (
+      g_hash_table_contains (control->card_playback_contexts, cards[4].uri));
+  check_card_playback (GTK_WIDGET (grid), control->card_playback_contexts,
+                       TRUE);
+  g_free (control->play_context_uri);
   control->play_context_uri = g_strdup (cards[5].uri);
   on_player_state_changed (control->player, SPOTIFYGTK_PLAYER_PLAYING, "",
                            control);
   settle ();
   g_assert_cmpuint (g_hash_table_size (control->card_playback_contexts), ==,
-                    2);
+                    1);
   check_card_playback (GTK_WIDGET (grid), control->card_playback_contexts,
                        TRUE);
   check_card_playback (GTK_WIDGET (shelf), control->card_playback_contexts,
@@ -1900,7 +1934,15 @@ test_card_playback_sync (void)
   settle ();
   check_card_playback (GTK_WIDGET (grid), control->card_playback_contexts,
                        TRUE);
-  on_player_state_changed (control->player, SPOTIFYGTK_PLAYER_IDLE, "", control);
+  g_clear_pointer (&control->play_context_uri, g_free);
+  on_player_state_changed (control->player, SPOTIFYGTK_PLAYER_PLAYING, "",
+                           control);
+  g_assert_cmpuint (g_hash_table_size (control->card_playback_contexts), ==,
+                    0);
+  check_card_playback (GTK_WIDGET (grid), control->card_playback_contexts,
+                       TRUE);
+  on_player_state_changed (control->player, SPOTIFYGTK_PLAYER_IDLE, "",
+                           control);
   check_card_playback (GTK_WIDGET (grid), control->card_playback_contexts,
                        FALSE);
   gtk_window_destroy (GTK_WINDOW (second));

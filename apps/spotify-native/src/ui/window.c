@@ -6056,36 +6056,10 @@ sync_card_playback (SpotifyGtkNativeWindow *self, const gchar *uri,
 {
   GHashTable *contexts
       = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, NULL);
-  const SpotifyNativeTrack *track
-      = uri && self->display_tracks
-            ? g_hash_table_lookup (self->display_tracks, uri)
-            : NULL;
-  for (guint i = 0;
-       uri && !track && self->play_context && i < self->play_context->len; i++)
-    {
-      const SpotifyNativeTrack *candidate = self->play_context->pdata[i];
-      if (g_strcmp0 (candidate->uri, uri) == 0)
-        track = candidate;
-    }
+  /* A card identifies the playback origin, not membership of the current song.
+   * Search/direct-song playback without a card context leaves cards unmarked. */
   if (uri)
     add_card_context (contexts, context);
-  if (track)
-    {
-      add_card_context (contexts, track->album_uri);
-      add_card_context (contexts, track->artist_uri);
-      if (track->artist_credits
-          && g_variant_is_of_type (track->artist_credits,
-                                   G_VARIANT_TYPE ("a(ss)")))
-        {
-          GVariantIter iter;
-          const gchar *name, *artist;
-          guint count = 0;
-          g_variant_iter_init (&iter, track->artist_credits);
-          while (count++ < 64
-                 && g_variant_iter_next (&iter, "(&s&s)", &name, &artist))
-            add_card_context (contexts, artist);
-        }
-    }
   gboolean same = self->card_playback_contexts
                   && self->card_playing == !!playing
                   && g_hash_table_size (contexts)
