@@ -31,6 +31,10 @@ gboolean spotifygtk_player_service_start (SpotifyNativePlayerService *self, GErr
 gboolean spotifygtk_player_service_start_uri (SpotifyNativePlayerService *self,
                                               const gchar *track_uri,
                                               GError **error);
+/* Automatic read-ahead is not a play action: retain the latest pause intent. */
+gboolean spotifygtk_player_service_prepare_next_uri (SpotifyNativePlayerService *self,
+                                                     const gchar *track_uri,
+                                                     GError **error);
 gboolean spotifygtk_player_service_start_uri_at (SpotifyNativePlayerService *self,
                                                  const gchar *track_uri,
                                                  gint64 position_ms,

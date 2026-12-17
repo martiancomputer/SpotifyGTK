@@ -203,6 +203,7 @@ struct _SpotifyGtkNativeWindow {
   guint playlist_card_active;
   guint playlists_timeout_id;
   guint playlists_retry_count;
+  guint play_intent_generation; /* latest transport action */
   guint transfer_generation;             /* stale in-flight transfer adoptions */
   guint context_generation;              /* stale search-radio resolutions */
   guint smart_generation;                /* stale Smart Shuffle resolutions */
@@ -1509,7 +1510,10 @@ play_native_track (SpotifyGtkNativeWindow *self, const SpotifyNativeTrack *track
   if (!handover)
     spotifygtk_player_service_drop_queued_audio (self->player);
 
-  if (!spotifygtk_player_service_start_uri (self->player, track->uri, &error)) {
+  gboolean started = handover
+      ? spotifygtk_player_service_prepare_next_uri (self->player, track->uri, &error)
+      : spotifygtk_player_service_start_uri (self->player, track->uri, &error);
+  if (!started) {
     g_warning ("Playback failed: %s", error->message);
     g_error_free (error);
   }
@@ -4236,7 +4240,7 @@ wire_album_grid (SpotifyGtkNativeWindow *self, SpotifyGtkAlbumGrid *grid)
   wire_album_grid_common (self, grid);
 }
 
-typedef struct { GWeakRef window; guint generation; } HomeTrackLoad;
+typedef struct { GWeakRef window; guint generation, play_intent; } HomeTrackLoad;
 
 static void
 on_home_track_loaded (GObject *source, GAsyncResult *result, gpointer data)
@@ -4244,11 +4248,13 @@ on_home_track_loaded (GObject *source, GAsyncResult *result, gpointer data)
   HomeTrackLoad *load = data;
   g_autoptr(SpotifyGtkNativeWindow) self = g_weak_ref_get (&load->window);
   guint generation = load->generation;
+  guint play_intent = load->play_intent;
   g_weak_ref_clear (&load->window); g_free (load);
   g_autoptr(GError) error = NULL;
   g_autoptr(GPtrArray) tracks = spotifygtk_native_session_load_tracks_finish (
     SPOTIFYGTK_NATIVE_SESSION (source), result, &error);
   if (!self || self->context_generation != generation ||
+      play_intent != self->play_intent_generation ||
       g_strcmp0 (gtk_stack_get_visible_child_name (self->page_stack), "home") != 0)
     return;
   if (!native_auth_has_credentials (self->auth) ||
@@ -4283,6 +4289,7 @@ on_home_card_activated (SpotifyGtkAlbumGrid *grid, const gchar *uri,
     HomeTrackLoad *load = g_new0 (HomeTrackLoad, 1);
     g_weak_ref_init (&load->window, self);
     load->generation = ++self->context_generation;
+    load->play_intent = self->play_intent_generation;
     spotifygtk_native_session_load_track_uris (self->session, &uri, 1, NULL,
                                                on_home_track_loaded, load);
   } else
@@ -4300,7 +4307,7 @@ on_home_grid_added (SpotifyGtkHomePage *page, SpotifyGtkAlbumGrid *grid, gpointe
 
 typedef struct {
   GWeakRef window;
-  guint generation, account_generation;
+  guint generation, account_generation, play_intent;
   gchar *uri;
 } HomePlaybackLoad;
 
@@ -4335,6 +4342,7 @@ on_home_play_loaded (GObject *source, GAsyncResult *result, gpointer data)
   g_autoptr(GPtrArray) tracks = spotifygtk_native_session_load_tracks_finish (
     SPOTIFYGTK_NATIVE_SESSION (source), result, &error);
   if (self && load->generation == self->context_generation &&
+      load->play_intent == self->play_intent_generation &&
       load->account_generation == self->account_generation &&
       g_strcmp0 (gtk_stack_get_visible_child_name (self->page_stack), "home") == 0 &&
       native_auth_has_credentials (self->auth) &&
@@ -4375,6 +4383,7 @@ on_home_context_requested (SpotifyGtkHomePage *page, const gchar *uri,
   HomePlaybackLoad *load = g_new0 (HomePlaybackLoad, 1);
   g_weak_ref_init (&load->window, self);
   load->generation = self->context_generation;
+  load->play_intent = self->play_intent_generation;
   load->account_generation = self->account_generation;
   load->uri = g_steal_pointer (&context);
   spotifygtk_native_session_load_tracks (self->session, load->uri, 5000, NULL,
@@ -4756,9 +4765,20 @@ control_remote (SpotifyGtkNativeWindow *self, const gchar *endpoint,
 }
 
 static void
+record_transport_intent (SpotifyGtkNativeWindow *self)
+{
+  /* Supersede older transfers, Home play requests, and deferred play state. */
+  self->transfer_generation++;
+  self->play_intent_generation++;
+  g_clear_pointer (&self->pending_pause_uri, g_free);
+}
+
+static void
 on_play_clicked (SpotifyGtkPlaybackBar *bar, gpointer user_data)
 {
   SpotifyGtkNativeWindow *self = user_data;
+  record_transport_intent (self);
+  g_message ("window: play action from %s", bar ? "player button" : "local control");
   if (control_remote (self, "resume", -1, NULL)) return;
   if (self->current_track_uri &&
       g_str_has_prefix (self->current_track_uri, "spotify:") &&
@@ -5080,6 +5100,8 @@ static void
 on_pause_clicked (SpotifyGtkPlaybackBar *bar, gpointer user_data)
 {
   SpotifyGtkNativeWindow *self = user_data;
+  record_transport_intent (self);
+  g_message ("window: pause action from %s", bar ? "player button" : "local control");
   if (control_remote (self, "pause", -1, NULL)) return;
   spotifygtk_player_service_pause (self->player);
   broadcast_playing_uri (self);
@@ -5554,6 +5576,9 @@ mpris_method_call (GDBusConnection *connection, const gchar *sender,
     g_dbus_method_invocation_return_value (invocation, NULL);
     return;
   }
+  if (g_str_equal (method_name, "Play") || g_str_equal (method_name, "Pause") ||
+      g_str_equal (method_name, "PlayPause"))
+    g_message ("window: MPRIS transport request %s", method_name);
   if (g_str_equal (method_name, "Next")) on_next_clicked (NULL, self);
   else if (g_str_equal (method_name, "Previous")) on_prev_clicked (NULL, self);
   else if (g_str_equal (method_name, "Pause")) on_pause_clicked (NULL, self);
@@ -6083,6 +6108,9 @@ on_session_remote_command (SpotifyNativeSession *session, const gchar *endpoint,
     spotifygtk_player_service_pause (self->player);
     return;
   }
+
+  if (g_strcmp0 (endpoint, "pause") == 0 || g_strcmp0 (endpoint, "resume") == 0)
+    record_transport_intent (self);
 
   if (g_strcmp0 (endpoint, "pause") == 0)
     spotifygtk_player_service_pause (self->player);

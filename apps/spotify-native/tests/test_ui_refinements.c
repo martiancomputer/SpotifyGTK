@@ -2846,6 +2846,22 @@ test_zoom_focus_restoration (void)
 }
 
 static void
+test_pause_cancels_old_play_intent (void)
+{
+  SpotifyGtkNativeWindow *window = spotifygtk_native_window_new (NULL);
+  window->pending_pause_uri = g_strdup ("spotify:track:0000000000000000000001");
+  window->pending_paused = FALSE;
+  guint previous = window->transfer_generation;
+  guint intent = window->play_intent_generation;
+  on_pause_clicked (NULL, window);
+  g_assert_cmpuint (window->transfer_generation, ==, previous + 1);
+  g_assert_cmpuint (window->play_intent_generation, ==, intent + 1);
+  g_assert_null (window->pending_pause_uri);
+  g_assert_false (spotifygtk_player_service_is_active (window->player));
+  gtk_window_destroy (GTK_WINDOW (window));
+}
+
+static void
 test_restore_playback_bookmark (void)
 {
   g_autofree gchar *path = playback_bookmark_path ();
@@ -3171,6 +3187,7 @@ main (int argc, char **argv)
   g_test_add_func ("/ui/performance/metadata-navigation",
                    metadata_navigation_benchmark);
   g_test_add_func ("/ui/playback/restore-bookmark", test_restore_playback_bookmark);
+  g_test_add_func ("/ui/playback/pause-cancels-old-intent", test_pause_cancels_old_play_intent);
   g_test_add_func ("/ui/presentation/fractional-coverage", test_fractional_presentation_coverage);
   g_test_add_func ("/ui/presentation/zoom-breakpoints", test_zoom_breakpoints);
   g_test_add_func ("/ui/presentation/focus-restoration", test_zoom_focus_restoration);

@@ -12,7 +12,8 @@ data being available for the song.
 
 Space toggles playback while you are outside a text field. Shortcuts can be
 changed in Settings. The app saves the last song and playback position so you
-can resume later.
+can resume later. Pause is retained during automatic next-track preparation and
+playback recovery. A queued track also respects a newer pause or resume action.
 
 Album, playlist, and artist cards show green playback bars in their lower-right
 corner. Only the album, playlist, or artist where playback started is marked.

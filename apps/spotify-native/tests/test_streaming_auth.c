@@ -526,10 +526,19 @@ test_player_retry (gconstpointer data)
     spotifygtk_player_service_pause (player);
   if (mode == 2)
     spotifygtk_native_engine_control_request_seek (player->control, 0);
-  if (mode == 4)
+  if (mode == 4 || mode == 6 || mode == 7) {
     player->pending_uri = g_strdup ("spotify:track:replacement");
+    if (mode == 6 || mode == 7) spotifygtk_player_service_pause (player);
+    if (mode == 7) spotifygtk_player_service_resume (player);
+  }
   g_autoptr (GTask) result = g_task_new (player, player->cancellable, NULL, NULL);
   player->task = g_object_ref (result);
+  if (mode == 8) {
+    spotifygtk_player_service_pause (player);
+    g_autoptr(GError) start_error = NULL;
+    g_assert_true (spotifygtk_player_service_start_uri (player, "spotify:track:replacement", &start_error));
+    g_assert_no_error (start_error);
+  }
   g_task_return_new_error (result, G_IO_ERROR, mode == 3 ? G_IO_ERROR_CANCELLED : G_IO_ERROR_FAILED,
                            "fixture failure");
   on_engine_finished (G_OBJECT (player), G_ASYNC_RESULT (result), g_object_ref (player));
@@ -551,10 +560,10 @@ test_player_retry (gconstpointer data)
   while (g_main_context_iteration (NULL, FALSE))
     {
     }
-  g_assert_cmpint (engine_position, ==, mode == 2 || mode == 4 ? 0 : 150000);
-  g_assert_cmpint (engine_had_seek, ==, mode != 4);
-  g_assert_cmpint (engine_paused, ==, mode == 1);
-  if (mode != 4)
+  g_assert_cmpint (engine_position, ==, mode == 2 || mode == 4 || mode >= 6 ? 0 : 150000);
+  g_assert_cmpint (engine_had_seek, ==, mode != 4 && mode < 6);
+  g_assert_cmpint (engine_paused, ==, mode == 1 || mode == 6);
+  if (mode != 4 && mode < 6)
     {
       guint changes = 0;
       gulong handler = g_signal_connect (player, "now-playing-changed",
@@ -564,7 +573,7 @@ test_player_retry (gconstpointer data)
       g_assert_cmpuint (changes, ==, mode == 5 ? 1 : 0);
       g_signal_handler_disconnect (player, handler);
     }
-  if (mode == 1)
+  if (mode == 1 || mode == 6)
     {
       spotifygtk_player_service_resume (player);
       g_assert_false (spotifygtk_native_engine_control_is_paused (old->control));
@@ -581,7 +590,7 @@ test_player_retry (gconstpointer data)
         }
       g_usleep (1000);
     }
-  g_assert_cmpint (g_atomic_int_get (&engine_calls), ==, mode == 4 ? 2 : 1);
+  g_assert_cmpint (g_atomic_int_get (&engine_calls), ==, mode == 4 || mode >= 6 ? 2 : 1);
 }
 
 static void
@@ -804,6 +813,39 @@ test_storage_resolve_repeated_cdnurl_parsing (void)
 }
 
 static void
+test_paused_automatic_next (void)
+{
+  g_autoptr(SpotifyNativePlayerService) player = spotifygtk_player_service_new ();
+  InflightTrack *tail = g_new0 (InflightTrack, 1);
+  tail->uri = g_strdup ("spotify:track:tail");
+  tail->control = spotifygtk_native_engine_control_new ();
+  spotifygtk_native_engine_control_set_sink_seq (tail->control, 123);
+  g_ptr_array_add (player->inflight, tail);
+  fixture_seq = player->audible_seq = 123;
+  engine_calls = engine_release = 0;
+  spotifygtk_player_service_pause (player);
+  g_autoptr(GError) error = NULL;
+  g_assert_true (spotifygtk_player_service_prepare_next_uri (player, "spotify:track:next", &error));
+  g_assert_no_error (error);
+  gint64 deadline = g_get_monotonic_time () + 3 * G_USEC_PER_SEC;
+  while (!g_atomic_int_get (&engine_calls)) {
+    g_assert_cmpint (g_get_monotonic_time (), <, deadline);
+    while (g_main_context_iteration (NULL, FALSE));
+    g_usleep (1000);
+  }
+  g_assert_true (engine_paused);
+  g_assert_true (player->paused_requested);
+  g_assert_true (spotifygtk_native_engine_control_is_paused (tail->control));
+  g_assert_true (spotifygtk_native_engine_control_is_paused (player->control));
+  spotifygtk_player_service_resume (player);
+  g_assert_false (spotifygtk_native_engine_control_is_paused (tail->control));
+  g_assert_false (spotifygtk_native_engine_control_is_paused (player->control));
+  g_atomic_int_set (&engine_release, 1);
+  while (player->task) { while (g_main_context_iteration (NULL, FALSE)); g_usleep (1000); }
+  fixture_seq = 0;
+}
+
+static void
 test_device_failure_checkpoint (void)
 {
   SpotifyNativeEngineControl *control = spotifygtk_native_engine_control_new ();
@@ -912,6 +954,7 @@ main (int argc, char *argv[])
   g_test_add_func ("/playback/recovery/refusal-bounded", test_recovery_refusal_is_bounded);
   g_test_add_func ("/audio/null-output", test_null_output_integration);
   g_test_add_func ("/audio/device-failure-checkpoint", test_device_failure_checkpoint);
+  g_test_add_func ("/playback/pause/automatic-next", test_paused_automatic_next);
   g_test_add_func ("/audio/additional-dsp", test_additional_dsp);
   g_test_add_func ("/playback/recovery/cancel-and-stale", test_recovery_cancellation_and_stale_range);
   g_test_add_func ("/playback/recovery/checkpoint", test_resume_checkpoint);
@@ -921,7 +964,7 @@ main (int argc, char *argv[])
                         test_seek_lands_on_requested_pcm);
   g_test_add_data_func ("/playback/seek-within-first-page", GINT_TO_POINTER (123),
                         test_seek_lands_on_requested_pcm);
-  const gchar *retry_modes[] = { "buffered-tail", "paused", "seek-zero", "cancelled", "replacement", "before-first-pcm" };
+  const gchar *retry_modes[] = { "buffered-tail", "paused", "seek-zero", "cancelled", "replacement", "before-first-pcm", "paused-replacement", "resumed-replacement", "explicit-play-from-paused" };
   for (guint i = 0; i < G_N_ELEMENTS (retry_modes); i++) {
     g_autofree gchar *path = g_strconcat ("/playback/retry/", retry_modes[i], NULL);
     g_test_add_data_func (path, GUINT_TO_POINTER (i), test_player_retry);

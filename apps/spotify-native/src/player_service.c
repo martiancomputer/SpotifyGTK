@@ -47,7 +47,6 @@ struct _SpotifyNativePlayerService {
   gchar     *pending_seek_uri;
   gint64     pending_seek_ms;
   gboolean   paused_requested;
-  gboolean   pending_keep_pause;
   gboolean   pending_continuation;
 };
 
@@ -369,7 +368,7 @@ on_engine_finished (GObject *source, GAsyncResult *result, gpointer user_data)
     g_autofree gchar *next = g_steal_pointer (&self->pending_uri);
     g_autoptr(GError) start_err = NULL;
 
-    if (start_uri_internal (self, next, self->pending_keep_pause,
+    if (start_uri_internal (self, next, TRUE,
                             self->pending_continuation, &start_err)) {
       g_object_unref (self);
       (void) source;
@@ -468,6 +467,9 @@ start_uri_internal (SpotifyNativePlayerService *self,
 {
   g_return_val_if_fail (SPOTIFYGTK_IS_PLAYER_SERVICE (self), FALSE);
   self->unavailable = FALSE;
+  /* Record explicit play intent when requested, not later when its worker
+   * becomes available. A subsequent pause must win over that queued start. */
+  if (!keep_pause) self->paused_requested = FALSE;
 
   /* Picking a different track while one is playing used to fail outright
    * with "playback is already active", so the first song kept playing and
@@ -478,7 +480,6 @@ start_uri_internal (SpotifyNativePlayerService *self,
   if (self->task) {
     g_free (self->pending_uri);
     self->pending_uri = g_strdup (track_uri);
-    self->pending_keep_pause = keep_pause;
     self->pending_continuation = continuation;
 
     /* Everything already decoded belongs to a track the listener has moved
@@ -511,7 +512,6 @@ start_uri_internal (SpotifyNativePlayerService *self,
   self->control = spotifygtk_native_engine_control_new ();
   spotifygtk_native_engine_control_set_audio_options (self->control,
                                                       &self->audio_options);
-  if (!keep_pause) self->paused_requested = FALSE;
   if (self->paused_requested)
     spotifygtk_native_engine_control_pause (self->control);
 
@@ -597,6 +597,14 @@ spotifygtk_player_service_start_uri (SpotifyNativePlayerService *self,
                                      const gchar *track_uri, GError **error)
 {
   return spotifygtk_player_service_start_uri_at (self, track_uri, 0, error);
+}
+
+gboolean
+spotifygtk_player_service_prepare_next_uri (SpotifyNativePlayerService *self,
+                                            const gchar *track_uri, GError **error)
+{
+  g_return_val_if_fail (SPOTIFYGTK_IS_PLAYER_SERVICE (self), FALSE);
+  return start_uri_internal (self, track_uri, TRUE, FALSE, error);
 }
 
 void
