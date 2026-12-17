@@ -63,6 +63,45 @@ failures. Check visual changes in light and dark themes and at narrow and wide
 window sizes. Do not claim live performance or memory improvements without
 measurements. Documentation-only changes do not require rebuilding the app.
 
+### Verbose development diagnostics
+
+The existing Meson option `-Dverbose_logging=true` enables detailed application
+diagnostics and timestamped UI interaction tracing. Use it when investigating
+input, navigation, playback intent, scrolling, layout, or performance issues
+before adding duplicate instrumentation. Reconfigure the normal build in place:
+
+```sh
+meson configure apps/spotify-native/build -Dverbose_logging=true
+meson compile -C apps/spotify-native/build
+```
+
+`spotify-native.log` retains all GLib severities, including DEBUG and INFO,
+without requiring `G_MESSAGES_DEBUG`. Existing cover/cache, scroll/frame,
+layout, font, and native-window diagnostic summaries are enabled automatically.
+GUI builds also write `spotify-native-ui.log` beside the main log. This records
+GTK-delivered pointer movement, clicks, scrolling, keyboard events, focus and
+control changes, button/menu activation, application actions, and window/popup/
+dialog mapping. Records include microsecond timestamps with UTC offsets,
+monotonic timestamps, sequence numbers, widget IDs/ancestry, and button labels
+or action names when available. Programmatic changes are recorded too; correlate
+semantic actions with input events rather than treating them as proof of user
+input. Events coalesced before GTK delivery and native OS file choosers are
+outside this capture.
+
+Text-field/password contents, printable typing, and action parameters are
+omitted or redacted. Logs can still contain private playlist labels: keep them
+local and ignored, and sanitize any excerpts before sharing or committing.
+Do not enable authentication dumps or record credentials to increase verbosity.
+The UI trace has a background writer, an 8,192-record queue, and three rotating
+files of up to 64 MiB each; queue overload is reported explicitly. Focused tests
+are named `ui-trace` and `verbose-log`. See [diagnostics](docs/README.md#diagnostics)
+for details.
+
+After diagnostic work, restore `-Dverbose_logging=false` and rebuild in the same
+directory unless the user requests a verbose build. Normal builds compile out
+the UI trace hooks and writer. Do not use verbose builds for representative
+release CPU, memory, frame-time, or latency measurements.
+
 ## Implementation principles
 
 - Keep network requests, decoding, and expensive filesystem work off the GTK
