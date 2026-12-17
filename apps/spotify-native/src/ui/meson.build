@@ -16,6 +16,7 @@ ui_component_sources = ui_resources + files(
   'artwork_viewer.c',
   'page_stack.c',
   'frame_stats.c',
+  'ui_trace.c',
   'frame_policy.c',
   'presentation_view.c',
   'shortcuts.c',

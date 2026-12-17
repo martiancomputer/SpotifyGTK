@@ -9,7 +9,7 @@
  * SPOTIFYGTK_DEBUG() stays in the source permanently. It compiles to nothing
  * unless the build asks for it:
  *
- *     meson setup build -Dverbose_logging=true
+ *     meson configure apps/spotify-native/build -Dverbose_logging=true
  *
  * Prefer it over g_message for anything that is interesting while diagnosing
  * and noise otherwise -- request URIs, response statuses, set sizes, cache

@@ -42,3 +42,12 @@ For the optional Linux frame-rate experiment, see
 Windows uses the same native source with its own toolchain and packaging steps;
 see the [Windows build guide](../apps/spotify-native-windows/README.md). The Linux
 release packages and Windows MSIX include the pinned GTK4-Enhanced runtime.
+
+## Verbose development builds
+
+Use `meson configure apps/spotify-native/build -Dverbose_logging=true`, then
+rebuild in that same directory. The flag enables timestamped UI input/action
+tracing and detailed application/performance logs automatically. See
+[diagnostics](README.md#diagnostics) for the recorded events, log locations,
+rotation and privacy rules. Use `-Dverbose_logging=false` and rebuild to restore
+normal logging and remove the input tracing overhead.

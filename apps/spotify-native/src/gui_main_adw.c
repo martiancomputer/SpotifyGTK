@@ -6,6 +6,7 @@
 #include "ui/window.h"
 #include "playback_probe.h"
 #include "log_file.h"
+#include "ui/ui_trace.h"
 #include "ui/cover_loader.h"
 #include "ui/settings.h"
 #include "ui/frame_stats.h"
@@ -116,6 +117,8 @@ on_activate (GtkApplication *app, gpointer user_data)
     return;
   }
 
+  spotifygtk_ui_trace_init (spotifygtk_log_file_path ());
+
   /* Periodic rather than at exit: the app is usually killed rather than closed
    * cleanly -- a timeout, a window manager, Ctrl-C -- and none of those reach
    * a shutdown path, so an exit-time report measures nothing most of the time.
@@ -155,6 +158,16 @@ main (int argc, char *argv[])
 {
   /* Before anything else that might log, so a bug report covers sign-in and
    * the AP handshake rather than starting halfway through the session. */
+#ifdef SPOTIFYGTK_VERBOSE
+  /* Set before GTK or workers start. A diagnostic build enables the existing
+   * bounded performance/layout summaries without extra shell switches. Never
+   * enable active probes or protocol payload/authentication dumps here. */
+  const gchar *diagnostics[] = { "SPOTIFY_COVER_STATS", "SPOTIFY_SCROLL_STATS",
+    "SPOTIFYGTK_LAYOUT_DIAGNOSTICS", "SPOTIFY_FONT_DIAGNOSTICS",
+    "SPOTIFY_WINDOW_DIAGNOSTICS" };
+  for (guint i = 0; i < G_N_ELEMENTS (diagnostics); i++)
+    g_setenv (diagnostics[i], "1", FALSE);
+#endif
   spotifygtk_runtime_init ();
   spotifygtk_log_file_init ();
   apply_renderer_preference ();
@@ -183,6 +196,7 @@ main (int argc, char *argv[])
   int status = g_application_run (G_APPLICATION (app), argc, argv);
 
   g_object_unref (app);
+  spotifygtk_ui_trace_shutdown ();
   spotifygtk_log_file_shutdown ();
   return status;
 }

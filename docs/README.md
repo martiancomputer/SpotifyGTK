@@ -440,13 +440,48 @@ the GSK renderer, whose backend is selected once during process startup.
 
 ## Diagnostics
 
-Configure verbose logging when investigating a live issue:
+Configure the existing application build directory for verbose logging:
 
 ```bash
-meson setup build -Dverbose_logging=true
-ninja -C build
-SPOTIFY_COVER_STATS=1 SPOTIFY_SCROLL_STATS=1 \
-  G_MESSAGES_DEBUG=all ./build/src/spotify-native
+meson configure apps/spotify-native/build -Dverbose_logging=true
+meson compile -C apps/spotify-native/build
+apps/spotify-native/build/src/spotify-native
+```
+
+This compile-time flag enables the application debug messages and records all
+GLib log severities in `spotify-native.log`, without requiring
+`G_MESSAGES_DEBUG`. It also enables the existing cover, scroll/frame, layout,
+font and native-window diagnostic summaries. Active navigation/playback probes
+and authentication or protocol payload dumps are not enabled.
+
+GUI builds also write `spotify-native-ui.log` beside the main log. Each input
+record includes a local ISO timestamp with microseconds and UTC offset, a
+monotonic timestamp, sequence number, widget type/ID, bounded ancestry, and
+button label/action when available. The trace covers:
+
+- Every pointer-motion event delivered by GTK, pointer entry/exit, clicks,
+  scrolling and touch events, including coordinates and modifiers.
+- Key press/release and shortcuts, focus changes, button/menu activation,
+  toggle/switch changes, range values, dropdown indices and list/grid activation.
+- Window, popup and dialog mapping, plus application action activation/state
+  requests. Programmatic control changes are recorded too; a semantic action
+  alone is not proof of physical input, so correlate it with input records.
+
+Text-field contents, printable typing, password values and action parameters
+are omitted or redacted. These are still private local diagnostic files: labels
+can contain playlist names. Review and sanitize them before sharing. Capture
+covers SpotifyGTK's delivered events, not other applications or events coalesced
+by the compositor/GTK. Native operating-system file choosers are outside it.
+
+The UI trace uses a background writer, no idle polling, an 8,192-record queue,
+owner-only file permissions on Unix, and three rotating files of up to 64 MiB
+each (`.log`, `.log.prev`, `.log.older`). An overloaded queue reports dropped
+records rather than growing indefinitely or blocking the GTK thread. Normal
+builds compile out the input hooks and trace writer. Restore a normal build with:
+
+```bash
+meson configure apps/spotify-native/build -Dverbose_logging=false
+meson compile -C apps/spotify-native/build
 ```
 
 Useful switches are:

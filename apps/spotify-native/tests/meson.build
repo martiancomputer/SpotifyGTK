@@ -278,6 +278,14 @@ if get_option('tests')
   )
   test('login-message-encoding', test_login_encoding)
 
+  test_verbose_log = executable('test-verbose-log',
+    'test_verbose_log.c',
+    include_directories: include_directories('../src'),
+    dependencies: [glib_dep, gio_dep, soup_dep],
+    c_args: ['-DSPOTIFYGTK_VERBOSE'],
+  )
+  test('verbose-log', test_verbose_log)
+
   test_native_auth = executable('test-native-auth',
     'test_native_auth.c',
     '../src/spotify/native_auth.c',
@@ -345,6 +353,14 @@ if get_option('tests')
   endif
 
   if enable_gui and gtk4_dep.found()
+    test_ui_trace = executable('test-ui-trace',
+      'test_ui_trace.c',
+      include_directories: include_directories('../src'),
+      dependencies: [gtk4_dep, adw_check],
+      c_args: ['-DSPOTIFYGTK_VERBOSE'],
+    )
+    test('ui-trace', test_ui_trace, timeout: 20)
+
     test_content_filter = executable('test-content-filter',
       'test_content_filter.c', '../src/ui/filter_rules.c', '../src/ui/dialog_host.c', dialog_presentation_test_sources,
       include_directories: [config_inc, include_directories('../src')],

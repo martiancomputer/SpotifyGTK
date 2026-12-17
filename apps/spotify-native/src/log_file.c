@@ -299,13 +299,13 @@ log_writer (GLogLevelFlags level, const GLogField *fields, gsize n_fields,
 {
   const gchar *domain = field_value (fields, n_fields, "GLIB_DOMAIN");
 
-  /* Mirror the console's filtering rather than recording everything GLib
-   * emits. The debug stream is almost entirely dconf and GIO chatter that the
-   * console already hides -- 18 KB in the first eight seconds, against maybe a
-   * dozen lines that mean anything -- and it would bury exactly what a bug
-   * report is for. G_MESSAGES_DEBUG still widens both destinations together. */
+  /* Normal builds mirror console filtering. A verbose build keeps all GLib
+   * severities in the file, including DEBUG/INFO, without requiring an extra
+   * G_MESSAGES_DEBUG environment variable. Console filtering stays unchanged. */
+#ifndef SPOTIFYGTK_VERBOSE
   if (g_log_writer_default_would_drop (level, domain))
     return g_log_writer_default (level, fields, n_fields, user_data);
+#endif
 
   g_mutex_lock (&log_mutex);
   if (log_stream) {

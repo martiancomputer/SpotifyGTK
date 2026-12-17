@@ -48,6 +48,9 @@ apps/spotify-native-windows/__pycache__/
 # Session logs written beside the executable by log_file.c
 spotify-native.log
 spotify-native.prev.log
+spotify-native-ui.log
+spotify-native-ui.log.prev
+spotify-native-ui.log.older
 .local-backups/
 .codex/
 /packaging/out/
