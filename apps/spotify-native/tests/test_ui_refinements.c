@@ -1623,6 +1623,96 @@ test_duplicate_track_position (void)
 }
 
 static void
+test_liked_playback_snapshot (void)
+{
+  g_autoptr(SpotifyGtkLikedSongsPage) page = g_object_ref_sink (spotifygtk_liked_songs_page_new ());
+  SpotifyGtkTrackList *list = spotifygtk_liked_songs_page_get_list (page);
+  SpotifyNativeTrack a = { .uri = "local:track:first", .name = "First", .liked_at = 8 };
+  SpotifyNativeTrack b = { .uri = "local:track:second", .name = "Second", .liked_at = 8 };
+  SpotifyNativeTrack c = { .uri = "local:track:third", .name = "Third", .liked_at = 2 };
+  spotifygtk_liked_songs_page_add_track (page, &a);
+  spotifygtk_liked_songs_page_add_track (page, &b);
+  spotifygtk_liked_songs_page_add_track (page, &c);
+  const SpotifyNativeTrack *first = spotifygtk_track_list_first_track (list);
+  g_assert_cmpstr (first->uri, ==, b.uri);
+  gint selected = -1;
+  g_autoptr(GPtrArray) queue = spotifygtk_track_list_snapshot_for_track (list, first, &selected);
+  g_assert_cmpint (selected, ==, 0);
+  g_assert_cmpuint (queue->len, ==, 3);
+  GtkWidget *entry = find_type (GTK_WIDGET (page), GTK_TYPE_SEARCH_ENTRY);
+  gtk_editable_set_text (GTK_EDITABLE (entry), "thi");
+  g_signal_emit_by_name (entry, "search-changed");
+  g_assert_cmpstr (spotifygtk_track_list_first_track (list)->uri, ==, c.uri);
+  spotifygtk_liked_songs_page_remove_track (page, b.uri);
+  gtk_editable_set_text (GTK_EDITABLE (entry), "");
+  g_signal_emit_by_name (entry, "search-changed");
+  g_signal_emit_by_name (button_for (GTK_WIDGET (page), "A–Z"), "clicked");
+  SpotifyNativeTrack d = { .uri = "local:track:fourth", .name = "Fourth" };
+  spotifygtk_liked_songs_page_add_track (page, &d);
+  g_autoptr(GPtrArray) visible = spotifygtk_track_list_snapshot (list);
+  g_assert_cmpuint (visible->len, ==, 3);
+  g_assert_cmpstr (((SpotifyNativeTrack *)visible->pdata[1])->uri, ==, d.uri);
+  g_clear_object (&page);
+  g_assert_cmpstr (((SpotifyNativeTrack *)queue->pdata[0])->name, ==, "Second");
+  g_assert_cmpstr (((SpotifyNativeTrack *)queue->pdata[1])->uri, ==, a.uri);
+  g_assert_cmpstr (((SpotifyNativeTrack *)queue->pdata[2])->uri, ==, c.uri);
+}
+
+static void
+test_saved_playback_order (void)
+{
+  SpotifyGtkNativeWindow state = { .context_index = 1, .order_pos = 1 };
+  SpotifyNativeTrack first = { .uri = "spotify:track:first", .name = "First" };
+  SpotifyNativeTrack second = { .uri = "spotify:track:second", .name = "Second" };
+  state.play_context_uri = g_strdup ("spotify:playlist:fixture");
+  state.current_track_uri = second.uri;
+  state.play_context = g_ptr_array_new_with_free_func ((GDestroyNotify) spotifygtk_native_track_free);
+  g_ptr_array_add (state.play_context, spotifygtk_native_track_copy (&first));
+  g_ptr_array_add (state.play_context, spotifygtk_native_track_copy (&second));
+  rebuild_order (&state, 1);
+  save_spotify_context_for_local (&state);
+  smart_queue_save_and_discard (&state);
+  g_assert_cmpuint (state.play_context->len, ==, 1);
+  g_assert_true (smart_queue_restore (&state));
+  g_assert_cmpuint (state.play_context->len, ==, 2);
+  g_assert_cmpint (state.context_index, ==, 1);
+  state.shuffle = TRUE;
+  rebuild_order (&state, 1);
+  g_assert_true (resume_spotify_context_after_local (&state));
+  g_assert_cmpuint (state.order->len, ==, 2);
+  g_assert_cmpuint (g_array_index (state.order, guint, 0), ==, 0);
+  g_assert_cmpuint (g_array_index (state.order, guint, 1), ==, 1);
+  g_assert_cmpstr (((SpotifyNativeTrack *)state.play_context->pdata[1])->name, ==, "Second");
+  g_ptr_array_unref (state.play_context);
+  g_array_unref (state.order);
+  g_free (state.play_context_uri);
+}
+
+static void
+test_queue_replacement (void)
+{
+  g_autoptr(SpotifyGtkNowPlayingPanel) panel = g_object_ref_sink (spotifygtk_now_playing_panel_new ());
+  SpotifyNativeTrack a = { .name = "First song", .artists = "First artist" };
+  SpotifyNativeTrack b = { .name = "Next song" };
+  g_autoptr(GPtrArray) queue = g_ptr_array_new ();
+  g_ptr_array_add (queue, &a);
+  g_ptr_array_add (queue, &b);
+  spotifygtk_now_playing_panel_set_native_queue (panel, queue);
+  GtkWidget *title = find_label (GTK_WIDGET (panel), a.name);
+  g_assert_nonnull (title);
+  g_ptr_array_remove_index (queue, 0);
+  spotifygtk_now_playing_panel_set_native_queue (panel, queue);
+  g_assert_true (title == find_label (GTK_WIDGET (panel), b.name));
+  g_assert_null (find_label (GTK_WIDGET (panel), a.artists));
+  g_ptr_array_insert (queue, 0, &a);
+  spotifygtk_now_playing_panel_set_native_queue (panel, queue);
+  g_assert_true (gtk_widget_get_visible (find_label (GTK_WIDGET (panel), a.artists)));
+  spotifygtk_now_playing_panel_set_native_queue (panel, NULL);
+  g_assert_null (find_label (GTK_WIDGET (panel), b.name));
+  g_assert_false (gtk_widget_get_visible (find_label (GTK_WIDGET (panel), "Next Up")));
+}
+
+static void
 test_playing_survives_model_replace (void)
 {
   g_autoptr(SpotifyGtkTrackList) list = g_object_ref_sink (spotifygtk_track_list_new ());
@@ -3218,6 +3308,9 @@ main (int argc, char **argv)
   g_test_add_data_func ("/ui/home/responsive-shelf/125", GUINT_TO_POINTER (125), test_home_responsive_shelf);
   g_test_add_data_func ("/ui/home/responsive-shelf/150", GUINT_TO_POINTER (150), test_home_responsive_shelf);
   g_test_add_func ("/ui/liked/remove-anchor", test_liked_remove_preserves_anchor);
+  g_test_add_func ("/ui/playback/saved-order", test_saved_playback_order);
+  g_test_add_func ("/ui/liked/playback-snapshot", test_liked_playback_snapshot);
+  g_test_add_func ("/ui/now-playing/queue-replacement", test_queue_replacement);
   g_test_add_func ("/ui/tracks/duplicate-position", test_duplicate_track_position);
   g_test_add_func ("/ui/tracks/playing-model-replace", test_playing_survives_model_replace);
   g_test_add_func ("/ui/library/header-layout-feedback", test_library_header_layout_feedback);

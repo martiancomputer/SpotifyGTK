@@ -33,7 +33,7 @@ struct _SpotifyGtkLikedSongsPage {
   guint                 generation;
 
   /* The full loaded collection, kept so the filter can rebuild the visible
-   * list from it without re-fetching. Owned (a ref on the loaded array). */
+   * list without re-fetching. Owns one SpotifyGtkTrackItem per track. */
   GPtrArray *all_tracks;
 
   /* Borrowed from the window: URIs known to be liked, read from collection v2.
@@ -42,21 +42,9 @@ struct _SpotifyGtkLikedSongsPage {
   GHashTable *liked_dates; /* owned Spotify URI -> boxed epoch seconds */
   gchar *dates_key;
 
-  /*
-   * Filtering and sorting precomputation, both keyed by track pointer so the
-   * sort order can change without invalidating them.
-   *
-   * Built once when the collection loads. Doing this per keystroke instead --
-   * which is what it used to do -- meant a casefold and two allocations for
-   * every one of ~4800 tracks on every character typed, plus two more casefolds
-   * per comparison inside the sort. That is the stutter.
-   *
-   * Collate keys rather than casefolded names for the A-Z sort: g_utf8_collate()
-   * has to build one internally on every comparison, so precomputing turns each
-   * comparison into a strcmp.
-   */
-  GHashTable *haystacks;     /* track -> casefolded "name\tartists\talbum" */
-  GHashTable *collate_keys;  /* track -> g_utf8_collate_key of the title */
+  /* Lazily built indexes keyed by the item, independent of display order. */
+  GHashTable *haystacks;     /* item -> casefolded title, artists and album */
+  GHashTable *collate_keys;  /* item -> g_utf8_collate_key of the title */
 
   /* all_tracks in the current sort order, borrowed pointers. Rebuilt when the
    * sort changes, not when the filter text does -- the order does not depend on
@@ -128,7 +116,7 @@ on_track_activated (SpotifyGtkTrackList *list, gpointer track, gpointer user_dat
  * of the catalog. */
 static gboolean
 track_matches (SpotifyGtkLikedSongsPage *self,
-               const SpotifyNativeTrack *t, const gchar *const *terms)
+               SpotifyGtkTrackItem *t, const gchar *const *terms)
 {
   const gchar *hay_cf = self->haystacks ? g_hash_table_lookup (self->haystacks, t) : NULL;
   if (!hay_cf)
@@ -152,108 +140,87 @@ clear_track_indexes (SpotifyGtkLikedSongsPage *self)
 }
 
 static void
-ensure_haystacks (SpotifyGtkLikedSongsPage *self)
+index_one_track (SpotifyGtkLikedSongsPage *self, SpotifyGtkTrackItem *item)
 {
-  if (self->haystacks || !self->all_tracks)
-    return;
-
-  self->haystacks = g_hash_table_new_full (NULL, NULL, NULL, g_free);
-
-  for (guint i = 0; i < self->all_tracks->len; i++) {
-    SpotifyNativeTrack *t = g_ptr_array_index (self->all_tracks, i);
+  const SpotifyNativeTrack *t = spotifygtk_track_item_get_track (item);
+  if (self->haystacks && !g_hash_table_contains (self->haystacks, item)) {
     g_autofree gchar *hay = g_strdup_printf ("%s\t%s\t%s",
       t->name ? t->name : "", t->artists ? t->artists : "", t->album ? t->album : "");
-    g_hash_table_insert (self->haystacks, t, g_utf8_casefold (hay, -1));
+    g_hash_table_insert (self->haystacks, item, g_utf8_casefold (hay, -1));
   }
+  if (self->collate_keys && !g_hash_table_contains (self->collate_keys, item))
+    g_hash_table_insert (self->collate_keys, item,
+                         g_utf8_collate_key (t->name ? t->name : "", -1));
 }
 
 static void
-ensure_collate_keys (SpotifyGtkLikedSongsPage *self)
+ensure_index (SpotifyGtkLikedSongsPage *self, GHashTable **index)
 {
-  if (self->collate_keys || !self->all_tracks)
-    return;
-
-  self->collate_keys = g_hash_table_new_full (NULL, NULL, NULL, g_free);
-  for (guint i = 0; i < self->all_tracks->len; i++) {
-    SpotifyNativeTrack *t = g_ptr_array_index (self->all_tracks, i);
-    g_hash_table_insert (self->collate_keys, t,
-                         g_utf8_collate_key (t->name ? t->name : "", -1));
-  }
+  if (*index) return;
+  *index = g_hash_table_new_full (NULL, NULL, NULL, g_free);
+  for (guint i = 0; i < self->all_tracks->len; i++)
+    index_one_track (self, self->all_tracks->pdata[i]);
 }
 
-/* Stable across equal keys: preserve source order for equal dates/durations. */
-typedef struct { SpotifyNativeTrack *track; guint index; } SortRow;
+/* Resolve keys once per item, outside the sort comparator. */
+typedef struct {
+  SpotifyGtkTrackItem *item;
+  guint index;
+  gint64 value;
+  const gchar *key;
+} SortRow;
+
+static SortRow
+sort_row (SpotifyGtkLikedSongsPage *self, SpotifyGtkTrackItem *item, guint index)
+{
+  const SpotifyNativeTrack *track = spotifygtk_track_item_get_track (item);
+  SortRow row = { .item = item, .index = index };
+  if (self->sort_key == SORT_ALPHA)
+    row.key = g_hash_table_lookup (self->collate_keys, item);
+  else if (self->sort_key == SORT_LENGTH)
+    row.value = track->duration_ms;
+  else {
+    const gint64 *date = g_hash_table_lookup (self->liked_dates, track->uri);
+    row.value = date ? *date : track->liked_at;
+  }
+  return row;
+}
 
 static gint
 compare_rows (gconstpointer a, gconstpointer b, gpointer user_data)
 {
   const SortRow *ra = a, *rb = b;
   SpotifyGtkLikedSongsPage *self = user_data;
-  gint cmp = 0;
-
-  switch (self->sort_key) {
-  case SORT_LENGTH:
-    cmp = (ra->track->duration_ms > rb->track->duration_ms) -
-          (ra->track->duration_ms < rb->track->duration_ms);
-    break;
-  case SORT_ALPHA: {
-    const gchar *ka = g_hash_table_lookup (self->collate_keys, ra->track);
-    const gchar *kb = g_hash_table_lookup (self->collate_keys, rb->track);
-    cmp = g_strcmp0 (ka, kb);
-    break;
-  }
-  case SORT_ADDED:
-  default: {
-    const gint64 *a_date = g_hash_table_lookup (self->liked_dates, ra->track->uri);
-    const gint64 *b_date = g_hash_table_lookup (self->liked_dates, rb->track->uri);
-    gint64 da = a_date ? *a_date : ra->track->liked_at;
-    gint64 db = b_date ? *b_date : rb->track->liked_at;
-    cmp = (db > da) - (db < da); /* newest first */
-    break;
-  }
-  }
-
-  if (cmp == 0)
-    cmp = (ra->index > rb->index) - (ra->index < rb->index);
-  else if (self->sort_desc[self->sort_key])
-    cmp = -cmp;
-
-  return cmp;
+  gint cmp = self->sort_key == SORT_ALPHA ? g_strcmp0 (ra->key, rb->key)
+    : (ra->value > rb->value) - (ra->value < rb->value);
+  if (!cmp)
+    return (ra->index > rb->index) - (ra->index < rb->index);
+  if (self->sort_key == SORT_ADDED) cmp = -cmp;
+  return self->sort_desc[self->sort_key] ? -cmp : cmp;
 }
 
-/* Sort `rows` (borrowed track pointers) in place under the current key. */
-static void
-sort_visible (SpotifyGtkLikedSongsPage *self, GPtrArray *rows)
-{
-  g_autoptr(GArray) tmp = g_array_sized_new (FALSE, FALSE, sizeof (SortRow), rows->len);
-  for (guint i = 0; i < rows->len; i++) {
-    SortRow r = { g_ptr_array_index (rows, i), i };
-    g_array_append_val (tmp, r);
-  }
-
-  g_array_sort_with_data (tmp, compare_rows, self);
-
-  for (guint i = 0; i < rows->len; i++)
-    rows->pdata[i] = g_array_index (tmp, SortRow, i).track;
-}
-
-/* Rebuild sorted_tracks for the current key. Called when the sort changes or
- * the collection loads -- never from the filter, whose result is a subset of
- * this order rather than a different one. */
 static void
 rebuild_sorted (SpotifyGtkLikedSongsPage *self)
 {
   g_clear_pointer (&self->sorted_tracks, g_ptr_array_unref);
-  if (!self->all_tracks)
-    return;
-
-  self->sorted_tracks = g_ptr_array_sized_new (self->all_tracks->len);
-  for (guint i = 0; i < self->all_tracks->len; i++)
-    g_ptr_array_add (self->sorted_tracks, g_ptr_array_index (self->all_tracks, i));
-
+  if (!self->all_tracks) return;
   if (self->sort_key == SORT_ALPHA)
-    ensure_collate_keys (self);
-  sort_visible (self, self->sorted_tracks);
+    ensure_index (self, &self->collate_keys);
+
+  guint n = self->all_tracks->len;
+  self->sorted_tracks = g_ptr_array_sized_new (n);
+  g_autofree SortRow *rows = g_new (SortRow, n);
+  for (guint i = 0; i < n; i++)
+    rows[i] = sort_row (self, self->all_tracks->pdata[i], i);
+  if (n > 1) {
+#if GLIB_CHECK_VERSION(2, 82, 0)
+    g_sort_array (rows, n, sizeof *rows, compare_rows, self);
+#else
+    g_qsort_with_data (rows, n, sizeof *rows, compare_rows, self);
+#endif
+  }
+  for (guint i = 0; i < n; i++)
+    g_ptr_array_add (self->sorted_tracks, rows[i].item);
 }
 
 /* Coalesce alignment measurements without sampling partially allocated rows. */
@@ -331,28 +298,27 @@ apply_filter (SpotifyGtkLikedSongsPage *self)
     rebuild_sorted (self);
 
   if (!query || !*query) {
-    spotifygtk_track_list_set_native_tracks (self->list, self->sorted_tracks);
+    spotifygtk_track_list_set_items (self->list, self->sorted_tracks);
     if (self->sorted_tracks->len == 0)
       spotifygtk_track_list_set_status (self->list, "No liked songs yet.");
     queue_sort_alignment (self);
     return;
   }
 
-  ensure_haystacks (self);
+  ensure_index (self, &self->haystacks);
   g_autofree gchar *cf = g_utf8_casefold (query, -1);
   g_auto(GStrv) terms = g_strsplit (cf, " ", -1);
 
-  /* Borrowed pointers into all_tracks; set_native_tracks takes its own copies,
-   * so this shallow array needs no free func. */
+  /* The model refs the matching items without copying their metadata. */
   g_autoptr(GPtrArray) filtered = g_ptr_array_new ();
   for (guint i = 0; i < self->sorted_tracks->len; i++) {
-    SpotifyNativeTrack *t = g_ptr_array_index (self->sorted_tracks, i);
+    SpotifyGtkTrackItem *t = self->sorted_tracks->pdata[i];
     if (track_matches (self, t, (const gchar *const *) terms))
       g_ptr_array_add (filtered, t);
   }
 
   /* Already in sort order: filtering a sorted list preserves it. */
-  spotifygtk_track_list_set_native_tracks (self->list, filtered);
+  spotifygtk_track_list_set_items (self->list, filtered);
   if (filtered->len == 0)
     spotifygtk_track_list_set_status (self->list, "No matches.");
   queue_sort_alignment (self);
@@ -463,12 +429,13 @@ on_tracks_loaded (GObject *source, GAsyncResult *result, gpointer user_data)
    * when a stale refetch would put it back.
    */
   {
-    GPtrArray *kept = g_ptr_array_ref (tracks);
+    GPtrArray *kept = g_ptr_array_new_full (tracks->len, g_object_unref);
     g_autoptr(GHashTable) seen = g_hash_table_new (g_str_hash, g_str_equal);
-    guint dropped = spotifygtk_catalog_tracks_filter (kept, self->liked_filter);
-    for (guint i = 0; i < kept->len; i++) {
-      SpotifyNativeTrack *t = kept->pdata[i];
-      if (t && t->uri) g_hash_table_add (seen, t->uri);
+    guint dropped = spotifygtk_catalog_tracks_filter (tracks, self->liked_filter);
+    for (guint i = 0; previous && i < tracks->len; i++) {
+      SpotifyNativeTrack *t = tracks->pdata[i];
+      if (!t || !t->uri) continue;
+      g_hash_table_add (seen, t->uri);
     }
     if (dropped)
       g_message ("liked-page: dropped %u stale row(s) the collection no longer lists",
@@ -490,7 +457,7 @@ on_tracks_loaded (GObject *source, GAsyncResult *result, gpointer user_data)
      */
     guint carried = 0;
     for (guint i = 0; previous && i < previous->len; i++) {
-      const SpotifyNativeTrack *t = g_ptr_array_index (previous, i);
+      const SpotifyNativeTrack *t = spotifygtk_track_item_get_track (previous->pdata[i]);
       if (!t || !t->uri)
         continue;
       if (g_hash_table_contains (seen, t->uri))
@@ -502,15 +469,19 @@ on_tracks_loaded (GObject *source, GAsyncResult *result, gpointer user_data)
         : g_str_has_prefix (t->uri, "local:track:");
       if (!liked)
         continue;
-      /* At `carried`, not at 0: these are already newest-first in `previous`,
-       * and inserting each at the front would reverse them. */
-      g_ptr_array_insert (kept, (gint) carried, spotifygtk_native_track_copy (t));
+      /* Preserve newest-first order ahead of the server rows. */
+      g_ptr_array_add (kept, g_object_ref (previous->pdata[i]));
       carried++;
     }
     if (carried)
       g_message ("liked-page: carried over %u row(s) the listing has not caught up on",
                  carried);
 
+    for (guint i = 0; i < tracks->len; i++) {
+      SpotifyNativeTrack *track = tracks->pdata[i];
+      if (!track || !track->uri) continue;
+      g_ptr_array_add (kept, spotifygtk_track_item_new_take (g_steal_pointer (&tracks->pdata[i])));
+    }
     self->all_tracks = kept;
   }
   /* Both derived from the tracks, so they are built here and not touched again
@@ -751,7 +722,7 @@ spotifygtk_liked_songs_page_set_liked_filter (SpotifyGtkLikedSongsPage *self,
    * current item anchor even when only one liked song disappeared. */
   if (self->all_tracks && liked_uris)
     for (guint i = self->all_tracks->len; i > 0; i--) {
-      SpotifyNativeTrack *track = self->all_tracks->pdata[i - 1];
+      const SpotifyNativeTrack *track = spotifygtk_track_item_get_track (self->all_tracks->pdata[i - 1]);
       if (!g_hash_table_contains (liked_uris, track->uri)) {
         g_autofree gchar *uri = g_strdup (track->uri);
         spotifygtk_liked_songs_page_remove_track (self, uri);
@@ -780,19 +751,6 @@ spotifygtk_liked_songs_page_invalidate (SpotifyGtkLikedSongsPage *self)
   }
 }
 
-/*
- * Add and remove a single track without refetching.
- *
- * Both go through all_tracks rather than the visible list, because the visible
- * list is a derived view: it is rebuilt from all_tracks on every keystroke in
- * the filter box and on every sort change. Touching only the rows meant an
- * unliked track came back the moment the user typed anything.
- *
- * The whole view is then rebuilt, which sounds heavy for one row and is not:
- * it is the same single splice that clearing the filter already does, and the
- * list is numbered, so inserting at the top renumbers everything below it
- * anyway.
- */
 /* Merge one collection page, then save/reorder only after pagination finishes. */
 void
 spotifygtk_liked_songs_page_update_dates (SpotifyGtkLikedSongsPage *self,
@@ -813,6 +771,7 @@ spotifygtk_liked_songs_page_update_dates (SpotifyGtkLikedSongsPage *self,
     gint64 *copy = g_new (gint64, 1); *copy = date;
     g_hash_table_replace (self->liked_dates, g_strdup (uri), copy);
   }
+  self->dates_changed |= changed;
   if (complete && self->dates_key) {
     GVariantBuilder b; g_variant_builder_init (&b, G_VARIANT_TYPE ("a(sx)"));
     g_hash_table_iter_init (&iter, self->liked_dates);
@@ -822,7 +781,6 @@ spotifygtk_liked_songs_page_update_dates (SpotifyGtkLikedSongsPage *self,
     g_autoptr(GBytes) bytes = g_variant_get_data_as_bytes (data);
     spotifygtk_catalog_cache_put (self->dates_key, bytes, spotifygtk_catalog_cache_epoch ());
   }
-  self->dates_changed |= changed;
   if (complete && self->dates_changed && self->all_tracks && self->sort_key == SORT_ADDED) {
     rebuild_sorted (self);
     apply_filter (self);
@@ -832,7 +790,7 @@ spotifygtk_liked_songs_page_update_dates (SpotifyGtkLikedSongsPage *self,
 
 /* Position in the filtered, sorted list, or -1 when the filter hides it. */
 static gint
-visible_index_of (SpotifyGtkLikedSongsPage *self, const SpotifyNativeTrack *target)
+visible_index_of (SpotifyGtkLikedSongsPage *self, SpotifyGtkTrackItem *target)
 {
   if (!self->sorted_tracks)
     return -1;
@@ -844,7 +802,7 @@ visible_index_of (SpotifyGtkLikedSongsPage *self, const SpotifyNativeTrack *targ
 
   gint visible = 0;
   for (guint i = 0; i < self->sorted_tracks->len; i++) {
-    const SpotifyNativeTrack *t = g_ptr_array_index (self->sorted_tracks, i);
+    SpotifyGtkTrackItem *t = self->sorted_tracks->pdata[i];
     if (filtering && !track_matches (self, t, (const gchar *const *) terms))
       continue;
     if (t == target)
@@ -860,25 +818,11 @@ find_track_index (SpotifyGtkLikedSongsPage *self, const gchar *uri)
   if (!self->all_tracks || !uri)
     return -1;
   for (guint i = 0; i < self->all_tracks->len; i++) {
-    const SpotifyNativeTrack *t = g_ptr_array_index (self->all_tracks, i);
+    const SpotifyNativeTrack *t = spotifygtk_track_item_get_track (self->all_tracks->pdata[i]);
     if (t && t->uri && g_strcmp0 (t->uri, uri) == 0)
       return (gint) i;
   }
   return -1;
-}
-
-/* Index entries for one track, matching what build_track_indexes() produces. */
-static void
-index_one_track (SpotifyGtkLikedSongsPage *self, SpotifyNativeTrack *t)
-{
-  if (self->haystacks) {
-    g_autofree gchar *hay = g_strdup_printf ("%s\t%s\t%s",
-      t->name ? t->name : "", t->artists ? t->artists : "", t->album ? t->album : "");
-    g_hash_table_insert (self->haystacks, t, g_utf8_casefold (hay, -1));
-  }
-  if (self->collate_keys)
-    g_hash_table_insert (self->collate_keys, t,
-                         g_utf8_collate_key (t->name ? t->name : "", -1));
 }
 
 void
@@ -891,8 +835,7 @@ spotifygtk_liked_songs_page_add_track (SpotifyGtkLikedSongsPage *self,
   /* Device-only favorites must appear even without a Spotify session. The
    * server's rows are merged into this owned array when they arrive. */
   if (!self->all_tracks)
-    self->all_tracks = g_ptr_array_new_with_free_func (
-      (GDestroyNotify) spotifygtk_native_track_free);
+    self->all_tracks = g_ptr_array_new_with_free_func (g_object_unref);
   if (find_track_index (self, track->uri) >= 0)
     return;
 
@@ -904,30 +847,49 @@ spotifygtk_liked_songs_page_add_track (SpotifyGtkLikedSongsPage *self,
 
   /* Optimistic new likes get today's date; seeded local favorites retain
    * their persisted date (or zero for undated legacy data). */
-  SpotifyNativeTrack *copy = spotifygtk_native_track_copy (track);
-  if (!g_str_has_prefix (copy->uri, "local:")) {
-    const gint64 *known = g_hash_table_lookup (self->liked_dates, copy->uri);
-    copy->liked_at = track->liked_at > 0 ? track->liked_at : known
+  SpotifyNativeTrack copy = *track;
+  if (copy.section_title) copy.section_title = copy.section_detail = NULL;
+  if (!g_str_has_prefix (copy.uri, "local:")) {
+    const gint64 *known = g_hash_table_lookup (self->liked_dates, copy.uri);
+    copy.liked_at = track->liked_at > 0 ? track->liked_at : known
       ? *known : g_get_real_time () / G_USEC_PER_SEC;
     if (known || g_hash_table_size (self->liked_dates) < LIKED_SONGS_LIMIT) {
       gint64 *date = g_new (gint64, 1);
-      *date = copy->liked_at;
-      g_hash_table_replace (self->liked_dates, g_strdup (copy->uri), date);
+      *date = copy.liked_at;
+      g_hash_table_replace (self->liked_dates, g_strdup (copy.uri), date);
     }
   }
-  g_ptr_array_insert (self->all_tracks, 0, copy);
-  index_one_track (self, copy);
+  SpotifyGtkTrackItem *item = spotifygtk_track_item_new (&copy, 0);
+  g_ptr_array_insert (self->all_tracks, 0, item);
+  index_one_track (self, item);
 
-  /* Resort so the new track lands wherever the current key puts it -- cheap,
-   * since it touches pointers and no widgets. */
-  rebuild_sorted (self);
+  if (!self->sorted_tracks)
+    rebuild_sorted (self);
+  else if (self->dates_changed && self->sort_key == SORT_ADDED) {
+    /* Pending date updates can reorder existing rows as well. */
+    rebuild_sorted (self);
+    apply_filter (self);
+    return;
+  } else {
+    /* New likes precede existing ties in source order. Find their position
+     * without sorting the entire collection again. */
+    SortRow added = sort_row (self, item, 0);
+    guint lo = 0, hi = self->sorted_tracks->len;
+    while (lo < hi) {
+      guint mid = lo + (hi - lo) / 2;
+      SortRow other = sort_row (self, self->sorted_tracks->pdata[mid], 1);
+      if (compare_rows (&added, &other, self) > 0) lo = mid + 1;
+      else hi = mid;
+    }
+    g_ptr_array_insert (self->sorted_tracks, lo, item);
+  }
 
   /* Then splice in just its row. A full apply_filter() here would rebuild
    * every row and lose the scroll position. -1 means the filter hides it, in
    * which case there is no row to add. */
-  gint at = visible_index_of (self, copy);
+  gint at = visible_index_of (self, item);
   if (at >= 0)
-    spotifygtk_track_list_insert_native_track (self->list, (guint) at, copy);
+    spotifygtk_track_list_insert_item (self->list, (guint) at, item);
 }
 
 void
@@ -944,7 +906,7 @@ spotifygtk_liked_songs_page_remove_track (SpotifyGtkLikedSongsPage *self,
   if (at < 0)
     return;
 
-  SpotifyNativeTrack *t = g_ptr_array_index (self->all_tracks, at);
+  SpotifyGtkTrackItem *t = self->all_tracks->pdata[at];
 
   /* Before anything is torn down: the lookup needs the sort order and the
    * indexes still intact, both of which are about to change. */

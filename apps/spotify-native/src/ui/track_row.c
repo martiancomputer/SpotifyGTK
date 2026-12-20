@@ -254,10 +254,8 @@ on_row_cover_loaded (GdkTexture *texture, gpointer user_data)
 {
   SpotifyGtkTrackRow *self = user_data;
 
-  /* The callback may run synchronously for a memory-cache hit. Keep this as
-   * the source of truth instead of inferring request ownership from the
-   * cancellable: release_cover() deliberately leaves a fresh cancellable for
-   * the next retry, but that object by itself is not an outstanding load. */
+  /* The callback may run synchronously. A completed request may still own
+   * a cancellable, so track the outstanding request separately. */
   self->cover_request_pending = FALSE;
 
   if (!texture) { row_show_placeholder (self); return; }
@@ -347,10 +345,7 @@ row_request_cover (SpotifyGtkTrackRow *self, const gchar *cover_id)
      * row back to its number for as long as the round trip takes. */
     if (self->cover_shown)
       return;
-    /* Already asking for it. A live cancellable is not sufficient evidence:
-     * release_cover() creates one for the next retry before any request owns
-     * it. Treating that spare token as an active load stranded same-track
-     * rebinds with a blank image forever. */
+    /* A completed request may still own a cancellable. */
     if (self->cover_request_pending)
       return;
   }
@@ -381,7 +376,6 @@ row_request_cover (SpotifyGtkTrackRow *self, const gchar *cover_id)
     return;
   }
 
-  self->cover_cancellable = g_cancellable_new ();
   g_free (self->pending_cover_id);
   self->pending_cover_id = g_strdup (cover_id);
 
@@ -405,13 +399,7 @@ row_request_cover (SpotifyGtkTrackRow *self, const gchar *cover_id)
    * re-asked only for its own rows and everything else was lost. Here the list
    * that holds is the list that retries, so there is no one else to lose.
    */
-  if (self->cover_hold || !self->show_cover)
-    return;
-
-  self->cover_request_pending = TRUE;
-  spotifygtk_cover_load_deferrable (cover_id, ROW_COVER_PX,
-                                    self->cover_cancellable,
-                                    on_row_cover_loaded, self);
+  spotifygtk_track_row_retry_cover (self);
 }
 
 void
@@ -840,7 +828,7 @@ spotifygtk_track_row_set_native_track (SpotifyGtkTrackRow       *self,
  * non-visible children realised -- so a rebind cannot be relied on to repair
  * it either.
  *
- * A fresh cancellable goes with it, so the reload is still cancellable.
+ * retry_cover() creates the next cancellable when a request starts.
  */
 /* Whether this row is currently showing artwork. Diagnostic. */
 /*
@@ -891,7 +879,6 @@ spotifygtk_track_row_release_cover (SpotifyGtkTrackRow *self)
   gtk_widget_set_visible (GTK_WIDGET (self->album_art), FALSE);
   gtk_widget_set_visible (GTK_WIDGET (self->track_num), self->row_number > 0);
   self->cover_shown = FALSE;
-  self->cover_cancellable = g_cancellable_new ();
   row_show_placeholder (self);
 }
 

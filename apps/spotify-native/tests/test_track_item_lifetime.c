@@ -58,6 +58,15 @@ static void assert_metadata (SpotifyGtkTrackItem *item)
   g_assert_true (track->is_explicit);
 }
 
+static void test_transferred_track (void)
+{
+  SpotifyNativeTrack *source = source_track ();
+  const gchar *uri = source->uri;
+  g_autoptr(SpotifyGtkTrackItem) item = spotifygtk_track_item_new_take (source);
+  assert_metadata (item);
+  g_assert_true (spotifygtk_track_item_get_uri (item) == uri);
+}
+
 static void test_source_released (void)
 {
   SpotifyNativeTrack *track = source_track ();
@@ -120,6 +129,7 @@ static void test_optional_fields (void)
 int main (int argc, char **argv)
 {
   g_test_init (&argc, &argv, NULL);
+  g_test_add_func ("/track-item/transferred", test_transferred_track);
   g_test_add_func ("/track-item/source-released", test_source_released);
   g_test_add_func ("/track-item/retired-focus-item", test_retired_focus_item);
   g_test_add_func ("/track-item/replacement-shares-strings", test_replacement_shares_strings);

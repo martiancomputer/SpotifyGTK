@@ -1291,44 +1291,57 @@ spotifygtk_now_playing_panel_set_native_queue (SpotifyGtkNowPlayingPanel *self,
 {
   g_return_if_fail (SPOTIFYGTK_IS_NOW_PLAYING_PANEL (self));
 
-  GtkWidget *child;
-  while ((child = gtk_widget_get_first_child (GTK_WIDGET (self->queue_list))))
-    gtk_list_box_remove (self->queue_list, child);
-
+  GtkWidget *child = gtk_widget_get_first_child (GTK_WIDGET (self->queue_list));
   guint n = tracks ? tracks->len : 0;
   gtk_widget_set_visible (GTK_WIDGET (self->queue_heading), n > 0);
 
+  /* Rows created by the legacy JSON setter have a different layout. */
+  if (child && !g_object_get_data (G_OBJECT (child), "queue-title")) {
+    gtk_list_box_remove_all (self->queue_list);
+    child = NULL;
+  }
+  /* The queue is a bounded list of non-interactive labels. Keep the slots
+   * across track changes and only create or destroy rows when its size changes. */
   for (guint i = 0; i < n; i++) {
-    const SpotifyNativeTrack *track = g_ptr_array_index (tracks, i);
-    if (!track)
-      continue;
-
-    GtkWidget *row = gtk_list_box_row_new ();
-    gtk_widget_add_css_class (row, "list-row");
-    gtk_list_box_row_set_activatable (GTK_LIST_BOX_ROW (row), FALSE);
-
-    GtkWidget *box = gtk_box_new (GTK_ORIENTATION_VERTICAL, 2);
-    gtk_widget_set_margin_start (box, 12);
-    gtk_widget_set_margin_end (box, 12);
-    gtk_widget_set_margin_top (box, 8);
-    gtk_widget_set_margin_bottom (box, 8);
-
-    GtkWidget *name = gtk_label_new (track->name ? track->name : "Unknown track");
-    gtk_widget_add_css_class (name, "normal-text");
-    gtk_label_set_xalign (GTK_LABEL (name), 0.0);
-    gtk_label_set_ellipsize (GTK_LABEL (name), PANGO_ELLIPSIZE_END);
-    gtk_box_append (GTK_BOX (box), name);
-
-    if (track->artists && *track->artists) {
-      GtkWidget *artist = gtk_label_new (track->artists);
+    const SpotifyNativeTrack *track = tracks->pdata[i];
+    if (!track) continue;
+    GtkWidget *name, *artist;
+    if (child) {
+      name = g_object_get_data (G_OBJECT (child), "queue-title");
+      artist = g_object_get_data (G_OBJECT (child), "queue-artist");
+      child = gtk_widget_get_next_sibling (child);
+    } else {
+      GtkWidget *row = gtk_list_box_row_new ();
+      gtk_widget_add_css_class (row, "list-row");
+      gtk_list_box_row_set_activatable (GTK_LIST_BOX_ROW (row), FALSE);
+      GtkWidget *box = gtk_box_new (GTK_ORIENTATION_VERTICAL, 2);
+      gtk_widget_set_margin_start (box, 12);
+      gtk_widget_set_margin_end (box, 12);
+      gtk_widget_set_margin_top (box, 8);
+      gtk_widget_set_margin_bottom (box, 8);
+      name = gtk_label_new (NULL);
+      artist = gtk_label_new (NULL);
+      gtk_widget_add_css_class (name, "normal-text");
       gtk_widget_add_css_class (artist, "dim-text");
+      gtk_label_set_xalign (GTK_LABEL (name), 0.0);
       gtk_label_set_xalign (GTK_LABEL (artist), 0.0);
+      gtk_label_set_ellipsize (GTK_LABEL (name), PANGO_ELLIPSIZE_END);
       gtk_label_set_ellipsize (GTK_LABEL (artist), PANGO_ELLIPSIZE_END);
+      gtk_box_append (GTK_BOX (box), name);
       gtk_box_append (GTK_BOX (box), artist);
+      gtk_list_box_row_set_child (GTK_LIST_BOX_ROW (row), box);
+      g_object_set_data (G_OBJECT (row), "queue-title", name);
+      g_object_set_data (G_OBJECT (row), "queue-artist", artist);
+      gtk_list_box_append (self->queue_list, row);
     }
-
-    gtk_list_box_row_set_child (GTK_LIST_BOX_ROW (row), box);
-    gtk_list_box_append (self->queue_list, row);
+    gtk_label_set_text (GTK_LABEL (name), track->name ? track->name : "Unknown track");
+    gtk_label_set_text (GTK_LABEL (artist), track->artists ? track->artists : "");
+    gtk_widget_set_visible (artist, track->artists && *track->artists);
+  }
+  while (child) {
+    GtkWidget *next = gtk_widget_get_next_sibling (child);
+    gtk_list_box_remove (self->queue_list, child);
+    child = next;
   }
 }
 

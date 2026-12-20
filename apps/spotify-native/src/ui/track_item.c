@@ -7,7 +7,8 @@
 struct _SpotifyGtkTrackItem {
   GObject parent_instance;
 
-  SpotifyNativeTrack track;   /* owned metadata; strings are ref-counted */
+  SpotifyNativeTrack track;   /* owned metadata */
+  gboolean native_strings;   /* transferred from a session result */
   guint    number;
   gboolean playing;
   gboolean paused;
@@ -19,20 +20,27 @@ enum { CHANGED, N_SIGNALS };
 static guint signals[N_SIGNALS];
 
 static void
+free_native_string (gchar *s)
+{
+  g_free (s);
+}
+
+static void
 spotifygtk_track_item_finalize (GObject *object)
 {
   SpotifyGtkTrackItem *self = SPOTIFYGTK_TRACK_ITEM (object);
-  g_clear_pointer (&self->track.uri, g_ref_string_release);
-  g_clear_pointer (&self->track.name, g_ref_string_release);
-  g_clear_pointer (&self->track.artists, g_ref_string_release);
-  g_clear_pointer (&self->track.album, g_ref_string_release);
-  g_clear_pointer (&self->track.cover_id, g_ref_string_release);
-  g_clear_pointer (&self->track.cover_id_small, g_ref_string_release);
-  g_clear_pointer (&self->track.album_uri, g_ref_string_release);
-  g_clear_pointer (&self->track.artist_uri, g_ref_string_release);
+  void (*release) (gchar *) = self->native_strings ? free_native_string : g_ref_string_release;
+  g_clear_pointer (&self->track.uri, release);
+  g_clear_pointer (&self->track.name, release);
+  g_clear_pointer (&self->track.artists, release);
+  g_clear_pointer (&self->track.album, release);
+  g_clear_pointer (&self->track.cover_id, release);
+  g_clear_pointer (&self->track.cover_id_small, release);
+  g_clear_pointer (&self->track.album_uri, release);
+  g_clear_pointer (&self->track.artist_uri, release);
   g_clear_pointer (&self->track.artist_credits, g_variant_unref);
-  g_clear_pointer (&self->track.section_title, g_ref_string_release);
-  g_clear_pointer (&self->track.section_detail, g_ref_string_release);
+  g_clear_pointer (&self->track.section_title, release);
+  g_clear_pointer (&self->track.section_detail, release);
   G_OBJECT_CLASS (spotifygtk_track_item_parent_class)->finalize (object);
 }
 
@@ -50,6 +58,20 @@ static void
 spotifygtk_track_item_init (SpotifyGtkTrackItem *self)
 {
   (void) self;
+}
+
+/* A collection response already owns all fields exclusively. Move them
+ * into the long-lived item instead of interning thousands of unique strings
+ * and immediately destroying their source copies. */
+SpotifyGtkTrackItem *
+spotifygtk_track_item_new_take (SpotifyNativeTrack *track)
+{
+  g_return_val_if_fail (track != NULL, NULL);
+  SpotifyGtkTrackItem *self = g_object_new (SPOTIFYGTK_TYPE_TRACK_ITEM, NULL);
+  self->track = *track;
+  self->native_strings = TRUE;
+  g_free (track);
+  return self;
 }
 
 SpotifyGtkTrackItem *

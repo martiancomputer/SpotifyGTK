@@ -689,30 +689,6 @@ on_nav_fwd_clicked (GtkButton *b, gpointer user_data)
 
 /* === Track selection, queue and play-context === */
 
-static GPtrArray *
-copy_track_array (GPtrArray *tracks)
-{
-  if (!tracks)
-    return NULL;
-  GPtrArray *copy = g_ptr_array_new_with_free_func (
-    (GDestroyNotify) spotifygtk_native_track_free);
-  for (guint i = 0; i < tracks->len; i++)
-    g_ptr_array_add (copy, spotifygtk_native_track_copy (
-      g_ptr_array_index (tracks, i)));
-  return copy;
-}
-
-static GArray *
-copy_play_order (GArray *order)
-{
-  if (!order)
-    return NULL;
-  GArray *copy = g_array_sized_new (FALSE, FALSE, sizeof (guint), order->len);
-  if (order->len)
-    g_array_append_vals (copy, order->data, order->len);
-  return copy;
-}
-
 static void
 smart_saved_queue_clear (SpotifyGtkNativeWindow *self)
 {
@@ -737,8 +713,10 @@ save_spotify_context_for_local (SpotifyGtkNativeWindow *self)
       !self->play_context_uri ||
       !g_str_has_prefix (self->play_context_uri, "spotify:"))
     return;
-  self->interrupted_context = copy_track_array (self->play_context);
-  self->interrupted_order = copy_play_order (self->order);
+  /* Published playback sequences are read-only. rebuild_order replaces the
+   * array before shuffling, so the saved sequence retains its exact order. */
+  self->interrupted_context = g_ptr_array_ref (self->play_context);
+  self->interrupted_order = self->order ? g_array_ref (self->order) : NULL;
   self->interrupted_context_uri = g_strdup (self->play_context_uri);
   self->interrupted_context_index = self->context_index;
   self->interrupted_order_pos = self->order_pos;
@@ -774,8 +752,8 @@ smart_queue_save_and_discard (SpotifyGtkNativeWindow *self)
   guint saved_queue_len = self->user_queue ? self->user_queue->length : 0;
 
   self->smart_saved_valid = TRUE;
-  self->smart_saved_context = copy_track_array (self->play_context);
-  self->smart_saved_order = copy_play_order (self->order);
+  self->smart_saved_context = g_steal_pointer (&self->play_context);
+  self->smart_saved_order = g_steal_pointer (&self->order);
   self->smart_saved_context_uri = g_strdup (self->play_context_uri);
   self->smart_saved_context_index = self->context_index;
   self->smart_saved_order_pos = self->order_pos;
@@ -791,7 +769,6 @@ smart_queue_save_and_discard (SpotifyGtkNativeWindow *self)
       }
     }
 
-  g_clear_pointer (&self->play_context, g_ptr_array_unref);
   self->play_context = g_ptr_array_new_with_free_func (
     (GDestroyNotify) spotifygtk_native_track_free);
   if (current)
@@ -4376,8 +4353,8 @@ on_home_context_requested (SpotifyGtkHomePage *page, const gchar *uri,
   if (!context) return;
   self->context_generation++;
   if (liked) {
-    g_autoptr(GPtrArray) tracks = spotifygtk_track_list_snapshot (
-      spotifygtk_liked_songs_page_get_list (self->liked_page));
+    g_autoptr(GPtrArray) tracks = spotifygtk_track_list_snapshot_for_track (
+      spotifygtk_liked_songs_page_get_list (self->liked_page), NULL, NULL);
     if (tracks && tracks->len) { home_play_tracks (self, tracks, context); return; }
   }
   HomePlaybackLoad *load = g_new0 (HomePlaybackLoad, 1);

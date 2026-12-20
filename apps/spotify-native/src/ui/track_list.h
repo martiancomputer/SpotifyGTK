@@ -13,6 +13,7 @@
 #include <json-glib/json-glib.h>
 
 #include "spotify/session.h"
+#include "track_item.h"
 
 G_BEGIN_DECLS
 
@@ -62,6 +63,11 @@ void spotifygtk_track_list_refresh_unavailable (SpotifyGtkTrackList *self);
 
 /* Show or hide the per-row like control. Hidden on the Liked Songs page. */
 void spotifygtk_track_list_set_show_like (SpotifyGtkTrackList *self, gboolean show);
+
+/* Reuse existing items for unsectioned lists. The store takes its own refs. */
+void spotifygtk_track_list_set_items (SpotifyGtkTrackList *self, GPtrArray *items);
+void spotifygtk_track_list_insert_item (SpotifyGtkTrackList *self, guint position,
+                                        SpotifyGtkTrackItem *item);
 
 /*
  * Splice one row in or out, leaving the rest of the list alone.
@@ -215,6 +221,8 @@ GPtrArray *spotifygtk_track_list_snapshot (SpotifyGtkTrackList *self);
 
 
 const SpotifyNativeTrack *spotifygtk_track_list_first_track (SpotifyGtkTrackList *self);
+/* Read-only playback snapshot. Unref the array to release its metadata.
+ * The selected index is by item identity, even for duplicate track URIs. */
 GPtrArray *spotifygtk_track_list_snapshot_for_track (
     SpotifyGtkTrackList *self, const SpotifyNativeTrack *target, gint *index);
 

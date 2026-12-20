@@ -19,6 +19,9 @@ G_BEGIN_DECLS
 G_DECLARE_FINAL_TYPE (SpotifyGtkTrackItem, spotifygtk_track_item,
                       SPOTIFYGTK, TRACK_ITEM, GObject)
 
+/* Consumes a heap-allocated session result and its owned fields. */
+SpotifyGtkTrackItem *spotifygtk_track_item_new_take (SpotifyNativeTrack *track);
+
 /* Owns its metadata independently of `track`. Equal strings are shared by
  * reference across items and released when their final item is destroyed. */
 SpotifyGtkTrackItem *spotifygtk_track_item_new (const SpotifyNativeTrack *track,

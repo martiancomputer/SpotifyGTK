@@ -235,11 +235,8 @@ remember_context (SpotifyGtkContextPage *self, const gchar *uri,
 {
   if (!uri || !g_str_has_prefix (uri, "spotify:") || !tracks)
     return;
-  GPtrArray *copy = g_ptr_array_new_with_free_func (
-    (GDestroyNotify) spotifygtk_native_track_free);
-  for (guint i = 0; i < tracks->len; i++)
-    g_ptr_array_add (copy, spotifygtk_native_track_copy (
-      g_ptr_array_index (tracks, i)));
+  /* The completed server result is immutable here. Device overlays are
+   * assembled separately and never modify this array. */
   for (GList *node = self->cache_order->head; node; node = node->next)
     if (g_strcmp0 (node->data, uri) == 0) {
       g_free (node->data);
@@ -247,7 +244,7 @@ remember_context (SpotifyGtkContextPage *self, const gchar *uri,
       break;
     }
   g_queue_push_tail (self->cache_order, g_strdup (uri));
-  g_hash_table_replace (self->cached_contexts, g_strdup (uri), copy);
+  g_hash_table_replace (self->cached_contexts, g_strdup (uri), g_ptr_array_ref (tracks));
   while (self->cache_order->length > CONTEXT_BROWSE_CACHE_LIMIT) {
     gchar *oldest = g_queue_pop_head (self->cache_order);
     g_hash_table_remove (self->cached_contexts, oldest);

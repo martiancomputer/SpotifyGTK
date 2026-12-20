@@ -1764,14 +1764,18 @@ spotifygtk_track_list_insert_native_track (SpotifyGtkTrackList      *self,
   g_return_if_fail (SPOTIFYGTK_IS_TRACK_LIST (self));
   g_return_if_fail (track != NULL);
 
+  g_autoptr(SpotifyGtkTrackItem) item = playable_item_new (self, track, position + 1);
+  spotifygtk_track_list_insert_item (self, position, item);
+}
+
+void
+spotifygtk_track_list_insert_item (SpotifyGtkTrackList *self, guint position,
+                                    SpotifyGtkTrackItem *item)
+{
+  g_return_if_fail (SPOTIFYGTK_IS_TRACK_LIST (self) && SPOTIFYGTK_IS_TRACK_ITEM (item));
   guint n = g_list_model_get_n_items (G_LIST_MODEL (self->store));
   position = MIN (position + header_prefix_len (self), n);
-
-  /* The number is set from the position on bind, so the value passed here is
-   * only a placeholder. */
-  g_autoptr(SpotifyGtkTrackItem) item = playable_item_new (self, track, position + 1);
   g_list_store_insert (self->store, position, item);
-
   spotifygtk_track_list_set_status (self, NULL);
 }
 
@@ -2105,58 +2109,11 @@ spotifygtk_track_list_set_show_cover (SpotifyGtkTrackList *self, gboolean show)
 
 
 
-void
-spotifygtk_track_list_set_native_tracks (SpotifyGtkTrackList *self, GPtrArray *tracks)
+static void
+replace_items (SpotifyGtkTrackList *self, GPtrArray *items, gint64 build_started_us)
 {
-  g_return_if_fail (SPOTIFYGTK_IS_TRACK_LIST (self));
-  gint64 build_started_us = self->trace_scroll ? g_get_monotonic_time () : 0;
-
-  ensure_page_header_placeholder (self);
   guint prefix = header_prefix_len (self);
   guint existing = g_list_model_get_n_items (G_LIST_MODEL (self->store)) - prefix;
-
-  if (!tracks || tracks->len == 0) {
-    g_object_set_data (G_OBJECT (self->list), "gtk4-enhanced-item-extents-groups-v1", NULL);
-    if (existing > 0)
-      g_list_store_splice (self->store, prefix, existing, NULL, 0);
-    spotifygtk_track_list_set_status (self, "Nothing here yet.");
-    return;
-  }
-
-  /*
-   * Build the whole set, then splice it in as one operation.
-   *
-   * g_list_store_append() in a loop emits items-changed once per item, and
-   * GtkListView does real work on each -- so replacing a 4800-track listing
-   * meant 4800 emissions and 4800 rounds of view revalidation. That is what
-   * made clearing the Liked Songs filter stutter hardest: an empty query is
-   * precisely the case that hands the list everything.
-   *
-   * A splice is one emission, whatever the size, and it also replaces the
-   * separate remove_all that used to emit its own.
-   */
-  GPtrArray *items = g_ptr_array_new_full (tracks->len, g_object_unref);
-
-  guint section_number = 0;
-  for (guint i = 0; i < tracks->len; i++) {
-    const SpotifyNativeTrack *track = g_ptr_array_index (tracks, i);
-    if (!track || !track->uri)
-      continue;
-    if (self->sectioned && track->section_title && *track->section_title) {
-      SpotifyNativeTrack header = {
-        .uri = SECTION_HEADER_PLACEHOLDER_URI,
-        .album_uri = track->album_uri,
-        .section_title = track->section_title,
-        .section_detail = track->section_detail,
-      };
-      g_ptr_array_add (items, spotifygtk_track_item_new (&header, 0));
-      section_number = 0;
-    }
-    section_number++;
-    guint number = self->sectioned ? section_number : items->len + 1;
-    g_ptr_array_add (items, playable_item_new (self, track, number));
-  }
-
   /* Only declare equal-height groups to runtimes that advertise this optional
    * protocol. The page header is variable; tracks and release headings have
    * separate layouts. GTK learns each group's extent from actual widgets at
@@ -2198,8 +2155,6 @@ spotifygtk_track_list_set_native_tracks (SpotifyGtkTrackList *self, GPtrArray *t
   schedule_velocity_overscan (self);
 
   guint shown = items->len;
-  g_ptr_array_unref (items);
-
   spotifygtk_track_list_set_status (self, shown == 0 ? "Nothing playable here." : NULL);
 
   /*
@@ -2217,6 +2172,71 @@ spotifygtk_track_list_set_native_tracks (SpotifyGtkTrackList *self, GPtrArray *t
    */
   if (shown > 0 && self->settle_id == 0)
     self->settle_id = g_timeout_add (SETTLE_MS, on_scroll_settled, self);
+}
+
+/* Liked Songs already owns the items. Filtering and sorting only change their
+ * order and membership. Binding synchronizes the current playback state. */
+void
+spotifygtk_track_list_set_items (SpotifyGtkTrackList *self, GPtrArray *items)
+{
+  g_return_if_fail (SPOTIFYGTK_IS_TRACK_LIST (self) && items != NULL);
+  g_return_if_fail (!self->sectioned && !self->page_header);
+  replace_items (self, items, self->trace_scroll ? g_get_monotonic_time () : 0);
+}
+
+void
+spotifygtk_track_list_set_native_tracks (SpotifyGtkTrackList *self, GPtrArray *tracks)
+{
+  g_return_if_fail (SPOTIFYGTK_IS_TRACK_LIST (self));
+  gint64 build_started_us = self->trace_scroll ? g_get_monotonic_time () : 0;
+
+  ensure_page_header_placeholder (self);
+  guint prefix = header_prefix_len (self);
+  guint existing = g_list_model_get_n_items (G_LIST_MODEL (self->store)) - prefix;
+
+  if (!tracks || tracks->len == 0) {
+    g_object_set_data (G_OBJECT (self->list), "gtk4-enhanced-item-extents-groups-v1", NULL);
+    if (existing > 0)
+      g_list_store_splice (self->store, prefix, existing, NULL, 0);
+    spotifygtk_track_list_set_status (self, "Nothing here yet.");
+    return;
+  }
+
+  /*
+   * Build the whole set, then splice it in as one operation.
+   *
+   * g_list_store_append() in a loop emits items-changed once per item, and
+   * GtkListView does real work on each -- so replacing a 4800-track listing
+   * meant 4800 emissions and 4800 rounds of view revalidation. That is what
+   * made replacing a large listing stutter.
+   *
+   * A splice is one emission, whatever the size, and it also replaces the
+   * separate remove_all that used to emit its own.
+   */
+  GPtrArray *items = g_ptr_array_new_full (tracks->len, g_object_unref);
+
+  guint section_number = 0;
+  for (guint i = 0; i < tracks->len; i++) {
+    const SpotifyNativeTrack *track = g_ptr_array_index (tracks, i);
+    if (!track || !track->uri)
+      continue;
+    if (self->sectioned && track->section_title && *track->section_title) {
+      SpotifyNativeTrack header = {
+        .uri = SECTION_HEADER_PLACEHOLDER_URI,
+        .album_uri = track->album_uri,
+        .section_title = track->section_title,
+        .section_detail = track->section_detail,
+      };
+      g_ptr_array_add (items, spotifygtk_track_item_new (&header, 0));
+      section_number = 0;
+    }
+    section_number++;
+    guint number = self->sectioned ? section_number : items->len + 1;
+    g_ptr_array_add (items, playable_item_new (self, track, number));
+  }
+
+  replace_items (self, items, build_started_us);
+  g_ptr_array_unref (items);
 }
 
 static SpotifyGtkTrackItem *
@@ -2322,19 +2342,33 @@ spotifygtk_track_list_first_track (SpotifyGtkTrackList *self)
   return NULL;
 }
 
-GPtrArray *
-spotifygtk_track_list_snapshot_for_track (SpotifyGtkTrackList *self,
-                                          const SpotifyNativeTrack *target,
-                                          gint *index)
+/* Playback keeps the immutable strings and artist credits alive through
+ * their item, even after a filter or page replacement drops the model.
+ * Copy the scalars so renumbering device playlist entries stays local. */
+typedef struct {
+  SpotifyNativeTrack track;
+  SpotifyGtkTrackItem *owner;
+} PlaybackEntry;
+
+static void
+playback_entry_free (gpointer data)
+{
+  PlaybackEntry *entry = data;
+  g_object_unref (entry->owner);
+  g_free (entry);
+}
+
+static GPtrArray *
+snapshot_tracks (SpotifyGtkTrackList *self, gboolean for_playback,
+                 const SpotifyNativeTrack *target, gint *index)
 {
   if (index)
     *index = -1;
   g_return_val_if_fail (SPOTIFYGTK_IS_TRACK_LIST (self), NULL);
 
-  GPtrArray *out = g_ptr_array_new_with_free_func (
-    (GDestroyNotify) spotifygtk_native_track_free);
-
   guint n = g_list_model_get_n_items (G_LIST_MODEL (self->store));
+  GPtrArray *out = g_ptr_array_new_full (n, for_playback ? playback_entry_free
+    : (GDestroyNotify) spotifygtk_native_track_free);
   for (guint i = 0; i < n; i++) {
     g_autoptr(SpotifyGtkTrackItem) item =
       g_list_model_get_item (G_LIST_MODEL (self->store), i);
@@ -2345,7 +2379,13 @@ spotifygtk_track_list_snapshot_for_track (SpotifyGtkTrackList *self,
       {
         if (index && track == target)
           *index = (gint)out->len;
-        g_ptr_array_add (out, spotifygtk_native_track_copy (track));
+        if (for_playback) {
+          PlaybackEntry *entry = g_new (PlaybackEntry, 1);
+          entry->track = *track;
+          entry->owner = g_steal_pointer (&item);
+          g_ptr_array_add (out, entry);
+        } else
+          g_ptr_array_add (out, spotifygtk_native_track_copy (track));
       }
   }
 
@@ -2355,7 +2395,15 @@ spotifygtk_track_list_snapshot_for_track (SpotifyGtkTrackList *self,
 GPtrArray *
 spotifygtk_track_list_snapshot (SpotifyGtkTrackList *self)
 {
-  return spotifygtk_track_list_snapshot_for_track (self, NULL, NULL);
+  return snapshot_tracks (self, FALSE, NULL, NULL);
+}
+
+GPtrArray *
+spotifygtk_track_list_snapshot_for_track (SpotifyGtkTrackList *self,
+                                          const SpotifyNativeTrack *target,
+                                          gint *index)
+{
+  return snapshot_tracks (self, TRUE, target, index);
 }
 
 void
