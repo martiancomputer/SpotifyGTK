@@ -30,6 +30,8 @@
 
 #include <string.h>
 
+typedef struct _LoadTracksOp LoadTracksOp;
+
 struct _SpotifyNativeSession {
   GObject parent_instance;
 
@@ -87,6 +89,7 @@ struct _SpotifyNativeSession {
    * duplication; the cache then covers later navigations.
    */
   gchar  *collection_inflight_uri;
+  LoadTracksOp *collection_owner;    /* borrowed; only this op may settle waiters */
   GList  *collection_waiters;         /* GTask*, each holding its own ref */
 
   /* Shared state: written by the worker, read by the main thread. */
@@ -3264,7 +3267,7 @@ spotifygtk_native_session_start (SpotifyNativeSession *self)
 
 /* ── Catalog: context resolve + batched metadata ─────────────────────────── */
 
-typedef struct {
+struct _LoadTracksOp {
   SpotifyNativeSession *session;   /* not owned; the GTask holds the ref */
   GTask                *task;
   gchar                *context_uri;
@@ -3281,7 +3284,7 @@ typedef struct {
   gint64                context_resolved_us;
   guint                 cache_epoch;
   gboolean              partial;
-} LoadTracksOp;
+};
 
 static gchar *tracks_cache_key (const gchar *uri, guint limit)
 {
@@ -3322,6 +3325,7 @@ collection_drain_waiters (SpotifyNativeSession *self, GPtrArray *tracks,
                           const gchar *message)
 {
   g_clear_pointer (&self->collection_inflight_uri, g_free);
+  self->collection_owner = NULL;
 
   GList *waiters = self->collection_waiters;
   self->collection_waiters = NULL;
@@ -3349,6 +3353,28 @@ collection_drain_waiters (SpotifyNativeSession *self, GPtrArray *tracks,
   g_list_free (waiters);
 }
 
+/* The URI alone cannot identify the load: reconnect may start another load
+ * of the same URI before an old HTTP callback arrives. Non-collection requests
+ * also use these callbacks and must never drain a collection's waiters. */
+static gboolean
+load_op_owns_collection (LoadTracksOp *op)
+{
+  return op->session->collection_owner == op;
+}
+
+static void
+load_op_fail (LoadTracksOp *op, GError *error)
+{
+  if (load_op_owns_collection (op)) {
+    g_message ("session: collection load failed (%s); releasing waiting requests",
+               error->message);
+    collection_drain_waiters (op->session, NULL, error->message);
+  }
+  g_task_return_error (op->task, error);
+  g_object_unref (op->task);
+  load_op_free (op);
+}
+
 /* Hand the accumulated tracks back and finish the task. */
 static void
 load_op_finish (LoadTracksOp *op)
@@ -3374,7 +3400,7 @@ load_op_finish (LoadTracksOp *op)
 
   /* Keep collection loads for the other pages that will ask for the same URI.
    * Only the collection: everything else is per-view. */
-  if (out && op->context_uri && strstr (op->context_uri, ":collection")) {
+  if (out && load_op_owns_collection (op)) {
     SpotifyNativeSession *self = op->session;
     g_clear_pointer (&self->collection_cache, g_ptr_array_unref);
     g_free (self->collection_cache_uri);
@@ -3390,11 +3416,10 @@ load_op_finish (LoadTracksOp *op)
 
   /*
    * Outside the cache block on purpose: a collection load that returned
-   * nothing still has to release whoever joined it. Guarded on the URI rather
-   * than on `out`, which is what decides whether anyone could have joined in
-   * the first place.
+   * nothing still has to release whoever joined it. Only its owning operation
+   * may do that; an old response must not settle a replacement load.
    */
-  if (op->context_uri && strstr (op->context_uri, ":collection"))
+  if (load_op_owns_collection (op))
     collection_drain_waiters (op->session, out, NULL);
 
   g_task_return_pointer (op->task, out, (GDestroyNotify) g_ptr_array_unref);
@@ -3423,17 +3448,9 @@ on_batch_metadata (const SpclientTrackInfo *tracks, guint n_tracks,
       load_op_finish (op);
       return;
     }
-    /* Fail the joined requests too, or they would wait for a completion that
-     * is never coming. */
-    g_autofree gchar *why = g_strdup_printf ("could not load track metadata: %s",
-      error ? error->message : "no tracks returned");
-    collection_drain_waiters (op->session, NULL, why);
-
-    g_task_return_new_error (op->task, G_IO_ERROR, G_IO_ERROR_FAILED,
+    load_op_fail (op, g_error_new (G_IO_ERROR, G_IO_ERROR_FAILED,
       "could not load track metadata: %s",
-      error ? error->message : "no tracks returned");
-    g_object_unref (op->task);
-    load_op_free (op);
+      error ? error->message : "no tracks returned"));
     return;
   }
 
@@ -3500,11 +3517,9 @@ on_batch_metadata (const SpclientTrackInfo *tracks, guint n_tracks,
 static void
 request_next_page (LoadTracksOp *op)
 {
-  if (g_task_return_error_if_cancelled (op->task)) {
-    if (op->context_uri && strstr (op->context_uri, ":collection"))
-      collection_drain_waiters (op->session, NULL, "collection load cancelled");
-    g_object_unref (op->task);
-    load_op_free (op);
+  if (g_cancellable_is_cancelled (g_task_get_cancellable (op->task))) {
+    load_op_fail (op, g_error_new_literal (G_IO_ERROR, G_IO_ERROR_CANCELLED,
+                                          "collection load cancelled"));
     return;
   }
   if (!op->uris || op->next_uri >= op->uris->len) {
@@ -3542,11 +3557,9 @@ on_context_resolved (JsonNode *context, GError *error, gpointer user_data)
     op->context_uri, (op->context_resolved_us - op->started_us) / 1000.0);
 
   if (error || !context) {
-    g_task_return_new_error (op->task, G_IO_ERROR, G_IO_ERROR_FAILED,
+    load_op_fail (op, g_error_new (G_IO_ERROR, G_IO_ERROR_FAILED,
       "could not resolve context: %s",
-      error ? error->message : "no data returned");
-    g_object_unref (op->task);
-    load_op_free (op);
+      error ? error->message : "no data returned"));
     return;
   }
 
@@ -3591,7 +3604,7 @@ on_context_resolved (JsonNode *context, GError *error, gpointer user_data)
 
     /* An empty collection is still a completed collection load. Skipping this
      * is what wedged the marker and stranded every later request. */
-    if (op->context_uri && strstr (op->context_uri, ":collection"))
+    if (load_op_owns_collection (op))
       collection_drain_waiters (op->session, empty, NULL);
 
     g_task_return_pointer (op->task, empty, (GDestroyNotify) g_ptr_array_unref);
@@ -3674,10 +3687,8 @@ flush_pending_ops (SpotifyNativeSession *self, gboolean refresh_ok)
     if (refresh_ok) {
       run_load_op (op);
     } else {
-      g_task_return_new_error (op->task, G_IO_ERROR, G_IO_ERROR_FAILED,
-                               "session credentials expired and could not be renewed");
-      g_object_unref (op->task);
-      load_op_free (op);
+      load_op_fail (op, g_error_new_literal (G_IO_ERROR, G_IO_ERROR_FAILED,
+        "session credentials expired and could not be renewed"));
     }
   }
 
@@ -3751,6 +3762,7 @@ start_load_tracks (gpointer user_data)
 
     g_free (self->collection_inflight_uri);
     self->collection_inflight_uri = g_strdup (op->context_uri);
+    self->collection_owner = op;
   }
 
   /* Re-mint before use rather than after a 401: the failure mode otherwise
