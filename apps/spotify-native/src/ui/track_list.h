@@ -226,4 +226,7 @@ const SpotifyNativeTrack *spotifygtk_track_list_first_track (SpotifyGtkTrackList
 GPtrArray *spotifygtk_track_list_snapshot_for_track (
     SpotifyGtkTrackList *self, const SpotifyNativeTrack *target, gint *index);
 
+void spotifygtk_track_list_allow_moves (SpotifyGtkTrackList *self, gboolean enabled);
+void spotifygtk_track_list_apply_move (SpotifyGtkTrackList *self, guint from, guint to);
+
 G_END_DECLS

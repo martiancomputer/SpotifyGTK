@@ -738,6 +738,9 @@ typedef struct {
   gint                      expected;  /* row the caller meant, or -1 */
   SpotifyPlaylistOpCallback callback;
   gpointer                  user_data;
+  GPtrArray *sequence;
+  guint to;
+  gboolean (*guard) (gpointer);
 } RemoveTrackCtx;
 
 static void
@@ -745,6 +748,7 @@ remove_track_ctx_free (RemoveTrackCtx *ctx)
 {
   g_clear_object (&ctx->mercury);
   g_free (ctx->id);
+  g_clear_pointer (&ctx->sequence, g_ptr_array_unref);
   g_free (ctx->track_uri);
   g_free (ctx);
 }
@@ -755,7 +759,7 @@ on_track_removed (MercuryResponse *response, gpointer user_data)
   RemoveTrackCtx *ctx = user_data;
   gboolean ok = status_ok (response);
   if (!ok)
-    g_warning ("playlist: removing %s from %s failed (status %d)",
+    g_warning ("playlist: editing %s in %s failed (status %d)",
                ctx->track_uri, ctx->id, response ? response->status_code : 0);
   if (ctx->callback)
     ctx->callback (ok, response ? response->status_code : 0, ctx->user_data);
@@ -786,6 +790,7 @@ on_remove_track_head (MercuryResponse *response, gpointer user_data)
    * first one" is not what the listener right-clicked.
    */
   g_autoptr(GArray) matches = g_array_new (FALSE, FALSE, sizeof (guint));
+  gboolean agrees = TRUE;
   guint seen = 0;
   const guint8 *contents = NULL; gsize clen = 0;
   if (pb_find_bytes_field (d, len, PL_SLC_CONTENTS, &contents, &clen)) {
@@ -795,6 +800,14 @@ on_remove_track_head (MercuryResponse *response, gpointer user_data)
       if (fn != PL_LISTITEMS_ITEMS || wt != PB_WIRE_LENGTH_DELIMITED)
         continue;
       const guint8 *u = NULL; gsize ul = 0;
+      if (ctx->sequence) {
+        const gchar *expected = seen < ctx->sequence->len ? ctx->sequence->pdata[seen] : NULL;
+        if (!expected || !pb_find_bytes_field (fd, fl, PL_ITEM_URI, &u, &ul) ||
+            strlen (expected) != ul || memcmp (expected, u, ul) != 0)
+          agrees = FALSE;
+        seen++;
+        continue;
+      }
       if (pb_find_bytes_field (fd, fl, PL_ITEM_URI, &u, &ul)) {
         g_autofree gchar *entry = g_strndup ((const gchar *) u, ul);
         if (g_strcmp0 (entry, ctx->track_uri) == 0)
@@ -804,44 +817,60 @@ on_remove_track_head (MercuryResponse *response, gpointer user_data)
     }
   }
 
-  /*
-   * Prefer the row the caller named, once the server agrees that row holds
-   * this track. Failing that, one match is unambiguous and is taken. Several
-   * matches with no usable position is exactly the case where guessing removes
-   * the wrong copy, so it does nothing instead.
-   */
-  gint index = -1;
-  for (guint i = 0; i < matches->len; i++)
-    if ((gint) g_array_index (matches, guint, i) == ctx->expected)
-      index = ctx->expected;
-
-  if (index < 0 && matches->len == 1)
-    index = (gint) g_array_index (matches, guint, 0);
-
-  if (index < 0) {
-    if (matches->len == 0)
-      g_warning ("playlist: %s is not in %s (%u items); removing nothing",
-                 ctx->track_uri, ctx->id, seen);
-    else
-      g_warning ("playlist: %s appears %u times in %s and row %d is not one of "
-                 "them; removing nothing rather than the wrong copy",
-                 ctx->track_uri, matches->len, ctx->id, ctx->expected);
-    if (ctx->callback)
-      ctx->callback (FALSE, 409, ctx->user_data);
-    remove_track_ctx_free (ctx);
-    return;
-  }
-
-  g_message ("playlist: removing %s from %s at index %d of %u",
-             ctx->track_uri, ctx->id, index, seen);
-
-  g_autoptr(GByteArray) rem = g_byte_array_new ();
-  pb_write_varint_field (rem, PL_REM_FROM_INDEX, (guint64) index);
-  pb_write_varint_field (rem, PL_REM_LENGTH, 1);
-
   g_autoptr(GByteArray) op = g_byte_array_new ();
-  pb_write_varint_field (op, PL_OP_KIND, PL_OP_KIND_REM);
-  pb_write_message_field (op, PL_OP_REM, rem->data, rem->len);
+  if (ctx->sequence) {
+    if (!agrees || !rev_len || seen != ctx->sequence->len || !ctx->guard (ctx->user_data)) {
+      ctx->callback (FALSE, 409, ctx->user_data);
+      remove_track_ctx_free (ctx);
+      return;
+    }
+    /* playlist4_external.Mov uses the insertion boundary in the original list. */
+    g_autoptr(GByteArray) move = g_byte_array_new ();
+    pb_write_varint_field (move, 1, ctx->expected);
+    pb_write_varint_field (move, 2, 1);
+    pb_write_varint_field (move, 3, ctx->to + (ctx->to > (guint) ctx->expected));
+    pb_write_varint_field (op, PL_OP_KIND, 4);
+    pb_write_message_field (op, 4, move->data, move->len);
+  } else {
+    /*
+     * Prefer the row the caller named, once the server agrees that row holds
+     * this track. Failing that, one match is unambiguous and is taken. Several
+     * matches with no usable position is exactly the case where guessing removes
+     * the wrong copy, so it does nothing instead.
+     */
+    gint index = -1;
+    for (guint i = 0; i < matches->len; i++)
+      if ((gint) g_array_index (matches, guint, i) == ctx->expected)
+        index = ctx->expected;
+
+    if (index < 0 && matches->len == 1)
+      index = (gint) g_array_index (matches, guint, 0);
+
+    if (index < 0) {
+      if (matches->len == 0)
+        g_warning ("playlist: %s is not in %s (%u items); removing nothing",
+                   ctx->track_uri, ctx->id, seen);
+      else
+        g_warning ("playlist: %s appears %u times in %s and row %d is not one of "
+                   "them; removing nothing rather than the wrong copy",
+                   ctx->track_uri, matches->len, ctx->id, ctx->expected);
+      if (ctx->callback)
+        ctx->callback (FALSE, 409, ctx->user_data);
+      remove_track_ctx_free (ctx);
+      return;
+    }
+
+    g_message ("playlist: removing %s from %s at index %d of %u",
+               ctx->track_uri, ctx->id, index, seen);
+
+    g_autoptr(GByteArray) rem = g_byte_array_new ();
+    pb_write_varint_field (rem, PL_REM_FROM_INDEX, (guint64) index);
+    pb_write_varint_field (rem, PL_REM_LENGTH, 1);
+
+    pb_write_varint_field (op, PL_OP_KIND, PL_OP_KIND_REM);
+    pb_write_message_field (op, PL_OP_REM, rem->data, rem->len);
+
+  }
 
   g_autoptr(GByteArray) delta = g_byte_array_new ();
   if (rev) pb_write_bytes_field (delta, PL_CHANGES_BASE, rev, rev_len);
@@ -856,6 +885,33 @@ on_remove_track_head (MercuryResponse *response, gpointer user_data)
   g_autoptr(GBytes) body = g_bytes_new (changes->data, changes->len);
   spotifygtk_mercury_request_full (ctx->mercury, MERCURY_METHOD_SEND, "POST",
                                    uri, body, on_track_removed, ctx);
+}
+
+void
+spotifygtk_playlist_move_track (SpotifyMercury *mercury, const gchar *uri,
+  GPtrArray *sequence, guint from, guint to, gboolean (*guard) (gpointer),
+  SpotifyPlaylistOpCallback callback, gpointer data)
+{
+  if (!mercury || !uri || !g_str_has_prefix (uri, "spotify:playlist:") ||
+      !sequence || from >= sequence->len || to >= sequence->len || from == to ||
+      !guard || !callback) {
+    if (callback) callback (FALSE, 400, data);
+    return;
+  }
+  RemoveTrackCtx *ctx = g_new0 (RemoveTrackCtx, 1);
+  ctx->mercury = g_object_ref (mercury);
+  ctx->id = g_strdup (playlist_id_of (uri));
+  ctx->track_uri = g_strdup (sequence->pdata[from]);
+  ctx->expected = from;
+  ctx->to = to;
+  ctx->sequence = g_ptr_array_ref (sequence);
+  ctx->guard = guard;
+  ctx->callback = callback;
+  ctx->user_data = data;
+  g_autofree gchar *head = g_strdup_printf ("hm://playlist/v2/playlist/%s?from=0&length=%u",
+                                            ctx->id, sequence->len);
+  spotifygtk_mercury_request_full (mercury, MERCURY_METHOD_GET, "GET",
+                                   head, NULL, on_remove_track_head, ctx);
 }
 
 void

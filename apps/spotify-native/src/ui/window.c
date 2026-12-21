@@ -178,6 +178,7 @@ struct _SpotifyGtkNativeWindow {
   gchar *playlist_action_uri;
   guint playlist_action_account;
   gboolean playlist_action_owned;
+  gboolean playlist_move_pending;
 
   /*
    * The set under construction while a read is in flight. The live set is only
@@ -3042,6 +3043,102 @@ on_track_removed_from_playlist (gboolean ok, gint32 status, gpointer user_data)
   g_free (op);
 }
 
+typedef struct {
+  GWeakRef window;
+  gchar *uri;
+  guint generation, from, to;
+  GPtrArray *rows;
+} PlaylistMove;
+
+static gboolean
+move_current (gpointer data)
+{
+  PlaylistMove *op = data;
+  g_autoptr(SpotifyGtkNativeWindow) self = g_weak_ref_get (&op->window);
+  if (!self || !self->context_page || self->account_generation != op->generation) return FALSE;
+  SpotifyGtkTrackList *list = spotifygtk_context_page_get_list (self->context_page);
+  if (g_strcmp0 (spotifygtk_track_list_get_playlist_uri (list), op->uri)) return FALSE;
+  g_autoptr(GPtrArray) now = spotifygtk_track_list_snapshot_for_track (list, NULL, NULL);
+  if (now->len != op->rows->len) return FALSE;
+  for (guint i = 0; i < now->len; i++) {
+    SpotifyNativeTrack *a = now->pdata[i], *b = op->rows->pdata[i];
+    if (g_strcmp0 (a->uri, b->uri) || a->device_index != b->device_index) return FALSE;
+  }
+  return TRUE;
+}
+
+static void
+move_done (gboolean ok, gint32 status, gpointer data)
+{
+  PlaylistMove *op = data;
+  g_autoptr(SpotifyGtkNativeWindow) self = g_weak_ref_get (&op->window);
+  if (self) self->playlist_move_pending = FALSE;
+  if (ok && g_str_has_prefix (op->uri, "spotify:")) {
+    spotifygtk_catalog_context_invalidate (op->uri);
+    if (self && self->context_page && self->account_generation == op->generation) {
+      spotifygtk_context_page_playlist_changed (self->context_page, op->uri);
+      note_local_write (self);
+    }
+  }
+  if (move_current (op)) {
+    SpotifyGtkTrackList *list = spotifygtk_context_page_get_list (self->context_page);
+    if (ok && spotifygtk_device_playlists_move (self->device_playlists, op->uri,
+                                                 op->rows, op->from, op->to)) {
+      spotifygtk_track_list_apply_move (list, op->from, op->to);
+      spotifygtk_track_list_set_status (list, NULL);
+    } else {
+      spotifygtk_track_list_set_status (list, status == 409 || ok
+        ? "Playlist changed. Reopen it before moving another track."
+        : "Could not save the track order. Please try again.");
+    }
+  }
+  g_weak_ref_clear (&op->window);
+  g_free (op->uri);
+  g_ptr_array_unref (op->rows);
+  g_free (op);
+}
+
+static void
+on_list_move (SpotifyGtkTrackList *list, guint from, guint to, SpotifyGtkNativeWindow *self)
+{
+  const gchar *uri = spotifygtk_track_list_get_playlist_uri (list);
+  if (!uri || from == to || self->playlist_move_pending ||
+      list != spotifygtk_context_page_get_list (self->context_page)) return;
+  gboolean local = g_str_has_prefix (uri, "local:playlist:");
+  if (!local && (!self->playlist_action_owned ||
+      self->playlist_action_account != self->account_generation ||
+      g_strcmp0 (self->playlist_action_uri, uri))) return;
+
+  g_autoptr(GPtrArray) rows = spotifygtk_track_list_snapshot_for_track (list, NULL, NULL);
+  if (from >= rows->len || to >= rows->len) return;
+  g_autoptr(GPtrArray) sequence = g_ptr_array_new_with_free_func (g_free);
+  guint source = 0, dest = 0;
+  SpotifyNativeTrack *moving = rows->pdata[from];
+  if (!local && !moving->device_index) {
+    for (guint i = 0; i < rows->len; i++) {
+      SpotifyNativeTrack *track = rows->pdata[i];
+      if (track->device_index) continue;
+      if (!track->uri || !g_str_has_prefix (track->uri, "spotify:")) return;
+      if (i < from) source++;
+      if (i != from && (i < to || (i == to && from < to))) dest++;
+      g_ptr_array_add (sequence, g_strdup (track->uri));
+    }
+  }
+  PlaylistMove *op = g_new0 (PlaylistMove, 1);
+  g_weak_ref_init (&op->window, self);
+  op->uri = g_strdup (uri);
+  op->generation = self->account_generation;
+  op->from = from;
+  op->to = to;
+  op->rows = g_steal_pointer (&rows);
+  self->playlist_move_pending = TRUE;
+  if (source == dest)
+    move_done (TRUE, 200, op);
+  else
+    spotifygtk_playlist_move_track (spotifygtk_native_session_get_mercury (self->session),
+      uri, sequence, source, dest, move_current, move_done, op);
+}
+
 static void
 on_list_remove_from_playlist (SpotifyGtkTrackList *list, gpointer track_ptr,
                               gint position, gpointer user_data)
@@ -3050,7 +3147,7 @@ on_list_remove_from_playlist (SpotifyGtkTrackList *list, gpointer track_ptr,
   const SpotifyNativeTrack *track = track_ptr;
 
   const gchar *playlist = spotifygtk_track_list_get_playlist_uri (list);
-  if (!track || !track->uri || !playlist)
+  if (!track || !track->uri || !playlist || self->playlist_move_pending)
     return;
 
   if (g_str_has_prefix (playlist, "local:playlist:") ||
@@ -4497,6 +4594,8 @@ on_playlist_owner_read (MercuryResponse *response, gpointer data)
     const guint8 *bytes = g_bytes_get_data (response->parts->pdata[0], &length);
     g_autofree gchar *username = spotifygtk_native_session_dup_username (self->session);
     self->playlist_action_owned = playlist_owner_matches (bytes, length, username);
+    spotifygtk_track_list_allow_moves (spotifygtk_context_page_get_list (self->context_page),
+                                       self->playlist_action_owned);
     spotifygtk_context_page_set_action (self->context_page,
       self->playlist_action_owned ? "Delete playlist" : "", self->playlist_action_owned, TRUE);
   } else if (self && read->account_generation == self->account_generation &&
@@ -4540,6 +4639,8 @@ context_refresh_action (SpotifyGtkNativeWindow *self, const gchar *uri,
              g_str_has_prefix (uri, "spotify:playlist:")) {
     spotifygtk_context_page_set_action (self->context_page,
       self->playlist_action_owned ? "Delete playlist" : "", self->playlist_action_owned, TRUE);
+    spotifygtk_track_list_allow_moves (spotifygtk_context_page_get_list (self->context_page),
+                                       self->playlist_action_owned);
     if (!self->playlist_action_uri) {
       SpotifyMercury *mercury = spotifygtk_native_session_get_mercury (self->session);
       if (mercury) {
@@ -4696,6 +4797,7 @@ wire_track_list (SpotifyGtkNativeWindow *self, SpotifyGtkTrackList *list)
   g_signal_connect (list, "add-to-liked",      G_CALLBACK (on_list_add_to_liked),      self);
   g_signal_connect (list, "remove-from-liked", G_CALLBACK (on_list_remove_from_liked), self);
   g_signal_connect (list, "add-to-playlist",   G_CALLBACK (on_list_add_to_playlist),   self);
+  g_signal_connect (list, "move-in-playlist", G_CALLBACK (on_list_move), self);
   g_signal_connect (list, "remove-from-playlist",
                     G_CALLBACK (on_list_remove_from_playlist), self);
 }
@@ -7446,6 +7548,8 @@ static const gchar *theme_body =
   "    padding: 0; margin: 0; outline: none; }"
   ".search-tracks listview.track-listview > row"
   "  { background: transparent; box-shadow: none; outline: none; }"
+  ".search-track-surface.insert-above { box-shadow: inset 0 2px @selection; }"
+  ".search-track-surface.insert-below { box-shadow: inset 0 -2px @selection; }"
   ".search-tracks listview.track-listview > row > .search-track-surface:hover"
   "  { background-color: @bg_hover_row; }"
   ".search-tracks listview.track-listview > row:selected > .search-track-surface"

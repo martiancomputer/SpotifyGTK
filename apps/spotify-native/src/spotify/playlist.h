@@ -118,6 +118,11 @@ void spotifygtk_playlist_remove_track (SpotifyMercury            *mercury,
                                        SpotifyPlaylistOpCallback  callback,
                                        gpointer                   user_data);
 
+/* Positions exclude device-only entries. to is the final zero-based index. */
+void spotifygtk_playlist_move_track (SpotifyMercury *mercury, const gchar *uri,
+  GPtrArray *sequence, guint from, guint to, gboolean (*guard) (gpointer),
+  SpotifyPlaylistOpCallback callback, gpointer data);
+
 void spotifygtk_playlist_entries_free (SpotifyPlaylistEntry *entries, guint n);
 
 /* Entries are owned by the callee and valid for the callback's duration. */

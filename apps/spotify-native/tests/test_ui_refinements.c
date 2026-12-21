@@ -2284,6 +2284,67 @@ move_to_widget (GtkWidget *widget, const gchar *action, const gchar *button)
   g_assert_cmpint (status, ==, 0);
 }
 
+static void
+test_playlist_drag (gconstpointer data)
+{
+  gint width = GPOINTER_TO_INT (data);
+  SpotifyGtkNativeWindow *window = spotifygtk_native_window_new (NULL);
+  apply_theme (width < 1000 ? SPOTIFYGTK_THEME_LIGHT : SPOTIFYGTK_THEME_DARK_PLUS);
+  gtk_window_set_default_size (GTK_WINDOW (window), width, 780);
+  gtk_window_set_title (GTK_WINDOW (window), "SpotifyGTK playlist submenu fixture");
+  gtk_widget_set_visible (window->login_gate, FALSE);
+  g_autofree gchar *uri = spotifygtk_device_playlists_create (window->device_playlists, "Order");
+  SpotifyNativeTrack first = { .uri = "local:track:repeat", .name = "First copy" };
+  SpotifyNativeTrack middle = { .uri = "spotify:track:middle", .name = "Middle song" };
+  SpotifyNativeTrack last = { .uri = "local:track:repeat", .name = "Second copy" };
+  g_assert_true (spotifygtk_device_playlists_add (window->device_playlists, uri, &first));
+  g_assert_true (spotifygtk_device_playlists_add (window->device_playlists, uri, &middle));
+  g_assert_true (spotifygtk_device_playlists_add (window->device_playlists, uri, &last));
+  spotifygtk_context_page_load (window->context_page, uri, "Order", "Playlist", NULL, NULL);
+  context_refresh_action (window, uri, "Playlist");
+  spotifygtk_page_stack_show (window->page_stack, "context");
+  gtk_window_present (GTK_WINDOW (window));
+  settle ();
+  SpotifyGtkTrackList *list = spotifygtk_context_page_get_list (window->context_page);
+  if (g_getenv ("SPOTIFYGTK_TEST_REAL_POINTER")) {
+    GtkWidget *src = find_label (GTK_WIDGET (list), last.name);
+    GtkWidget *dst = find_label (GTK_WIDGET (list), first.name);
+    g_assert_nonnull (src);
+    g_assert_nonnull (dst);
+    move_to_widget (src, "mousedown", "1");
+    settle ();
+    move_to_widget (src, "mousemove_relative --", "18 -12");
+    settle ();
+    move_to_widget (dst, "mousemove_relative --", "0 -5");
+    settle ();
+    g_assert_true (g_spawn_command_line_sync ("xdotool mouseup 1", NULL, NULL, NULL, NULL));
+    settle ();
+  } else {
+    g_signal_emit_by_name (list, "move-in-playlist", 2u, 0u);
+  }
+  g_assert_cmpstr (spotifygtk_track_list_first_track (list)->name, ==, last.name);
+  g_autoptr(GPtrArray) saved = spotifygtk_device_playlists_tracks (window->device_playlists, uri, NULL);
+  g_assert_cmpstr (((SpotifyNativeTrack *) saved->pdata[0])->name, ==, last.name);
+  if (g_getenv ("SPOTIFYGTK_TEST_REAL_POINTER")) {
+    GtkWidget *src = find_label (GTK_WIDGET (list), last.name);
+    GtkWidget *dst = find_label (GTK_WIDGET (list), middle.name);
+    move_to_widget (src, "mousedown", "1");
+    settle ();
+    move_to_widget (src, "mousemove_relative --", "18 12");
+    settle ();
+    move_to_widget (dst, "mousemove_relative --", "0 16");
+    settle ();
+    g_assert_true (g_spawn_command_line_sync ("xdotool mouseup 1", NULL, NULL, NULL, NULL));
+    settle ();
+  } else {
+    g_signal_emit_by_name (list, "move-in-playlist", 0u, 2u);
+  }
+  g_assert_cmpstr (spotifygtk_track_list_first_track (list)->name, ==, first.name);
+  g_autoptr(GPtrArray) restored = spotifygtk_device_playlists_tracks (window->device_playlists, uri, NULL);
+  g_assert_cmpstr (((SpotifyNativeTrack *) restored->pdata[2])->name, ==, last.name);
+  gtk_window_destroy (GTK_WINDOW (window));
+}
+
 static GtkPopover *
 open_playlist_menu (GtkWidget *row, gboolean real)
 {
@@ -3311,6 +3372,8 @@ main (int argc, char **argv)
   g_test_add_func ("/ui/playback/saved-order", test_saved_playback_order);
   g_test_add_func ("/ui/liked/playback-snapshot", test_liked_playback_snapshot);
   g_test_add_func ("/ui/now-playing/queue-replacement", test_queue_replacement);
+  g_test_add_data_func ("/ui/reorder/light", GINT_TO_POINTER (880), test_playlist_drag);
+  g_test_add_data_func ("/ui/reorder/dark", GINT_TO_POINTER (1300), test_playlist_drag);
   g_test_add_func ("/ui/tracks/duplicate-position", test_duplicate_track_position);
   g_test_add_func ("/ui/tracks/playing-model-replace", test_playing_survives_model_replace);
   g_test_add_func ("/ui/library/header-layout-feedback", test_library_header_layout_feedback);

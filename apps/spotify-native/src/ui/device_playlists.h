@@ -66,4 +66,7 @@ spotifygtk_device_playlists_dup_art_path (const gchar *cover_id)
   return g_build_filename (g_get_user_data_dir (), "spotifygtk", "playlist-art", id, NULL);
 }
 
+gboolean spotifygtk_device_playlists_move (SpotifyGtkDevicePlaylists *self,
+  const gchar *uri, GPtrArray *rows, guint from, guint to);
+
 G_END_DECLS

@@ -203,6 +203,49 @@ test_playlist_artwork_persistence (void)
   spotifygtk_device_playlists_free (store);
 }
 
+static void
+test_move_overlay (void)
+{
+  SpotifyGtkDevicePlaylists *store = spotifygtk_device_playlists_new ();
+  const gchar *uri = "spotify:playlist:move-overlay";
+  SpotifyNativeTrack local = { .uri = "local:track:move", .name = "Local" };
+  SpotifyNativeTrack a = { .uri = "spotify:track:a", .name = "A" };
+  SpotifyNativeTrack b = { .uri = "spotify:track:b", .name = "B" };
+  g_autoptr(GPtrArray) server = g_ptr_array_new ();
+  g_ptr_array_add (server, &a);
+  g_ptr_array_add (server, &b);
+  g_assert_true (spotifygtk_device_playlists_add (store, uri, &local));
+  g_autoptr(GPtrArray) rows = spotifygtk_device_playlists_tracks (store, uri, server);
+  g_assert_true (spotifygtk_device_playlists_move (store, uri, rows, 2, 1));
+  g_autoptr(GPtrArray) saved = spotifygtk_device_playlists_tracks (store, uri, server);
+  g_assert_cmpuint (saved->len, ==, 3);
+  g_assert_cmpstr (((SpotifyNativeTrack *) saved->pdata[1])->uri, ==, local.uri);
+  g_assert_cmpuint (server->len, ==, 2);
+  spotifygtk_device_playlists_free (store);
+}
+
+static void
+test_move_persistence (void)
+{
+  SpotifyGtkDevicePlaylists *store = spotifygtk_device_playlists_new ();
+  g_autofree gchar *uri = spotifygtk_device_playlists_create (store, "Saved order");
+  SpotifyNativeTrack a = { .uri = "local:track:a", .name = "A" };
+  SpotifyNativeTrack b = { .uri = "spotify:track:b", .name = "B" };
+  spotifygtk_device_playlists_add (store, uri, &a);
+  spotifygtk_device_playlists_add (store, uri, &b);
+  g_autoptr(GPtrArray) rows = spotifygtk_device_playlists_tracks (store, uri, NULL);
+  g_assert_true (spotifygtk_device_playlists_move (store, uri, rows, 1, 0));
+  g_assert_false (spotifygtk_device_playlists_move (store, uri, rows, 1, 0));
+  wait_for_save ("Saved order");
+  spotifygtk_device_playlists_free (store);
+  store = spotifygtk_device_playlists_new ();
+  g_autoptr(GPtrArray) saved = spotifygtk_device_playlists_tracks (store, uri, NULL);
+  g_assert_cmpuint (saved->len, ==, 2);
+  g_assert_cmpstr (((SpotifyNativeTrack *) saved->pdata[0])->uri, ==, b.uri);
+  g_assert_cmpstr (((SpotifyNativeTrack *) saved->pdata[1])->uri, ==, a.uri);
+  spotifygtk_device_playlists_free (store);
+}
+
 int
 main (int argc, char **argv)
 {
@@ -214,6 +257,8 @@ main (int argc, char **argv)
   g_test_add_func ("/device-playlists/mixed-and-overlay", test_mixed_playlist_and_overlay);
   g_test_add_func ("/device-playlists/stable-position", test_overlay_position_survives_refresh);
   g_test_add_func ("/device-playlists/artwork-persistence", test_playlist_artwork_persistence);
+  g_test_add_func ("/device-playlists/move", test_move_persistence);
+  g_test_add_func ("/device-playlists/move-overlay", test_move_overlay);
   int result = g_test_run ();
   g_free (test_dir);
   return result;

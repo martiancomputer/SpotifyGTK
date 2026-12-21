@@ -275,6 +275,12 @@ struct _SpotifyGtkTrackList {
   GHashTable *unavailable_set;   /* borrowed, like liked_set */
   gchar      *playing_uri;
   gboolean    playing;
+  gboolean allow_moves;
+  SpotifyGtkTrackItem *moving;
+  GtkWidget *move_hint;
+  double drag_x, drag_y;
+  guint move_tick;
+  gboolean dragging;
   gchar      *playlist_uri;      /* set only while showing a playlist */
 
   /* Scroll settle detection. Cover loading is suppressed while the adjustment
@@ -918,7 +924,7 @@ on_vadj_geometry (GtkAdjustment *adj, GParamSpec *pspec, gpointer user_data)
 enum { TRACK_ACTIVATED, CONTEXT_ACTIVATED, CONTEXT_MENU,
        ADD_TO_QUEUE, GO_TO_ALBUM, GO_TO_ARTIST,
        ADD_TO_LIKED, REMOVE_FROM_LIKED, ADD_TO_PLAYLIST,
-       REMOVE_FROM_PLAYLIST, N_SIGNALS };
+       REMOVE_FROM_PLAYLIST, MOVE_IN_PLAYLIST, N_SIGNALS };
 static guint signals[N_SIGNALS];
 
 static gboolean
@@ -1144,6 +1150,166 @@ on_track_row_mapped (GtkWidget *row, gpointer user_data)
     spotifygtk_track_row_set_cover_hold (SPOTIFYGTK_TRACK_ROW (row), FALSE);
     spotifygtk_track_row_retry_cover (SPOTIFYGTK_TRACK_ROW (row));
   }
+}
+
+void
+spotifygtk_track_list_allow_moves (SpotifyGtkTrackList *self, gboolean enabled)
+{
+  self->allow_moves = enabled && self->playlist_uri;
+}
+
+static void
+clear_hint (SpotifyGtkTrackList *self)
+{
+  if (!self->move_hint) return;
+  gtk_widget_remove_css_class (self->move_hint, "insert-above");
+  gtk_widget_remove_css_class (self->move_hint, "insert-below");
+  g_clear_object (&self->move_hint);
+}
+
+static void
+finish_drag (SpotifyGtkTrackList *self)
+{
+  clear_hint (self);
+  if (self->move_tick) {
+    gtk_widget_remove_tick_callback (GTK_WIDGET (self->list), self->move_tick);
+    self->move_tick = 0;
+  }
+  if (self->dragging) gtk_widget_set_cursor (GTK_WIDGET (self->list), NULL);
+  self->dragging = FALSE;
+  g_clear_object (&self->moving);
+}
+
+static void
+drag_begin (GtkGestureDrag *gesture, double x, double y, SpotifyGtkTrackList *self)
+{
+  finish_drag (self);
+  if (!self->allow_moves) goto deny;
+  GtkWidget *row = gtk_widget_pick (GTK_WIDGET (self->list), x, y, GTK_PICK_DEFAULT);
+  while (row && !SPOTIFYGTK_IS_TRACK_ROW (row)) {
+    if (GTK_IS_BUTTON (row) || row == GTK_WIDGET (self->list)) goto deny;
+    row = gtk_widget_get_parent (row);
+  }
+  if (!row) goto deny;
+  guint pos = GPOINTER_TO_UINT (g_object_get_data (G_OBJECT (row), "row-position"));
+  if (pos < header_prefix_len (self)) goto deny;
+  self->moving = g_list_model_get_item (G_LIST_MODEL (self->store), pos);
+  return;
+deny:
+  gtk_gesture_set_state (GTK_GESTURE (gesture), GTK_EVENT_SEQUENCE_DENIED);
+}
+
+/* Only inspect currently bound rows. Their positions can change while
+ * scrolling, so resolve the insertion boundary again on release. */
+static guint
+drag_boundary (SpotifyGtkTrackList *self)
+{
+  GtkWidget *view = GTK_WIDGET (self->list);
+  if (self->drag_x < 0 || self->drag_x >= gtk_widget_get_width (view) ||
+      self->drag_y < 0 || self->drag_y >= gtk_widget_get_height (view)) {
+    clear_hint (self);
+    return GTK_INVALID_LIST_POSITION;
+  }
+  for (guint i = 0; i < self->bound_rows->len; i++) {
+    GtkWidget *row = self->bound_rows->pdata[i];
+    graphene_rect_t rect;
+    if (!gtk_widget_get_mapped (row) || !gtk_widget_compute_bounds (row, view, &rect) ||
+        self->drag_y < rect.origin.y - 1 || self->drag_y >= rect.origin.y + rect.size.height + 1)
+      continue;
+    gboolean after = self->drag_y > rect.origin.y + rect.size.height / 2;
+    if (self->move_hint != row) {
+      clear_hint (self);
+      self->move_hint = g_object_ref (row);
+    }
+    gtk_widget_remove_css_class (row, after ? "insert-above" : "insert-below");
+    gtk_widget_add_css_class (row, after ? "insert-below" : "insert-above");
+    return GPOINTER_TO_UINT (g_object_get_data (G_OBJECT (row), "row-position")) + after;
+  }
+  clear_hint (self);
+  return GTK_INVALID_LIST_POSITION;
+}
+
+static gboolean
+drag_scroll (GtkWidget *view, GdkFrameClock *clock, gpointer data)
+{
+  SpotifyGtkTrackList *self = data;
+  (void) clock;
+  double y = self->drag_y, height = gtk_widget_get_height (view);
+  double step = y < 36 ? y - 36 : y > height - 36 ? y - height + 36 : 0;
+  if (self->vadj && step && y >= 0 && y < height) {
+    gtk_adjustment_set_value (self->vadj, gtk_adjustment_get_value (self->vadj) + step * 0.4);
+    drag_boundary (self);
+  }
+  return G_SOURCE_CONTINUE;
+}
+
+static void
+drag_update (GtkGestureDrag *gesture, double dx, double dy, SpotifyGtkTrackList *self)
+{
+  double x, y;
+  if (!self->moving || !gtk_gesture_drag_get_start_point (gesture, &x, &y)) return;
+  GtkWidget *view = GTK_WIDGET (self->list);
+  if (!self->dragging) {
+    if (!gtk_drag_check_threshold (view, 0, 0, dx, dy)) return;
+    if (!gtk_gesture_set_state (GTK_GESTURE (gesture), GTK_EVENT_SEQUENCE_CLAIMED)) return;
+    self->dragging = TRUE;
+    gtk_widget_set_cursor_from_name (view, "grabbing");
+    self->move_tick = gtk_widget_add_tick_callback (view, drag_scroll, self, NULL);
+  }
+  self->drag_x = x + dx;
+  self->drag_y = y + dy;
+  drag_boundary (self);
+}
+
+static void
+drag_cancel (GtkGesture *gesture, GdkEventSequence *sequence, SpotifyGtkTrackList *self)
+{
+  (void) gesture;
+  (void) sequence;
+  finish_drag (self);
+}
+
+static void
+drag_end (GtkGestureDrag *gesture, double dx, double dy, SpotifyGtkTrackList *self)
+{
+  (void) gesture;
+  (void) dx;
+  (void) dy;
+  guint from, prefix = header_prefix_len (self);
+  guint at = self->dragging ? drag_boundary (self) : GTK_INVALID_LIST_POSITION;
+  gboolean valid = self->allow_moves && at != GTK_INVALID_LIST_POSITION && at >= prefix &&
+    at <= g_list_model_get_n_items (G_LIST_MODEL (self->store)) &&
+    g_list_store_find (self->store, self->moving, &from) && from >= prefix;
+  finish_drag (self);
+  if (!valid) return;
+  if (at > from) at--;
+  if (at != from) g_signal_emit (self, signals[MOVE_IN_PLAYLIST], 0, from - prefix, at - prefix);
+}
+
+void
+spotifygtk_track_list_apply_move (SpotifyGtkTrackList *self, guint from, guint to)
+{
+  guint prefix = header_prefix_len (self);
+  guint n = g_list_model_get_n_items (G_LIST_MODEL (self->store));
+  if (n <= prefix || from >= n - prefix || to >= n - prefix || from == to) return;
+  guint first = MIN (from, to), count = MAX (from, to) - first + 1;
+  g_autoptr(GPtrArray) rows = g_ptr_array_new_with_free_func (g_object_unref);
+  for (guint i = 0; i < count; i++)
+    g_ptr_array_add (rows, g_list_model_get_item (G_LIST_MODEL (self->store), prefix + first + i));
+  gpointer moved = g_ptr_array_steal_index (rows, from - first);
+  g_ptr_array_insert (rows, to - first, moved);
+  /* Storage now follows visual order, including device-only overlays. */
+  guint device = 1;
+  gboolean local = self->playlist_uri && g_str_has_prefix (self->playlist_uri, "local:playlist:");
+  for (guint i = prefix; i < n; i++) {
+    guint index = i - prefix;
+    g_autoptr(SpotifyGtkTrackItem) item = index >= first && index < first + count
+      ? g_object_ref (rows->pdata[index - first])
+      : g_list_model_get_item (G_LIST_MODEL (self->store), i);
+    SpotifyNativeTrack *track = (SpotifyNativeTrack *) spotifygtk_track_item_get_track (item);
+    if (local || track->device_index) track->device_index = device++;
+  }
+  g_list_store_splice (self->store, prefix + first, count, rows->pdata, count);
 }
 
 static void
@@ -1444,6 +1610,7 @@ spotifygtk_track_list_dispose (GObject *object)
    * Cancel artwork and detach the factory while our binding bookkeeping is
    * still alive. A later focus cleanup must not call into a disposed list. */
   if (self->list) {
+    finish_drag (self);
     spotifygtk_track_list_release_covers (self);
     GtkListItemFactory *factory = gtk_list_view_get_factory (self->list);
     if (factory)
@@ -1457,6 +1624,7 @@ spotifygtk_track_list_dispose (GObject *object)
 
   g_clear_object (&self->page_header);
 
+  g_clear_pointer (&self->playlist_uri, g_free);
   g_clear_pointer (&self->playing_uri, g_free);
   g_clear_object (&self->store);
   G_OBJECT_CLASS (spotifygtk_track_list_parent_class)->dispose (object);
@@ -1507,6 +1675,9 @@ spotifygtk_track_list_class_init (SpotifyGtkTrackListClass *klass)
 
   /* Carries the row as well as the track: a playlist may hold the same track
    * twice, and the position is what makes the removal unambiguous. */
+  signals[MOVE_IN_PLAYLIST] = g_signal_new ("move-in-playlist",
+    G_TYPE_FROM_CLASS (klass), G_SIGNAL_RUN_LAST, 0, NULL, NULL, NULL,
+    G_TYPE_NONE, 2, G_TYPE_UINT, G_TYPE_UINT);
   signals[REMOVE_FROM_PLAYLIST] = g_signal_new ("remove-from-playlist",
     G_TYPE_FROM_CLASS (klass), G_SIGNAL_RUN_LAST, 0, NULL, NULL, NULL,
     G_TYPE_NONE, 2, G_TYPE_POINTER, G_TYPE_INT);
@@ -1575,6 +1746,13 @@ spotifygtk_track_list_init (SpotifyGtkTrackList *self)
     g_object_set_data (G_OBJECT (self->list),
       "gtk4-enhanced-list-pool-budget-v1", GUINT_TO_POINTER (48));
   gtk_list_view_set_single_click_activate (self->list, TRUE);
+  GtkGesture *drag = gtk_gesture_drag_new ();
+  gtk_event_controller_set_propagation_phase (GTK_EVENT_CONTROLLER (drag), GTK_PHASE_CAPTURE);
+  g_signal_connect_object (drag, "drag-begin", G_CALLBACK (drag_begin), self, 0);
+  g_signal_connect_object (drag, "drag-update", G_CALLBACK (drag_update), self, 0);
+  g_signal_connect_object (drag, "drag-end", G_CALLBACK (drag_end), self, 0);
+  g_signal_connect_object (drag, "cancel", G_CALLBACK (drag_cancel), self, 0);
+  gtk_widget_add_controller (GTK_WIDGET (self->list), GTK_EVENT_CONTROLLER (drag));
 
   gtk_widget_add_css_class (GTK_WIDGET (self->list), "track-listview");
   gtk_widget_set_margin_end (GTK_WIDGET (self->list), 2);
@@ -1679,8 +1857,10 @@ void
 spotifygtk_track_list_set_playlist_uri (SpotifyGtkTrackList *self, const gchar *uri)
 {
   g_return_if_fail (SPOTIFYGTK_IS_TRACK_LIST (self));
+  finish_drag (self);
   g_free (self->playlist_uri);
   self->playlist_uri = g_strdup (uri);
+  self->allow_moves = uri && g_str_has_prefix (uri, "local:playlist:");
 }
 
 const gchar *

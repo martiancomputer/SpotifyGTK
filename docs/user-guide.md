@@ -38,6 +38,11 @@ New Playlist opens the creation flow for a Spotify playlist or a device playlist
 You can choose an image, adjust its crop and zoom, or skip the image step.
 For a playlist you own, Change image opens the artwork editor.
 
+To reorder a playlist you created, drag a song by its title. The line above
+or below the destination song shows where it will land. Hold near the top or
+bottom of the list to scroll. Release to save the new order. Spotify playlists
+require an online ownership check. Local songs stay on this device.
+
 ## Music on your computer
 
 Add music folders in Settings. The scanner reads tags and embedded artwork in

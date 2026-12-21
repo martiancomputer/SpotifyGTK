@@ -423,6 +423,63 @@ spotifygtk_device_playlists_remove (SpotifyGtkDevicePlaylists *self,
   return FALSE;
 }
 
+/* Rebuild device entries in visual order. A Spotify overlay stores only
+ * local songs and their anchors, never copies of the server rows. */
+gboolean
+spotifygtk_device_playlists_move (SpotifyGtkDevicePlaylists *self, const gchar *uri,
+                                  GPtrArray *rows, guint from, guint to)
+{
+  if (!self || !uri || !rows || from >= rows->len || to >= rows->len) return FALSE;
+  DevicePlaylist *list = g_hash_table_lookup (self->lists, uri);
+  gboolean device = g_str_has_prefix (uri, "local:playlist:");
+  if (device && (!list || !list->name)) return FALSE;
+  guint n = list ? list->tracks->len : 0;
+  g_autofree gboolean *used = g_new0 (gboolean, n);
+  guint count = 0;
+  for (guint i = 0; i < rows->len; i++) {
+    SpotifyNativeTrack *track = rows->pdata[i];
+    if (!device && !track->device_index) continue;
+    guint index = track->device_index - 1;
+    if (index >= n || used[index] || (device && index != i)) return FALSE;
+    SpotifyNativeTrack *stored = list->tracks->pdata[index];
+    if (g_strcmp0 (stored->uri, track->uri)) return FALSE;
+    used[index] = TRUE;
+    count++;
+  }
+  if (count != n) return FALSE;
+  if (!n) return TRUE;
+  g_autofree gpointer *tracks = g_new (gpointer, n);
+  g_autofree gpointer *anchors = g_new (gpointer, n);
+  g_autoptr(GHashTable) occurrences = g_hash_table_new (g_str_hash, g_str_equal);
+  const gchar *prev = "";
+  guint occurrence = 0, position = 0, next = 0;
+  for (guint i = 0; i < rows->len; i++) {
+    guint old = i == to ? from : i >= from && i < to ? i + 1 : i > to && i <= from ? i - 1 : i;
+    SpotifyNativeTrack *track = rows->pdata[old];
+    if (!track->device_index) {
+      prev = track->uri;
+      occurrence = GPOINTER_TO_UINT (g_hash_table_lookup (occurrences, prev));
+      g_hash_table_insert (occurrences, track->uri, GUINT_TO_POINTER (occurrence + 1));
+      position++;
+      continue;
+    }
+    guint index = track->device_index - 1;
+    tracks[next] = list->tracks->pdata[index];
+    OverlayAnchor *anchor = anchors[next++] = list->anchors->pdata[index];
+    if (!device) {
+      g_free (anchor->after_uri);
+      anchor->after_uri = g_strdup (prev);
+      anchor->occurrence = occurrence;
+      anchor->position = position;
+      anchor->pinned = TRUE;
+    }
+  }
+  memcpy (list->tracks->pdata, tracks, n * sizeof (gpointer));
+  memcpy (list->anchors->pdata, anchors, n * sizeof (gpointer));
+  schedule_save (self);
+  return TRUE;
+}
+
 gboolean
 spotifygtk_device_playlists_remove_at (SpotifyGtkDevicePlaylists *self,
                                         const gchar *playlist_uri, guint index,

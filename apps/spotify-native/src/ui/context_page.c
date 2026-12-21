@@ -871,6 +871,20 @@ spotifygtk_context_page_load (SpotifyGtkContextPage *self,
                                          self->in_flight, on_tracks_loaded, cl);
 }
 
+void
+spotifygtk_context_page_playlist_changed (SpotifyGtkContextPage *self, const gchar *uri)
+{
+  g_hash_table_remove (self->cached_contexts, uri);
+  for (GList *node = self->cache_order->head; node; node = node->next)
+    if (g_strcmp0 (node->data, uri) == 0) {
+      g_free (node->data);
+      g_queue_delete_link (self->cache_order, node);
+      break;
+    }
+  if (g_strcmp0 (self->current_uri, uri) == 0)
+    self->context_dirty = TRUE;
+}
+
 /* Apply a confirmed append without replacing rows or losing the scroll anchor.
  * The next visit reloads the complete server sequence, rather than taking the
  * same-URI shortcut or an obsolete in-memory snapshot. */
@@ -881,16 +895,9 @@ spotifygtk_context_page_playlist_track_added (SpotifyGtkContextPage *self,
 {
   g_return_if_fail (SPOTIFYGTK_IS_CONTEXT_PAGE (self));
   g_return_if_fail (uri && track);
-  g_hash_table_remove (self->cached_contexts, uri);
-  for (GList *node = self->cache_order->head; node; node = node->next)
-    if (g_strcmp0 (node->data, uri) == 0) {
-      g_free (node->data);
-      g_queue_delete_link (self->cache_order, node);
-      break;
-    }
+  spotifygtk_context_page_playlist_changed (self, uri);
   if (g_strcmp0 (self->current_uri, uri) != 0)
     return;
-  self->context_dirty = TRUE;
   if (self->in_flight) {
     /* A read started before this mutation cannot publish its old sequence.
      * load() cancels it and advances the page generation before reloading. */

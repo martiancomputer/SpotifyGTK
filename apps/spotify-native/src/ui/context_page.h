@@ -68,6 +68,8 @@ void spotifygtk_context_page_load (SpotifyGtkContextPage *self,
                                    const gchar           *cover_id,
                                    GdkTexture            *preview);
 
+void spotifygtk_context_page_playlist_changed (SpotifyGtkContextPage *self, const gchar *uri);
+
 /* Confirmed server append. Invalidates this URI's browsing snapshot and updates
  * its displayed rows without rebuilding the list. Disk revision invalidation
  * belongs to the operation completion, even if this page no longer exists. */

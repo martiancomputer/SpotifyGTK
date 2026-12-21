@@ -330,6 +330,54 @@ static void picture_done (gboolean ok, gint32 status, gpointer data)
   PictureWrite *write = data; write->done = TRUE; write->ok = ok; write->status = status;
 }
 static void
+test_move_transaction (void)
+{
+  capture_playlist_transport = TRUE;
+  g_autoptr(GObject) transport = g_object_new (G_TYPE_OBJECT, NULL);
+  g_autoptr(GPtrArray) sequence = g_ptr_array_new ();
+  g_ptr_array_add (sequence, URI_A);
+  g_ptr_array_add (sequence, "spotify:track:middle");
+  g_ptr_array_add (sequence, URI_A);
+  g_autoptr(GByteArray) items = g_byte_array_new ();
+  for (guint i = 0; i < sequence->len; i++) {
+    g_autoptr(GByteArray) row = g_byte_array_new ();
+    pb_write_bytes_field (row, 1, sequence->pdata[i], strlen (sequence->pdata[i]));
+    pb_write_message_field (items, 3, row->data, row->len);
+  }
+  g_autoptr(GByteArray) head = g_byte_array_new ();
+  const guint8 revision[] = { 42 };
+  pb_write_bytes_field (head, 1, revision, 1);
+  pb_write_message_field (head, 5, items->data, items->len);
+  g_autoptr(GPtrArray) parts = g_ptr_array_new_with_free_func ((GDestroyNotify) g_bytes_unref);
+  g_ptr_array_add (parts, g_bytes_new (head->data, head->len));
+  MercuryResponse response = { .status_code = 200, .parts = parts };
+  for (guint i = 0; i < 4; i++) {
+    captured_requests = 0;
+    PictureWrite write = { .allowed = i != 2 };
+    if (i == 3) sequence->pdata[1] = "spotify:track:changed";
+    spotifygtk_playlist_move_track ((SpotifyMercury *) transport, "spotify:playlist:example",
+      sequence, i == 1 ? 0 : 2, i == 1 ? 2 : 0, picture_guard, picture_done, &write);
+    g_assert_cmpint (captured_method, ==, MERCURY_METHOD_GET);
+    captured_callback (&response, captured_data);
+    if (i > 1) {
+      g_assert_cmpuint (captured_requests, ==, 1);
+      g_assert_true (write.done && !write.ok);
+      continue;
+    }
+    g_assert_cmpint (captured_method, ==, MERCURY_METHOD_SEND);
+    gsize len;
+    const guint8 *p = g_bytes_get_data (captured_payload, &len);
+    g_assert_true (pb_find_bytes_field (p, len, 2, &p, &len));
+    g_assert_true (pb_find_bytes_field (p, len, 2, &p, &len));
+    const guint8 expected[] = { 8, 4, 34, 6, 8, i ? 0 : 2, 16, 1, 24, i ? 3 : 0 };
+    g_assert_cmpmem (p, len, expected, sizeof expected);
+    captured_callback (&response, captured_data);
+    g_assert_true (write.done && write.ok);
+  }
+  capture_playlist_transport = FALSE;
+}
+
+static void
 test_picture_write_transaction (void)
 {
   capture_playlist_transport = TRUE;
@@ -403,6 +451,7 @@ main (int argc, char **argv)
   g_test_add_func ("/collection/page-response",       test_page_response_decoding);
   g_test_add_func ("/collection/page-added-at",       test_page_response_added_at_is_not_zigzag);
   g_test_add_func ("/collection/page-empty",          test_page_response_empty_is_not_an_error);
+  g_test_add_func ("/playlist/move", test_move_transaction);
   g_test_add_func ("/playlist/picture-transaction", test_picture_write_transaction);
   return g_test_run ();
 }
