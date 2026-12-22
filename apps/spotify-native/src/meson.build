@@ -40,7 +40,7 @@ if enable_gui
   else
     # Fallback to basic GTK UI
     executable('spotify-native',
-      ['gui_main.c', 'player_service.c', 'main.c'] + runtime_sources + spotify_connect_api_sources + spotify_proto_sources + audio_engine_sources,
+      ['gui_main.c', 'player_service.c', 'main.c', 'ui/smooth_scroll.c', 'ui/settings.c'] + runtime_sources + spotify_connect_api_sources + spotify_proto_sources + audio_engine_sources,
       include_directories: [config_inc, include_directories('.'), spotify_connect_inc],
       dependencies: all_deps + [gtk4_dep],
       c_args: ['-DSPOTIFYGTK_ENGINE_LIBRARY'],

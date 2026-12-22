@@ -1191,40 +1191,11 @@ on_library_scrollbar_change (GtkRange *range, GtkScrollType type,
   return FALSE;
 }
 
-static gboolean
-on_library_scroll_child (GtkScrolledWindow *scroller, GtkScrollType type,
-                          gboolean horizontal, SpotifyGtkLibraryPage *self)
-{
-  if (horizontal) return FALSE;
-  GtkAdjustment *adj = gtk_scrolled_window_get_vadjustment (scroller);
-  double value = gtk_adjustment_get_value (adj);
-  double destination;
-  switch (type) {
-    case GTK_SCROLL_STEP_UP:
-    case GTK_SCROLL_STEP_BACKWARD: destination = value - gtk_adjustment_get_step_increment (adj); break;
-    case GTK_SCROLL_STEP_DOWN:
-    case GTK_SCROLL_STEP_FORWARD: destination = value + gtk_adjustment_get_step_increment (adj); break;
-    case GTK_SCROLL_PAGE_UP:
-    case GTK_SCROLL_PAGE_BACKWARD: destination = value - gtk_adjustment_get_page_increment (adj); break;
-    case GTK_SCROLL_PAGE_DOWN:
-    case GTK_SCROLL_PAGE_FORWARD: destination = value + gtk_adjustment_get_page_increment (adj); break;
-    case GTK_SCROLL_START: destination = gtk_adjustment_get_lower (adj); break;
-    case GTK_SCROLL_END: destination = gtk_adjustment_get_upper (adj); break;
-    default: return FALSE;
-  }
-  destination = CLAMP (destination, gtk_adjustment_get_lower (adj),
-                      MAX (gtk_adjustment_get_lower (adj),
-                           gtk_adjustment_get_upper (adj) - gtk_adjustment_get_page_size (adj)));
-  on_library_scroll_intent (scroller, destination, destination - value, self);
-  return FALSE;
-}
-
 static void
 bind_library_scroll_intent (SpotifyGtkLibraryPage *self, SpotifyGtkAlbumGrid *grid)
 {
   GtkScrolledWindow *scroller = spotifygtk_album_grid_get_scroller (grid);
   spotifygtk_smooth_scroll_set_intent_observer (scroller, on_library_scroll_intent, G_OBJECT (self));
-  g_signal_connect_object (scroller, "scroll-child", G_CALLBACK (on_library_scroll_child), self, 0);
   GtkWidget *bar = gtk_scrolled_window_get_vscrollbar (scroller);
   GtkWidget *range = gtk_widget_get_first_child (bar);
   if (GTK_IS_RANGE (range))

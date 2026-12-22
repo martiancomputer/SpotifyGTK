@@ -112,6 +112,12 @@ release CPU, memory, frame-time, or latency measurements.
   for every item in a collection. Preserve offscreen widget and texture eviction.
 - Prefer shared media-card widgets and theme-aware styling over page-specific
   duplicates. Keep title and subtitle bounds aligned with the cover-art column.
+- Smooth scrolling is required for every scrollable interaction. Use the
+  shared smooth-scroll controller and the user's Scroll smoothness setting
+  for pages, lists, grids, shelves, menus, dropdowns, sidebar sections, dialogs,
+  lyrics, and zoom overflow. Preserve continuous touchpad input, direct dragging,
+  keyboard navigation, and edge handoff to the enclosing view. Check new
+  scrollable surfaces for consistent motion and avoid duplicate handlers.
 - Settings dropdowns and menus must use slim, rectangular scrollbars in a
   dedicated gutter with balanced edge spacing. Do not introduce oversized
   pill-shaped scrollbar tracks or let scrollbars overlap option labels.

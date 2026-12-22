@@ -181,7 +181,6 @@ struct _SpotifyGtkAlbumGrid {
   gboolean    full_card_shelf;
   gint        shelf_leading_inset;
   gboolean    home_style;
-  gboolean    shelf_snapping;
   gboolean    free_shelf_scroll;
   gint        shelf_width;
   gint        shelf_minimum;
@@ -331,14 +330,16 @@ spotifygtk_album_grid_scroll_shelf_page (SpotifyGtkAlbumGrid *self, gboolean for
 {
   g_return_if_fail (SPOTIFYGTK_IS_ALBUM_GRID (self));
   if (!self->shelf_columns || !self->vadj) return;
-  spotifygtk_smooth_scroll_cancel (GTK_SCROLLED_WINDOW (self->scroller));
-  double value = gtk_adjustment_get_value (self->vadj);
+  GtkScrolledWindow *scroller = GTK_SCROLLED_WINDOW (self->scroller);
+  double value;
+  if (!spotifygtk_smooth_scroll_get_target (scroller, &value))
+    value = gtk_adjustment_get_value (self->vadj);
   double page = gtk_adjustment_get_page_size (self->vadj);
   double destination = shelf_aligned_value (self, value + (forward ? page : -page), 0);
   if (fabs (destination - value) < 0.75)
     destination = shelf_aligned_value (self, value + (forward ? 0.75 : -0.75),
                                        forward ? 1 : -1);
-  gtk_adjustment_set_value (self->vadj, destination);
+  spotifygtk_smooth_scroll_to (scroller, destination);
 }
 
 static void
@@ -354,6 +355,13 @@ update_shelf_widths (SpotifyGtkAlbumGrid *self)
   self->shelf_width = width;
   self->shelf_minimum = minimum;
   self->shelf_columns = spotifygtk_layout_columns (width, minimum);
+  /* A resize can move a stop during an arrow animation. Recompute it before
+   * the next frame instead of correcting the position after settling. */
+  double target = 0;
+  GtkScrolledWindow *scroller = GTK_SCROLLED_WINDOW (self->scroller);
+  if (!self->free_shelf_scroll && self->vadj &&
+      spotifygtk_smooth_scroll_get_target (scroller, &target))
+    spotifygtk_smooth_scroll_to (scroller, shelf_aligned_value (self, target, 0));
   for (guint i = 0; self->bound_cards && i < self->bound_cards->len; i++) {
     GtkWidget *card = g_ptr_array_index (self->bound_cards, i);
     gpointer encoded = g_object_get_data (G_OBJECT (card), "bound-position");
@@ -682,6 +690,7 @@ set_outer_suspended (SpotifyGtkAlbumGrid *self, gboolean suspended)
     self->outer_restore_tick = 0;
   }
   if (suspended) {
+    spotifygtk_smooth_scroll_cancel (GTK_SCROLLED_WINDOW (self->scroller));
     self->outer_saved_scroll = gtk_adjustment_get_value (self->vadj);
     spotifygtk_album_grid_release_covers (self);
     /* Horizontal virtualization cannot see the outer vertical viewport.
@@ -763,7 +772,8 @@ on_grid_settled (gpointer user_data)
       (gint64) GRID_SETTLE_MS * 1000)
     return G_SOURCE_CONTINUE;
 
-  if (self->full_card_shelf && !self->free_shelf_scroll && self->shelf_width > 0 &&
+  if (gtk_widget_get_mapped (self->scroller) && self->full_card_shelf &&
+      !self->free_shelf_scroll && self->shelf_width > 0 &&
       self->shelf_columns > 0 && self->vadj) {
     gdouble smooth_target;
     if (spotifygtk_smooth_scroll_get_target (
@@ -773,9 +783,8 @@ on_grid_settled (gpointer user_data)
     double value = gtk_adjustment_get_value (self->vadj);
     double aligned = shelf_aligned_value (self, value, 0);
     if (fabs (aligned - value) > 0.75) {
-      self->shelf_snapping = TRUE;
-      gtk_adjustment_set_value (self->vadj, aligned);
-      self->shelf_snapping = FALSE;
+      spotifygtk_smooth_scroll_to (GTK_SCROLLED_WINDOW (self->scroller), aligned);
+      return G_SOURCE_CONTINUE;
     }
   }
 
@@ -814,8 +823,6 @@ on_grid_scrolled (GtkAdjustment *adj, gpointer user_data)
 
   SpotifyGtkAlbumGrid *self = user_data;
   (void) adj;
-  if (self->shelf_snapping)
-    return;
 
   self->scrolling = TRUE;
   self->last_scroll_us = g_get_monotonic_time ();
@@ -1970,7 +1977,8 @@ album_grid_new (gboolean wrap)
     GTK_FILTER (g_object_ref (self->filter)));
   GtkNoSelection *model = gtk_no_selection_new (G_LIST_MODEL (filtered));
 
-  GtkWidget *scroller = gtk_scrolled_window_new ();
+  GtkWidget *scroller = spotifygtk_smooth_scroll_new (
+    wrap ? GTK_ORIENTATION_VERTICAL : GTK_ORIENTATION_HORIZONTAL);
   GtkWidget *view;
 
   if (wrap) {
@@ -1992,9 +2000,6 @@ album_grid_new (gboolean wrap)
     gtk_scrolled_window_set_overlay_scrolling (GTK_SCROLLED_WINDOW (scroller), FALSE);
     gtk_widget_set_vexpand (scroller, TRUE);
     gtk_widget_set_vexpand (GTK_WIDGET (self), TRUE);
-
-    spotifygtk_smooth_scroll_attach (GTK_SCROLLED_WINDOW (scroller),
-                                     GTK_ORIENTATION_VERTICAL);
   } else {
     view = gtk_list_view_new (GTK_SELECTION_MODEL (model), factory);
     gtk_orientable_set_orientation (GTK_ORIENTABLE (view),
@@ -2039,8 +2044,6 @@ album_grid_new (gboolean wrap)
     gtk_widget_set_size_request (scroller, -1,
                                  CARD_ART_PX + SHELF_TEXT_ALLOWANCE + SHELF_BAR_ALLOWANCE);
 
-    spotifygtk_smooth_scroll_attach (GTK_SCROLLED_WINDOW (scroller),
-                                     GTK_ORIENTATION_HORIZONTAL);
   }
 
   gtk_widget_set_hexpand (scroller, TRUE);

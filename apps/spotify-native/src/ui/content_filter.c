@@ -1,3 +1,4 @@
+#include "smooth_scroll.h"
 #include "content_filter.h"
 #include "dialog_host.h"
 #include "filter_rules.h"
@@ -1084,7 +1085,7 @@ spotifygtk_content_filter_manage (SpotifyGtkContentFilter *self,
   adw_dialog_set_content_height (dialog, -1);
   GtkWidget *outer = gtk_box_new (GTK_ORIENTATION_VERTICAL, 12);
   gtk_box_append (GTK_BOX (outer), adw_header_bar_new ());
-  GtkWidget *scroll = gtk_scrolled_window_new ();
+  GtkWidget *scroll = spotifygtk_smooth_scroll_new (GTK_ORIENTATION_VERTICAL);
   gtk_scrolled_window_set_propagate_natural_height (GTK_SCROLLED_WINDOW (scroll), TRUE);
   gtk_scrolled_window_set_max_content_height (GTK_SCROLLED_WINDOW (scroll), 600);
   gtk_scrolled_window_set_policy (GTK_SCROLLED_WINDOW (scroll),

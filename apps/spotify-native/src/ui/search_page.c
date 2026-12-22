@@ -919,9 +919,6 @@ spotifygtk_search_page_init (SpotifyGtkSearchPage *self)
 
   self->page_header = header;
   spotifygtk_track_list_set_page_header (self->results, header);
-  spotifygtk_smooth_scroll_set_nested_horizontal (
-    spotifygtk_track_list_get_scroller (self->results),
-    spotifygtk_album_grid_get_scroller (self->albums));
   spotifygtk_track_list_set_status (self->results, NULL);
 
   GtkScrolledWindow *scroller =
@@ -939,6 +936,7 @@ spotifygtk_search_page_init (SpotifyGtkSearchPage *self)
                          GTK_WIDGET (self->results));
   GtkAdjustment *vadj = gtk_scrolled_window_get_vadjustment (scroller);
   self->scrollbar = gtk_scrollbar_new (GTK_ORIENTATION_VERTICAL, vadj);
+  spotifygtk_smooth_scroll_bind_bar (scroller, GTK_SCROLLBAR (self->scrollbar));
   gtk_widget_add_css_class (self->scrollbar, "search-page-scrollbar");
   gtk_overlay_add_overlay (GTK_OVERLAY (self->scroll_overlay), self->scrollbar);
   gint scrollbar_width = 0;

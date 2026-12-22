@@ -2,6 +2,7 @@
  * authentication, or a window session. All persistent state is temporary. */
 #include "../src/ui/window.c"
 #include "../src/ui/layout_policy.h"
+#include "../src/ui/smooth_scroll.h"
 #include "../src/ui/artwork_viewer.h"
 #include "../src/ui/track_row.h"
 #include "../src/ui/track_item.h"
@@ -2315,10 +2316,25 @@ test_playlist_drag (gconstpointer data)
     settle ();
     move_to_widget (src, "mousemove_relative --", "18 -12");
     settle ();
+    /* Both halves of the gap between the first two songs must paint the
+     * same edge, even as the pointer crosses the list item's padding. */
+    GtkWidget *upper = gtk_widget_get_ancestor (dst, SPOTIFYGTK_TYPE_TRACK_ROW);
+    GtkWidget *lower = gtk_widget_get_ancestor (find_label (GTK_WIDGET (list), middle.name),
+                                                SPOTIFYGTK_TYPE_TRACK_ROW);
+    move_to_widget (upper, "mousemove_relative --", "0 12");
+    settle ();
+    g_assert_true (find_class (GTK_WIDGET (list), "insert-above") == lower);
+    g_assert_null (find_class (GTK_WIDGET (list), "insert-below"));
+    move_to_widget (lower, "mousemove_relative --", "0 -12");
+    settle ();
+    g_assert_true (find_class (GTK_WIDGET (list), "insert-above") == lower);
+    g_assert_null (find_class (GTK_WIDGET (list), "insert-below"));
     move_to_widget (dst, "mousemove_relative --", "0 -5");
     settle ();
+    g_assert_true (find_class (GTK_WIDGET (list), "insert-above") == upper);
     g_assert_true (g_spawn_command_line_sync ("xdotool mouseup 1", NULL, NULL, NULL, NULL));
     settle ();
+    g_assert_null (find_class (GTK_WIDGET (list), "insert-above"));
   } else {
     g_signal_emit_by_name (list, "move-in-playlist", 2u, 0u);
   }
@@ -2334,8 +2350,11 @@ test_playlist_drag (gconstpointer data)
     settle ();
     move_to_widget (dst, "mousemove_relative --", "0 16");
     settle ();
+    g_assert_true (find_class (GTK_WIDGET (list), "insert-below") ==
+                   gtk_widget_get_ancestor (dst, SPOTIFYGTK_TYPE_TRACK_ROW));
     g_assert_true (g_spawn_command_line_sync ("xdotool mouseup 1", NULL, NULL, NULL, NULL));
     settle ();
+    g_assert_null (find_class (GTK_WIDGET (list), "insert-below"));
   } else {
     g_signal_emit_by_name (list, "move-in-playlist", 0u, 2u);
   }
@@ -2591,11 +2610,14 @@ test_home_responsive_shelf (gconstpointer data)
   GtkWidget *next = gtk_widget_get_last_child (heading);
   GtkWidget *previous = gtk_widget_get_prev_sibling (next);
   g_signal_emit_by_name (next, "clicked");
-  double immediate = gtk_adjustment_get_value (adjustment);
+  double destination = 0;
+  g_assert_true (spotifygtk_smooth_scroll_get_target (scroller, &destination));
+  g_assert_cmpfloat (destination, >, 0);
+  g_assert_cmpfloat (gtk_adjustment_get_value (adjustment), ==, 0);
   settle ();
   double settled = gtk_adjustment_get_value (adjustment);
-  g_test_message ("Arrow from 0: immediate %.1f, settled %.1f", immediate, settled);
-  g_assert_cmpfloat_with_epsilon (immediate, settled, 0.75);
+  g_assert_false (spotifygtk_smooth_scroll_get_target (scroller, NULL));
+  g_assert_cmpfloat_with_epsilon (destination, settled, 0.75);
   g_signal_emit_by_name (previous, "clicked");
   settle ();
   g_assert_cmpfloat (gtk_adjustment_get_value (adjustment), ==, 0);
@@ -2620,7 +2642,7 @@ test_home_responsive_shelf (gconstpointer data)
       graphene_rect_t r = bounds (card, GTK_WIDGET (scroller));
       /* Offscreen recycled widgets may still report their old coordinates.
        * Count the contiguous run of allocated cards starting at the edge. */
-      if (r.size.width > 0 && r.origin.x >= right &&
+      if (gtk_widget_get_mapped (card) && r.size.width > 0 && r.origin.x >= right &&
           r.origin.x < gtk_widget_get_width (GTK_WIDGET (scroller))) {
         g_assert_cmpfloat (r.origin.x + r.size.width, <=,
           gtk_widget_get_width (GTK_WIDGET (scroller)) + 1);
@@ -2635,11 +2657,11 @@ test_home_responsive_shelf (gconstpointer data)
     last_visible = visible;
   }
   for (guint i = 0; i < 64; i++) g_signal_emit_by_name (next, "clicked");
-  immediate = gtk_adjustment_get_value (adjustment);
+  g_assert_true (spotifygtk_smooth_scroll_get_target (scroller, &destination));
   settle ();
   double end = gtk_adjustment_get_upper (adjustment) - gtk_adjustment_get_page_size (adjustment);
   g_assert_cmpfloat_with_epsilon (gtk_adjustment_get_value (adjustment), end, 0.75);
-  g_assert_cmpfloat_with_epsilon (immediate, end, 0.75);
+  g_assert_cmpfloat_with_epsilon (destination, end, 0.75);
   for (guint i = 0; i < 64; i++) g_signal_emit_by_name (previous, "clicked");
   settle ();
   g_assert_cmpfloat (gtk_adjustment_get_value (adjustment), ==, 0);
@@ -2659,9 +2681,9 @@ test_home_responsive_shelf (gconstpointer data)
   gtk_window_set_default_size (GTK_WINDOW (window), 1177, 850);
   settle ();
   g_signal_emit_by_name (next, "clicked");
-  immediate = gtk_adjustment_get_value (adjustment);
+  g_assert_true (spotifygtk_smooth_scroll_get_target (scroller, &destination));
   settle ();
-  g_assert_cmpfloat_with_epsilon (gtk_adjustment_get_value (adjustment), immediate, 0.75);
+  g_assert_cmpfloat_with_epsilon (gtk_adjustment_get_value (adjustment), destination, 0.75);
 
   GtkWidget *card = find_class (GTK_WIDGET (grid), "media-card");
   g_assert_nonnull (card);
@@ -2683,7 +2705,7 @@ test_home_responsive_shelf (gconstpointer data)
   gtk_widget_get_size_request (held_card, &request_after, NULL);
   g_assert_cmpint (request_after, ==, request_before);
   g_assert_cmpint (gtk_widget_get_width (held_card), ==, width_before);
-  g_assert_cmpfloat_with_epsilon (gtk_adjustment_get_value (adjustment), immediate, 0.75);
+  g_assert_cmpfloat_with_epsilon (gtk_adjustment_get_value (adjustment), destination, 0.75);
   gtk_window_destroy (GTK_WINDOW (window));
   spotifygtk_settings_set_ui_scale (spotifygtk_settings_get_default (), 0, FALSE);
   for (guint i = 0; i < G_N_ELEMENTS (fixtures); i++) { g_free (fixtures[i].uri); g_free (fixtures[i].title); }
@@ -3126,6 +3148,56 @@ setting_control (GtkWidget *page, const gchar *name)
   return gtk_widget_get_last_child (row);
 }
 
+/* Check the actual widget trees, including GTK-owned dropdown scrollers.
+ * A newly introduced bare scroller should fail this test even when closed. */
+static guint
+check_scrollers (GtkWidget *widget)
+{
+  guint count = 0;
+  if (GTK_IS_SCROLLED_WINDOW (widget)) {
+    g_assert_nonnull (g_object_get_data (G_OBJECT (widget), "spotifygtk-smooth-scroll"));
+    count++;
+  }
+  for (GtkWidget *child = gtk_widget_get_first_child (widget); child;
+       child = gtk_widget_get_next_sibling (child))
+    count += check_scrollers (child);
+  return count;
+}
+
+static void
+test_dialog_scrolling (void)
+{
+  GtkWidget *window = adw_application_window_new (NULL);
+  gtk_window_set_default_size (GTK_WINDOW (window), 960, 720);
+  spotifygtk_dialog_host_bind (ADW_APPLICATION_WINDOW (window));
+  GtkWidget *box = gtk_box_new (GTK_ORIENTATION_VERTICAL, 0);
+  adw_application_window_set_content (ADW_APPLICATION_WINDOW (window), box);
+  GtkWidget *manager = spotifygtk_shortcuts_manager_new ();
+  gtk_box_append (GTK_BOX (box), manager);
+  SpotifyGtkPlaybackBar *bar = spotifygtk_playback_bar_new ();
+  gtk_box_append (GTK_BOX (box), GTK_WIDGET (bar));
+  gtk_window_present (GTK_WINDOW (window));
+  settle ();
+  g_signal_emit_by_name (button_for (manager, "Edit"), "clicked");
+  settle ();
+  AdwDialog *dialog = adw_application_window_get_visible_dialog (ADW_APPLICATION_WINDOW (window));
+  g_assert_nonnull (dialog);
+  g_assert_cmpuint (check_scrollers (adw_dialog_get_child (dialog)), >, 0);
+  adw_dialog_force_close (dialog);
+  settle ();
+  spotifygtk_playback_bar_set_connect_enabled (bar, TRUE);
+  spotifygtk_playback_bar_open_connect_dialog (bar);
+  settle ();
+  dialog = adw_application_window_get_visible_dialog (ADW_APPLICATION_WINDOW (window));
+  g_assert_nonnull (dialog);
+  g_assert_cmpuint (check_scrollers (adw_dialog_get_child (dialog)), >, 0);
+  adw_dialog_force_close (dialog);
+  settle ();
+  gtk_window_destroy (GTK_WINDOW (window));
+  g_autoptr(SpotifyGtkNowPlayingPanel) panel = g_object_ref_sink (spotifygtk_now_playing_panel_new ());
+  g_assert_cmpuint (check_scrollers (GTK_WIDGET (panel)), >=, 4);
+}
+
 static void
 test_overhaul_settings (void)
 {
@@ -3136,7 +3208,9 @@ test_overhaul_settings (void)
   gtk_window_present (GTK_WINDOW (window));
   settle ();
   SpotifyGtkSettings *settings = spotifygtk_settings_get_default ();
+  g_assert_cmpuint (check_scrollers (page), >, 1);
   GtkWidget *quality = setting_control (page, "Streaming quality");
+  g_assert_cmpuint (check_scrollers (quality), >, 0);
   gtk_drop_down_set_selected (GTK_DROP_DOWN (quality), 0);
   g_assert_cmpuint (spotifygtk_settings_get_audio_options (settings)->quality,
                     ==, 96);
@@ -3187,6 +3261,7 @@ test_filter_manager (void)
   AdwDialog *dialog = adw_application_window_get_visible_dialog (
       ADW_APPLICATION_WINDOW (window));
   g_assert_nonnull (dialog);
+  g_assert_cmpuint (check_scrollers (adw_dialog_get_child (dialog)), >, 0);
   GtkWidget *editor = find_type (GTK_WIDGET (dialog), GTK_TYPE_TEXT_VIEW);
   g_assert_nonnull (editor);
   g_assert_true (gtk_widget_get_sensitive (editor));
@@ -3333,6 +3408,7 @@ main (int argc, char **argv)
   adw_init ();
   g_object_set (gtk_settings_get_default (), "gtk-enable-animations", FALSE, NULL);
   apply_theme (SPOTIFYGTK_THEME_DARK_PLUS);
+  g_test_add_func ("/ui/scroll/dialogs", test_dialog_scrolling);
   g_test_add_func ("/ui/overhaul/settings", test_overhaul_settings);
   g_test_add_func ("/ui/overhaul/filter-manager", test_filter_manager);
   g_test_add_func ("/ui/performance/metadata-navigation",

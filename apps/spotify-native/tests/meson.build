@@ -58,7 +58,7 @@ if get_option('tests')
     )
     test('artwork-disk-cache', test_cover_cache, timeout: 30)
     dialog_presentation_test_sources = files(
-      '../src/ui/presentation_view.c', '../src/ui/settings.c',
+      '../src/ui/presentation_view.c', '../src/ui/settings.c', '../src/ui/smooth_scroll.c',
     )
     test_artwork_viewer = executable('test-artwork-viewer',
       'test_artwork_viewer.c', dialog_presentation_test_sources,
@@ -90,7 +90,7 @@ if get_option('tests')
     )
     test('playlist-create-wizard', test_playlist_create_dialog, timeout: 10)
     test_shuffle_toggle = executable('test-shuffle-toggle',
-      'test_shuffle_toggle.c', '../src/ui/playback_bar.c',
+      'test_shuffle_toggle.c', '../src/ui/playback_bar.c', '../src/ui/smooth_scroll.c', '../src/ui/settings.c',
       include_directories: [config_inc, include_directories('../src')],
       dependencies: [gtk4_dep, adw_check, gio_dep, json_glib_dep, soup_dep, m_dep],
     )
@@ -161,7 +161,7 @@ if get_option('tests')
   if enable_gui
     test_shortcuts = executable('test-shortcuts',
       'test_shortcuts.c', '../src/ui/shortcuts.c', '../src/ui/settings.c',
-      '../src/ui/dialog_host.c', '../src/ui/presentation_view.c',
+      '../src/ui/dialog_host.c', '../src/ui/presentation_view.c', '../src/ui/smooth_scroll.c',
       include_directories: [config_inc, include_directories('../src')],
       dependencies: [gtk4_dep, adw_check, gio_dep, m_dep],
     )

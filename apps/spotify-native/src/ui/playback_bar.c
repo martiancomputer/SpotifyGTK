@@ -13,6 +13,7 @@
  * with the length of the track title.
  */
 
+#include "smooth_scroll.h"
 #include "playback_bar.h"
 #include "cover_loader.h"
 #include "context_menu.h"
@@ -601,7 +602,7 @@ on_connect_button_clicked (GtkButton *button, SpotifyGtkPlaybackBar *self)
   gtk_box_append (GTK_BOX (header), close);
   gtk_box_append (GTK_BOX (body), header);
 
-  GtkWidget *scroll = gtk_scrolled_window_new ();
+  GtkWidget *scroll = spotifygtk_smooth_scroll_new (GTK_ORIENTATION_VERTICAL);
   gtk_widget_set_vexpand (scroll, TRUE);
   gtk_scrolled_window_set_policy (GTK_SCROLLED_WINDOW (scroll),
     GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);

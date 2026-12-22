@@ -19,6 +19,18 @@
 
 G_BEGIN_DECLS
 
+/* Prefer this constructor for app-owned scrollable surfaces. */
+GtkWidget *spotifygtk_smooth_scroll_new (GtkOrientation orientation);
+
+/* External scrollbars and zoom overflow share the normal wheel behaviour. */
+void spotifygtk_smooth_scroll_bind_bar (GtkScrolledWindow *scroller, GtkScrollbar *bar);
+void spotifygtk_smooth_scroll_bind_overflow (GtkWidget *host,
+                                             GtkAdjustment *horizontal,
+                                             GtkAdjustment *vertical);
+
+/* Animate to an already calculated destination without reporting wheel intent. */
+void spotifygtk_smooth_scroll_to (GtkScrolledWindow *scroller, double destination);
+
 /*
  * Attach to `scroller`. `orientation` is the axis that actually scrolls:
  * VERTICAL for an ordinary list or grid, HORIZONTAL for a shelf.
@@ -36,15 +48,10 @@ void spotifygtk_smooth_scroll_attach (GtkScrolledWindow *scroller,
  * corrections. Direct mouse/keyboard input and unmap explicitly take over. */
 void spotifygtk_smooth_scroll_set_variable_rows (GtkScrolledWindow *scroller);
 
-/* Give an embedded horizontal shelf first refusal of wheel events inside its
- * bounds. The child is weakly held; the parent keeps scrolling elsewhere. */
-void spotifygtk_smooth_scroll_set_nested_horizontal (
-  GtkScrolledWindow *parent, GtkScrolledWindow *child);
-
-/* Return the destination of an active wheel animation.  Consumers such as a
+/* Return the destination of an active scroll animation. Consumers such as a
  * virtualised list can use this to prepare the rows the viewport is moving
  * toward instead of trying to reconstruct intent from eased adjustment
- * updates.  FALSE means GTK (touchpad, scrollbar, keyboard) owns the motion. */
+ * updates. FALSE means there is no pending animated target. */
 gboolean spotifygtk_smooth_scroll_get_target (GtkScrolledWindow *scroller,
                                               gdouble           *target);
 
@@ -52,7 +59,7 @@ gboolean spotifygtk_smooth_scroll_get_target (GtkScrolledWindow *scroller,
  * contents of a scroller. Does not otherwise move its adjustment. */
 void spotifygtk_smooth_scroll_cancel (GtkScrolledWindow *scroller);
 
-/* Observe a destination requested by wheel or touchpad input. Layout and
+/* Observe a destination requested by wheel, keyboard or touchpad input. Layout and
  * interpolation never call this observer. Owner is weakly held. */
 typedef void (*SpotifyGtkScrollIntentFunc) (GtkScrolledWindow *scroller,
                                              double destination, double delta,

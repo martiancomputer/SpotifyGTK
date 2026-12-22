@@ -5,6 +5,9 @@
 #include "smooth_scroll.h"
 #include "settings.h"
 #include <math.h>
+#ifdef GDK_WINDOWING_WAYLAND
+#include <gdk/wayland/gdkwayland.h>
+#endif
 
 #define SMOOTH_SCROLL_FRAME_US 16666.0  /* what that fraction is calibrated against */
 /* A long stall should catch up, not teleport: past this the easing saturates. */
@@ -22,16 +25,17 @@
 #define SMOOTH_SCROLL_ANCHOR_TOLERANCE 12.0
 
 typedef struct {
-  GtkScrolledWindow *scroller;      /* borrowed; owns this via set_data */
-  GWeakRef           nested_horizontal;
+  GtkWidget         *host;          /* tick owner, owns this state */
+  GtkScrolledWindow *scroller;      /* NULL for presentation overflow */
+  GWeakRef           hovered_child;
   GWeakRef           intent_owner;
   SpotifyGtkScrollIntentFunc intent_observer;
-  gboolean           nested_hover;
   GtkOrientation     orientation;
   guint              tick;
   gdouble            target;
   gdouble            last_set;      /* what we last wrote, to spot outside changes */
   gboolean           variable_rows;
+  gboolean           absolute_target; /* shelf stops and lyric centers */
   gdouble            known_page_size;
   gint64             last_frame_us; /* to ease by elapsed time, not by frame count */
   gboolean           writing_adjustment;
@@ -78,7 +82,7 @@ static void
 smooth_scroll_free (gpointer data)
 {
   SmoothScroll *ss = data;
-  g_weak_ref_clear (&ss->nested_horizontal);
+  g_weak_ref_clear (&ss->hovered_child);
   g_weak_ref_clear (&ss->intent_owner);
   if (ss->observed_adjustment) {
     if (ss->value_handler)
@@ -100,7 +104,7 @@ set_adjustment_value (SmoothScroll *ss, GtkAdjustment *adj, gdouble value)
    * wheel writes therefore generate a second value-changed every frame.
    * Match its coordinate precision before notifying the view. Other
    * scrollable widgets retain their subpixel motion. */
-  GtkWidget *child = gtk_scrolled_window_get_child (ss->scroller);
+  GtkWidget *child = ss->scroller ? gtk_scrolled_window_get_child (ss->scroller) : NULL;
   if (GTK_IS_LIST_VIEW (child) || GTK_IS_GRID_VIEW (child))
     value = round (value);
   ss->writing_adjustment = TRUE;
@@ -199,133 +203,58 @@ log_scroll_end (SmoothScroll *ss, const gchar *reason, gdouble value)
 static GtkAdjustment *
 adjustment_for (SmoothScroll *ss)
 {
+  if (!ss->scroller) return ss->observed_adjustment;
   return ss->orientation == GTK_ORIENTATION_HORIZONTAL
     ? gtk_scrolled_window_get_hadjustment (ss->scroller)
     : gtk_scrolled_window_get_vadjustment (ss->scroller);
 }
 
-/* An inline list or horizontal shelf may be inside another page scroller.
- * Only pass an outward edge event on if that ancestor can actually use it;
- * otherwise GTK's own controller starts overshoot on the exhausted scroller.
- * Repeated edge input can then leave its unclamped position at the limit and
- * make the next inward gesture appear stuck. */
-static gboolean
-ancestor_can_scroll (SmoothScroll *ss, GtkOrientation axis, gdouble delta)
-{
-  for (GtkWidget *parent = gtk_widget_get_parent (GTK_WIDGET (ss->scroller));
-       parent; parent = gtk_widget_get_parent (parent)) {
-    if (!GTK_IS_SCROLLED_WINDOW (parent))
-      continue;
-    GtkAdjustment *adj = axis == GTK_ORIENTATION_HORIZONTAL
-      ? gtk_scrolled_window_get_hadjustment (GTK_SCROLLED_WINDOW (parent))
-      : gtk_scrolled_window_get_vadjustment (GTK_SCROLLED_WINDOW (parent));
-    if (!adj)
-      continue;
-    gdouble lower = gtk_adjustment_get_lower (adj);
-    gdouble upper = MAX (lower, gtk_adjustment_get_upper (adj) -
-                               gtk_adjustment_get_page_size (adj));
-    gdouble value = gtk_adjustment_get_value (adj);
-    if ((delta < 0 && value > lower) || (delta > 0 && value < upper))
-      return TRUE;
-  }
-  return FALSE;
-}
-
-static GtkScrolledWindow *
-registered_horizontal_shelf_at_event (SmoothScroll *ss,
-                                      GtkEventControllerScroll *ctrl)
-{
-  if (ss->orientation != GTK_ORIENTATION_VERTICAL)
-    return NULL;
-  /* Search registers its shelf explicitly. Route input from the parent capture
-   * controller using the shelf's allocated rectangle, regardless of which
-   * GtkListView section-header child GTK picked as the event target. */
-  GtkScrolledWindow *nested = g_weak_ref_get (&ss->nested_horizontal);
-  if (!nested)
-    return NULL;
-  GtkAdjustment *hadj = gtk_scrolled_window_get_hadjustment (nested);
-  if (!hadj || !gtk_widget_get_mapped (GTK_WIDGET (nested)) ||
-      gtk_adjustment_get_upper (hadj) <= gtk_adjustment_get_page_size (hadj)) {
-    g_object_unref (nested);
-    return NULL;
-  }
-
-  /* Pointer enter/leave comes from GTK's actual hit testing, so it remains
-   * reliable when a section header intercepts the scroll event itself. */
-  if (ss->nested_hover)
-    return nested;
-
-  GdkEvent *event = gtk_event_controller_get_current_event (GTK_EVENT_CONTROLLER (ctrl));
-  GtkNative *native = gtk_widget_get_native (GTK_WIDGET (ss->scroller));
-  gdouble x, y, tx, ty;
-  if (!event || !native || !gdk_event_get_position (event, &x, &y)) {
-    g_object_unref (nested);
-    return NULL;
-  }
-  gtk_native_get_surface_transform (native, &tx, &ty);
-  graphene_rect_t bounds;
-  gboolean inside = gtk_widget_compute_bounds (GTK_WIDGET (nested),
-                                                GTK_WIDGET (native), &bounds) &&
-    x + tx >= bounds.origin.x && x + tx < bounds.origin.x + bounds.size.width &&
-    y + ty >= bounds.origin.y && y + ty < bounds.origin.y + bounds.size.height;
-  if (inside)
-    return nested;
-  g_object_unref (nested);
-
-  return NULL;
-}
-
 static void
-on_nested_enter (GtkEventControllerMotion *motion, gdouble x, gdouble y,
-                 gpointer user_data)
+cancel_motion (SmoothScroll *ss)
 {
-  GtkScrolledWindow *parent = user_data;
-  SmoothScroll *ss = g_object_get_data (G_OBJECT (parent),
-                                        "spotifygtk-smooth-scroll");
-  if (ss)
-    ss->nested_hover = TRUE;
-  (void) motion;
-  (void) x;
-  (void) y;
+  if (!ss || !ss->tick) return;
+  double value = gtk_adjustment_get_value (adjustment_for (ss));
+  log_scroll_end (ss, "takeover", value);
+  gtk_widget_remove_tick_callback (ss->host, ss->tick);
+  ss->tick = 0;
+  ss->target = ss->last_set = value;
 }
 
+/* Scroll events need not carry pointer coordinates. GTK already tracks the
+ * hit-tested pointer path, including transformed widgets and recycled rows.
+ * Keep one weak link per level, so crossing a shelf never scans its siblings. */
 static void
-on_nested_leave (GtkEventControllerMotion *motion, gpointer user_data)
+pointer_crossed (GtkEventControllerMotion *motion, GParamSpec *pspec, gpointer data)
 {
-  GtkScrolledWindow *parent = user_data;
-  SmoothScroll *ss = g_object_get_data (G_OBJECT (parent),
-                                        "spotifygtk-smooth-scroll");
-  if (ss)
-    ss->nested_hover = FALSE;
-  (void) motion;
+  GtkWidget *child = gtk_event_controller_get_widget (GTK_EVENT_CONTROLLER (motion));
+  if (!child) return;
+  GtkWidget *parent = gtk_widget_get_parent (child);
+  if (parent) parent = gtk_widget_get_ancestor (parent, GTK_TYPE_SCROLLED_WINDOW);
+  if (!parent || gtk_widget_get_native (parent) != gtk_widget_get_native (child)) return;
+  SmoothScroll *outer = g_object_get_data (G_OBJECT (parent), "spotifygtk-smooth-scroll");
+  if (!outer) return;
+  if (gtk_event_controller_motion_contains_pointer (motion))
+    g_weak_ref_set (&outer->hovered_child, child);
+  else {
+    g_autoptr(GtkWidget) previous = g_weak_ref_get (&outer->hovered_child);
+    if (previous == child) g_weak_ref_set (&outer->hovered_child, NULL);
+  }
+  (void) pspec; (void) data;
 }
 
-static gboolean
-event_over_nested_horizontal_shelf (SmoothScroll *ss,
-                                    GtkEventControllerScroll *ctrl)
+static GtkWidget *
+innermost_scroller (SmoothScroll *ss)
 {
-  if (ss->orientation != GTK_ORIENTATION_VERTICAL)
-    return FALSE;
-  GdkEvent *event = gtk_event_controller_get_current_event (GTK_EVENT_CONTROLLER (ctrl));
-  GtkNative *native = gtk_widget_get_native (GTK_WIDGET (ss->scroller));
-  gdouble x, y, tx, ty;
-  if (!event || !native || !gdk_event_get_position (event, &x, &y))
-    return FALSE;
-  gtk_native_get_surface_transform (native, &tx, &ty);
-
-  GtkWidget *picked = gtk_widget_pick (GTK_WIDGET (native), x + tx, y + ty,
-                                      GTK_PICK_DEFAULT);
-  for (GtkWidget *w = picked; w && w != GTK_WIDGET (ss->scroller);
-       w = gtk_widget_get_parent (w)) {
-    if (GTK_IS_SCROLLED_WINDOW (w)) {
-      GtkAdjustment *hadj = gtk_scrolled_window_get_hadjustment (
-        GTK_SCROLLED_WINDOW (w));
-      if (hadj && gtk_adjustment_get_upper (hadj) >
-                  gtk_adjustment_get_page_size (hadj))
-        return TRUE;
-    }
+  g_autoptr(GtkWidget) current = g_object_ref (ss->host);
+  while (ss) {
+    g_autoptr(GtkWidget) child = g_weak_ref_get (&ss->hovered_child);
+    if (!child || !gtk_widget_get_mapped (child) ||
+        !gtk_widget_is_ancestor (child, current)) break;
+    g_object_unref (current);
+    current = g_steal_pointer (&child);
+    ss = g_object_get_data (G_OBJECT (current), "spotifygtk-smooth-scroll");
   }
-  return FALSE;
+  return g_steal_pointer (&current);
 }
 
 static gboolean
@@ -350,7 +279,7 @@ smooth_scroll_tick (GtkWidget *widget, GdkFrameClock *clock, gpointer user_data)
    * pull the viewport back. Variable-height lists permit larger corrections;
    * their pointer/keyboard input and model navigation cancel motion explicitly.
    * Other views retain the small correction tolerance. */
-  if (!reconcile_scroll_anchor (ss, adj)) {
+  if (!ss->absolute_target && !reconcile_scroll_anchor (ss, adj)) {
     if (ss->trace)
       g_message ("scroll-profile-stop: outside-delta=%.1f upper=%.1f page=%.1f",
         value - ss->last_set, gtk_adjustment_get_upper (adj), gtk_adjustment_get_page_size (adj));
@@ -375,16 +304,8 @@ smooth_scroll_tick (GtkWidget *widget, GdkFrameClock *clock, gpointer user_data)
   if (upper < lower)
     upper = lower;
 
-  gdouble clamped = CLAMP (ss->target, lower, upper);
-  if (clamped != ss->target) {
-    /* The content moved out from under the gesture. Finish where the list can
-     * actually go and stop, rather than animating into a wall. */
-    ss->target = clamped;
-    set_adjustment_value (ss, adj, clamped);
-    log_scroll_end (ss, "bounds-changed", clamped);
-    ss->tick = 0;
-    return G_SOURCE_REMOVE;
-  }
+  /* Keep easing toward the reachable destination after a resize. */
+  ss->target = CLAMP (ss->target, lower, upper);
 
   gdouble remaining = ss->target - value;
   /* GtkAdjustment and the virtualized view can quantise/re-anchor separately.
@@ -475,93 +396,20 @@ notify_scroll_intent (SmoothScroll *ss, double destination, double delta)
     ss->intent_observer (ss->scroller, destination, delta, owner);
 }
 
-static gboolean
-on_scroll (GtkEventControllerScroll *ctrl, gdouble dx, gdouble dy, gpointer user_data)
+static void
+animate_to (SmoothScroll *ss, double destination, gboolean absolute)
 {
-  SmoothScroll *ss = user_data;
-
-  GtkScrolledWindow *nested = registered_horizontal_shelf_at_event (ss, ctrl);
-  gboolean nested_at_edge = nested != NULL;
-  if (nested) {
-    SmoothScroll *child = g_object_get_data (G_OBJECT (nested),
-                                             "spotifygtk-smooth-scroll");
-    gboolean handled = child && on_scroll (ctrl, dx, dy, child);
-    g_object_unref (nested);
-    if (handled)
-      return GDK_EVENT_STOP;
-    /* The shelf reached an edge; the parent can take this gesture. */
-  }
-
-  /* Capture runs from the parent toward the leaf. Give an embedded album
-   * shelf first refusal before the page's wheel animation claims the event. */
-  if (!nested_at_edge && event_over_nested_horizontal_shelf (ss, ctrl))
-    return GDK_EVENT_PROPAGATE;
-
   GtkAdjustment *adj = adjustment_for (ss);
-  gdouble delta = ss->orientation == GTK_ORIENTATION_HORIZONTAL && dx != 0.0
-    ? dx : dy;
-  if (!adj || delta == 0.0)
-    return GDK_EVENT_PROPAGATE;
-
-  gdouble lower = gtk_adjustment_get_lower (adj);
-  gdouble upper = MAX (lower, gtk_adjustment_get_upper (adj) -
-                             gtk_adjustment_get_page_size (adj));
-  gdouble value = gtk_adjustment_get_value (adj);
-
-#if GTK_CHECK_VERSION (4, 8, 0)
-  /* GTK owns touchpad gestures, including their overshoot/end sequence. If
-   * we stop only the edge event, GTK can be left with a live kinetic gesture
-   * that pins the adjustment even when the user drags the scrollbar back. */
-  if (gtk_event_controller_scroll_get_unit (ctrl) != GDK_SCROLL_UNIT_WHEEL) {
-    if (ss->tick != 0) {
-      log_scroll_end (ss, "touchpad-takeover", value);
-      gtk_widget_remove_tick_callback (GTK_WIDGET (ss->scroller), ss->tick);
-      ss->tick = 0;
-    }
-    if (ss->orientation == GTK_ORIENTATION_HORIZONTAL) {
-      gdouble motion = fabs (dx) > fabs (dy) ? dx : dy;
-      if ((motion < 0 && value > lower) || (motion > 0 && value < upper)) {
-        set_adjustment_value (ss, adj, CLAMP (value + motion, lower, upper));
-        return GDK_EVENT_STOP;
-      }
-    }
-    /* GtkScrolledWindow scales surface deltas by 2.5 before applying them.
-     * Observe that destination without taking over its kinetic scrolling. */
-    if (ss->orientation == GTK_ORIENTATION_VERTICAL)
-      notify_scroll_intent (ss, CLAMP (value + delta * 2.5, lower, upper), delta);
-    return GDK_EVENT_PROPAGATE;
+  double value = gtk_adjustment_get_value (adj);
+  double lower = gtk_adjustment_get_lower (adj);
+  double upper = MAX (lower, gtk_adjustment_get_upper (adj) - gtk_adjustment_get_page_size (adj));
+  ss->absolute_target = absolute;
+  ss->target = CLAMP (destination, lower, upper);
+  ss->last_set = value;
+  if (ss->target == value) {
+    cancel_motion (ss);
+    return;
   }
-#else
-  (void) ctrl;
-#endif
-
-  if ((delta < 0 && value <= lower) || (delta > 0 && value >= upper)) {
-    if (ss->tick) {
-      log_scroll_end (ss, "edge", value);
-      gtk_widget_remove_tick_callback (GTK_WIDGET (ss->scroller), ss->tick);
-      ss->tick = 0;
-      ss->target = ss->last_set = value;
-    }
-    notify_scroll_intent (ss, value, delta);
-    /* A wheel over a horizontal shelf can continue vertically on its parent.
-     * A terminal page edge, however, should not enter GTK overshoot at all. */
-    GtkOrientation parent_axis = ss->orientation == GTK_ORIENTATION_HORIZONTAL &&
-                                 dy != 0.0 ? GTK_ORIENTATION_VERTICAL :
-                                             ss->orientation;
-    return ancestor_can_scroll (ss, parent_axis, delta)
-      ? GDK_EVENT_PROPAGATE : GDK_EVENT_STOP;
-  }
-
-  /* A wheel only ever reports dy, so a horizontal target has to take it from
-   * there; dx is preferred when present (tilt wheels, horizontal gestures). */
-  /* Accumulate onto an in-flight target so a flick of several notches travels
-   * the whole distance instead of each notch cancelling the last. */
-  if (ss->variable_rows && ss->tick)
-    /* Allocation can correct the anchor between the last frame and this new
-     * input event. Reconcile before last_set is replaced below. */
-    reconcile_scroll_anchor (ss, adj);
-  gdouble base = (ss->tick != 0) ? ss->target : value;
-
   if (ss->trace && ss->tick == 0) {
     ss->gesture++;
     ss->events = 0;
@@ -582,19 +430,164 @@ on_scroll (GtkEventControllerScroll *ctrl, gdouble dx, gdouble dy, gpointer user
   if (ss->tick == 0) {
     ss->progress_value = value;
     ss->stalled_frames = 0;
+    ss->last_frame_us = 0;
+    ss->tick = gtk_widget_add_tick_callback (ss->host, smooth_scroll_tick, ss, NULL);
+  }
+}
+
+void
+spotifygtk_smooth_scroll_to (GtkScrolledWindow *scroller, double destination)
+{
+  SmoothScroll *ss = g_object_get_data (G_OBJECT (scroller), "spotifygtk-smooth-scroll");
+  g_return_if_fail (ss != NULL);
+  animate_to (ss, destination, TRUE);
+}
+
+static gboolean
+scroll_axis (SmoothScroll *ss, double delta, gboolean wheel)
+{
+  if (!delta) return FALSE;
+  GtkAdjustment *adj = adjustment_for (ss);
+  double lower = gtk_adjustment_get_lower (adj);
+  double upper = MAX (lower, gtk_adjustment_get_upper (adj) - gtk_adjustment_get_page_size (adj));
+  double value = gtk_adjustment_get_value (adj);
+  if (!wheel) cancel_motion (ss);
+  if ((delta < 0 && value <= lower) || (delta > 0 && value >= upper)) {
+    cancel_motion (ss);
+    notify_scroll_intent (ss, value, delta);
+    return FALSE;
+  }
+  if (!wheel) {
+    /* Ordinary surface input belongs to GTK, including its kinetic tail.
+     * A transformed overflow view has no native scroll handler of its own. */
+    if (!ss->scroller) {
+      set_adjustment_value (ss, adj, CLAMP (value + delta, lower, upper));
+      return TRUE;
+    }
+    notify_scroll_intent (ss, CLAMP (value + delta * 2.5, lower, upper), delta);
+    return FALSE;
+  }
+  if (ss->variable_rows && ss->tick)
+    reconcile_scroll_anchor (ss, adj);
+  double step;
+  scroll_character (&step, NULL);
+  double base = ss->tick ? ss->target : value;
+  animate_to (ss, base + delta * step, FALSE);
+  notify_scroll_intent (ss, ss->target, delta);
+  return TRUE;
+}
+
+/* Preserve fractional wheel detents. DISCRETE would also convert touchpad
+ * surface motion into wheel clicks before the unit check can run. */
+static gboolean
+wheel_input (GtkEventControllerScroll *ctrl, double *dx, double *dy)
+{
+#if GTK_CHECK_VERSION (4, 8, 0)
+  if (gtk_event_controller_scroll_get_unit (ctrl) == GDK_SCROLL_UNIT_SURFACE) {
+#ifdef GDK_WINDOWING_WAYLAND
+    /* Only Wayland identifies legacy wheel surface events separately.
+     * On Windows precision touchpads may report the core mouse device. */
+    GdkDevice *device = gtk_event_controller_get_current_event_device (GTK_EVENT_CONTROLLER (ctrl));
+    if (device && GDK_IS_WAYLAND_DISPLAY (gdk_device_get_display (device)) &&
+        gdk_device_get_source (device) == GDK_SOURCE_MOUSE) {
+      *dx /= 10.0;
+      *dy /= 10.0;
+      return TRUE;
+    }
+#endif
+    return FALSE;
+  }
+#endif
+  (void) ctrl; (void) dx; (void) dy;
+  return TRUE;
+}
+
+#define PAN_X "spotifygtk-smooth-overflow-x"
+#define PAN_Y "spotifygtk-smooth-overflow-y"
+
+static gboolean
+on_scroll (GtkEventControllerScroll *ctrl, double dx, double dy, gpointer data)
+{
+  SmoothScroll *ss = data;
+  gboolean wheel = wheel_input (ctrl, &dx, &dy);
+  g_autoptr(GtkWidget) nested = innermost_scroller (ss);
+  if (!wheel && nested != ss->host) {
+    cancel_motion (ss);
+    return GDK_EVENT_PROPAGATE;
   }
 
-  gdouble step = 118.0;
-  scroll_character (&step, NULL);
-  ss->target   = CLAMP (base + delta * step, lower, upper);
-  ss->last_set = value;
-  notify_scroll_intent (ss, ss->target, delta);
-  if (ss->tick == 0) {
-    ss->last_frame_us = 0;   /* first frame of a new flick eases by one frame */
-    ss->tick = gtk_widget_add_tick_callback (GTK_WIDGET (ss->scroller),
-                                             smooth_scroll_tick, ss, NULL);
+  /* Capture runs outermost first. A wheel can exhaust multiple embedded
+   * views, but exactly one adjustment should move per event. */
+  for (GtkWidget *w = nested; w;
+       w = gtk_widget_get_parent (w)) {
+    SmoothScroll *axis = g_object_get_data (G_OBJECT (w), "spotifygtk-smooth-scroll");
+    if (axis) {
+      double delta = axis->orientation == GTK_ORIENTATION_HORIZONTAL
+        ? (dx != 0 || !wheel ? dx : dy) : dy;
+      if (scroll_axis (axis, delta, wheel)) return GDK_EVENT_STOP;
+    }
+    if (w == ss->host) break;
+  }
+  if (!wheel) return GDK_EVENT_PROPAGATE;
+
+  /* The zoom wrapper is not itself a GtkScrolledWindow. Give real
+   * overflow at the page boundary a chance before suppressing overshoot. */
+  for (GtkWidget *w = gtk_widget_get_parent (ss->host);
+       w && !GTK_IS_NATIVE (w); w = gtk_widget_get_parent (w)) {
+    SmoothScroll *vertical = g_object_get_data (G_OBJECT (w), PAN_Y);
+    SmoothScroll *horizontal = g_object_get_data (G_OBJECT (w), PAN_X);
+    if ((vertical && scroll_axis (vertical, dy, TRUE)) ||
+        (horizontal && scroll_axis (horizontal, dx, TRUE)))
+      return GDK_EVENT_STOP;
   }
   return GDK_EVENT_STOP;
+}
+
+/* Keep GTK's step/page distances and focus semantics, and use the same
+ * interpolation and intent notification as the wheel. */
+static gboolean
+scroll_child (GtkScrolledWindow *scroller, GtkScrollType type,
+              gboolean horizontal, SmoothScroll *ss)
+{
+  GtkAdjustment *adj = adjustment_for (ss);
+  double current = gtk_adjustment_get_value (adj);
+  double destination = ss->tick ? ss->target : current;
+  switch (type) {
+    case GTK_SCROLL_STEP_UP: case GTK_SCROLL_STEP_DOWN:
+    case GTK_SCROLL_PAGE_UP: case GTK_SCROLL_PAGE_DOWN: horizontal = FALSE; break;
+    case GTK_SCROLL_STEP_LEFT: case GTK_SCROLL_STEP_RIGHT:
+    case GTK_SCROLL_PAGE_LEFT: case GTK_SCROLL_PAGE_RIGHT: horizontal = TRUE; break;
+    default: break;
+  }
+  if (horizontal != (ss->orientation == GTK_ORIENTATION_HORIZONTAL))
+    return FALSE;
+  switch (type) {
+    case GTK_SCROLL_STEP_UP: case GTK_SCROLL_STEP_LEFT:
+    case GTK_SCROLL_STEP_BACKWARD: destination -= gtk_adjustment_get_step_increment (adj); break;
+    case GTK_SCROLL_STEP_DOWN: case GTK_SCROLL_STEP_RIGHT:
+    case GTK_SCROLL_STEP_FORWARD: destination += gtk_adjustment_get_step_increment (adj); break;
+    case GTK_SCROLL_PAGE_UP: case GTK_SCROLL_PAGE_LEFT:
+    case GTK_SCROLL_PAGE_BACKWARD: destination -= gtk_adjustment_get_page_increment (adj); break;
+    case GTK_SCROLL_PAGE_DOWN: case GTK_SCROLL_PAGE_RIGHT:
+    case GTK_SCROLL_PAGE_FORWARD: destination += gtk_adjustment_get_page_increment (adj); break;
+    case GTK_SCROLL_START: destination = gtk_adjustment_get_lower (adj); break;
+    case GTK_SCROLL_END: destination = gtk_adjustment_get_upper (adj); break;
+    default: return FALSE;
+  }
+  animate_to (ss, destination, FALSE);
+  notify_scroll_intent (ss, ss->target, ss->target - current);
+  (void) scroller;
+  return TRUE;
+}
+
+static void bind_takeover (GtkWidget *widget, GtkWidget *host);
+
+GtkWidget *
+spotifygtk_smooth_scroll_new (GtkOrientation orientation)
+{
+  GtkWidget *widget = gtk_scrolled_window_new ();
+  spotifygtk_smooth_scroll_attach (GTK_SCROLLED_WINDOW (widget), orientation);
+  return widget;
 }
 
 void
@@ -608,10 +601,11 @@ spotifygtk_smooth_scroll_attach (GtkScrolledWindow *scroller,
     return;
 
   SmoothScroll *ss = g_new0 (SmoothScroll, 1);
+  ss->host        = GTK_WIDGET (scroller);
   ss->scroller    = scroller;
   ss->orientation = orientation;
   ss->trace       = g_getenv ("SPOTIFY_SCROLL_STATS") != NULL;
-  g_weak_ref_init (&ss->nested_horizontal, NULL);
+  g_weak_ref_init (&ss->hovered_child, NULL);
   g_weak_ref_init (&ss->intent_owner, NULL);
 
   /* Tied to the widget's lifetime: the tick callback is removed with the
@@ -631,15 +625,14 @@ spotifygtk_smooth_scroll_attach (GtkScrolledWindow *scroller,
       G_CALLBACK (on_adjustment_geometry), ss);
   }
 
-  /* BOTH_AXES so a horizontal target still sees the vertical wheel.
-   * DISCRETE asks GTK to normalise physical wheel detents for this controller
-   * while continuous touchpad events pass through to GtkScrolledWindow.  On
-   * high-resolution libinput wheels, BOTH_AXES alone can expose the event as a
-   * surface delta; the unit guard above then correctly leaves it to GTK, but
-   * the visible result is the old stepped scrolling instead of this easing. */
+  GtkEventController *motion = gtk_event_controller_motion_new ();
+  gtk_event_controller_set_propagation_phase (motion, GTK_PHASE_CAPTURE);
+  g_signal_connect (motion, "notify::contains-pointer", G_CALLBACK (pointer_crossed), NULL);
+  gtk_widget_add_controller (ss->host, motion);
+  bind_takeover (ss->host, ss->host);
+  g_signal_connect (scroller, "scroll-child", G_CALLBACK (scroll_child), ss);
   GtkEventController *wheel =
-    gtk_event_controller_scroll_new (GTK_EVENT_CONTROLLER_SCROLL_BOTH_AXES |
-                                     GTK_EVENT_CONTROLLER_SCROLL_DISCRETE);
+    gtk_event_controller_scroll_new (GTK_EVENT_CONTROLLER_SCROLL_BOTH_AXES);
 
   /*
    * CAPTURE, so this runs *before* GtkScrolledWindow's own scroll handling
@@ -655,11 +648,21 @@ spotifygtk_smooth_scroll_attach (GtkScrolledWindow *scroller,
   gtk_widget_add_controller (GTK_WIDGET (scroller), wheel);
 }
 
-static gboolean
-variable_rows_direct_input (GtkEventControllerLegacy *controller, GdkEvent *event,
-                             gpointer user_data)
+static void
+cancel_host (GtkWidget *host)
 {
-  SmoothScroll *ss = user_data;
+  if (GTK_IS_SCROLLED_WINDOW (host))
+    spotifygtk_smooth_scroll_cancel (GTK_SCROLLED_WINDOW (host));
+  else {
+    cancel_motion (g_object_get_data (G_OBJECT (host), PAN_X));
+    cancel_motion (g_object_get_data (G_OBJECT (host), PAN_Y));
+  }
+}
+
+static gboolean
+direct_input (GtkEventControllerLegacy *controller, GdkEvent *event,
+              GtkWidget *host)
+{
   (void) controller;
   GdkEventType type = gdk_event_get_event_type (event);
   gboolean takeover = type == GDK_BUTTON_PRESS || type == GDK_TOUCH_BEGIN;
@@ -673,16 +676,99 @@ variable_rows_direct_input (GtkEventControllerLegacy *controller, GdkEvent *even
       key == GDK_KEY_KP_Page_Up || key == GDK_KEY_KP_Page_Down ||
       key == GDK_KEY_KP_Home || key == GDK_KEY_KP_End;
   }
-  if (takeover)
-    spotifygtk_smooth_scroll_cancel (ss->scroller);
+  if (takeover) cancel_host (host);
   return GDK_EVENT_PROPAGATE;
 }
 
 static void
-variable_rows_unmap (GtkWidget *widget, gpointer unused)
+on_unmap (GtkWidget *widget, gpointer unused)
 {
-  spotifygtk_smooth_scroll_cancel (GTK_SCROLLED_WINDOW (widget));
+  cancel_host (widget);
   (void) unused;
+}
+
+static void
+bind_takeover (GtkWidget *widget, GtkWidget *host)
+{
+  GtkEventController *input = gtk_event_controller_legacy_new ();
+  gtk_event_controller_set_propagation_phase (input, GTK_PHASE_CAPTURE);
+  g_signal_connect_object (input, "event", G_CALLBACK (direct_input), host, 0);
+  gtk_widget_add_controller (widget, input);
+  if (widget == host)
+    g_signal_connect (widget, "unmap", G_CALLBACK (on_unmap), NULL);
+}
+
+static gboolean
+bar_scroll (GtkEventControllerScroll *ctrl, double dx, double dy, GtkWidget *host)
+{
+  if (GTK_IS_SCROLLED_WINDOW (host)) {
+    SmoothScroll *ss = g_object_get_data (G_OBJECT (host), "spotifygtk-smooth-scroll");
+    return on_scroll (ctrl, dx, dy, ss);
+  }
+  GtkWidget *bar = gtk_event_controller_get_widget (GTK_EVENT_CONTROLLER (ctrl));
+  gboolean x = gtk_orientable_get_orientation (GTK_ORIENTABLE (bar)) == GTK_ORIENTATION_HORIZONTAL;
+  SmoothScroll *axis = g_object_get_data (G_OBJECT (host), x ? PAN_X : PAN_Y);
+  gboolean wheel = wheel_input (ctrl, &dx, &dy);
+  scroll_axis (axis, x && (dx || !wheel) ? dx : dy, wheel);
+  return GDK_EVENT_STOP;
+}
+
+static void
+bind_bar (GtkWidget *host, GtkScrollbar *bar)
+{
+  if (g_object_get_data (G_OBJECT (bar), "spotifygtk-scroll-bar-bound")) return;
+  g_object_set_data (G_OBJECT (bar), "spotifygtk-scroll-bar-bound", GINT_TO_POINTER (1));
+  GtkEventController *wheel = gtk_event_controller_scroll_new (GTK_EVENT_CONTROLLER_SCROLL_BOTH_AXES);
+  gtk_event_controller_set_propagation_phase (wheel, GTK_PHASE_CAPTURE);
+  g_signal_connect_object (wheel, "scroll", G_CALLBACK (bar_scroll), host, 0);
+  gtk_widget_add_controller (GTK_WIDGET (bar), wheel);
+  if (GTK_IS_SCROLLED_WINDOW (host))
+    bind_takeover (GTK_WIDGET (bar), host);
+}
+
+void
+spotifygtk_smooth_scroll_bind_bar (GtkScrolledWindow *scroller, GtkScrollbar *bar)
+{
+  g_return_if_fail (GTK_IS_SCROLLED_WINDOW (scroller) && GTK_IS_SCROLLBAR (bar));
+  g_return_if_fail (g_object_get_data (G_OBJECT (scroller), "spotifygtk-smooth-scroll"));
+  bind_bar (GTK_WIDGET (scroller), bar);
+}
+
+static gboolean
+overflow_scroll (GtkEventControllerScroll *ctrl, double dx, double dy, GtkWidget *host)
+{
+  gboolean wheel = wheel_input (ctrl, &dx, &dy);
+  gboolean x = scroll_axis (g_object_get_data (G_OBJECT (host), PAN_X), dx, wheel);
+  gboolean y = scroll_axis (g_object_get_data (G_OBJECT (host), PAN_Y), dy, wheel);
+  return x || y;
+}
+
+void
+spotifygtk_smooth_scroll_bind_overflow (GtkWidget *host, GtkAdjustment *horizontal,
+                                       GtkAdjustment *vertical)
+{
+  if (g_object_get_data (G_OBJECT (host), PAN_X)) return;
+  for (int i = 0; i < 2; i++) {
+    SmoothScroll *ss = g_new0 (SmoothScroll, 1);
+    ss->host = host;
+    ss->orientation = i ? GTK_ORIENTATION_VERTICAL : GTK_ORIENTATION_HORIZONTAL;
+    ss->observed_adjustment = g_object_ref (i ? vertical : horizontal);
+    g_weak_ref_init (&ss->hovered_child, NULL);
+    g_weak_ref_init (&ss->intent_owner, NULL);
+    g_object_set_data_full (G_OBJECT (host), i ? PAN_Y : PAN_X, ss, smooth_scroll_free);
+  }
+  /* GtkRange consumes wheel events before they bubble to the overlay. */
+  for (GtkWidget *child = gtk_widget_get_first_child (host); child;
+       child = gtk_widget_get_next_sibling (child)) {
+    if (!GTK_IS_SCROLLBAR (child)) continue;
+    GtkAdjustment *adj = gtk_scrollbar_get_adjustment (GTK_SCROLLBAR (child));
+    if (adj == horizontal || adj == vertical) bind_bar (host, GTK_SCROLLBAR (child));
+  }
+  bind_takeover (host, host);
+  GtkEventController *wheel = gtk_event_controller_scroll_new (GTK_EVENT_CONTROLLER_SCROLL_BOTH_AXES);
+  gtk_event_controller_set_propagation_phase (wheel, GTK_PHASE_BUBBLE);
+  g_signal_connect (wheel, "scroll", G_CALLBACK (overflow_scroll), host);
+  gtk_widget_add_controller (host, wheel);
 }
 
 void
@@ -695,32 +781,6 @@ spotifygtk_smooth_scroll_set_variable_rows (GtkScrolledWindow *scroller)
   ss->variable_rows = TRUE;
   GtkAdjustment *adj = adjustment_for (ss);
   ss->known_page_size = adj ? gtk_adjustment_get_page_size (adj) : 0;
-  GtkEventController *input = gtk_event_controller_legacy_new ();
-  gtk_event_controller_set_propagation_phase (input, GTK_PHASE_CAPTURE);
-  g_signal_connect (input, "event", G_CALLBACK (variable_rows_direct_input), ss);
-  gtk_widget_add_controller (GTK_WIDGET (scroller), input);
-  g_signal_connect (scroller, "unmap", G_CALLBACK (variable_rows_unmap), NULL);
-}
-
-void
-spotifygtk_smooth_scroll_set_nested_horizontal (GtkScrolledWindow *parent,
-                                                GtkScrolledWindow *child)
-{
-  g_return_if_fail (GTK_IS_SCROLLED_WINDOW (parent));
-  g_return_if_fail (GTK_IS_SCROLLED_WINDOW (child));
-  SmoothScroll *ss = g_object_get_data (G_OBJECT (parent),
-                                        "spotifygtk-smooth-scroll");
-  g_return_if_fail (ss != NULL);
-  g_weak_ref_set (&ss->nested_horizontal, child);
-  ss->nested_hover = FALSE;
-
-  GtkEventController *motion = gtk_event_controller_motion_new ();
-  gtk_event_controller_set_propagation_phase (motion, GTK_PHASE_CAPTURE);
-  g_signal_connect_object (motion, "enter", G_CALLBACK (on_nested_enter),
-                           parent, 0);
-  g_signal_connect_object (motion, "leave", G_CALLBACK (on_nested_leave),
-                           parent, 0);
-  gtk_widget_add_controller (GTK_WIDGET (child), motion);
 }
 
 gboolean
@@ -745,14 +805,7 @@ spotifygtk_smooth_scroll_cancel (GtkScrolledWindow *scroller)
   g_return_if_fail (GTK_IS_SCROLLED_WINDOW (scroller));
   SmoothScroll *ss = g_object_get_data (G_OBJECT (scroller),
                                         "spotifygtk-smooth-scroll");
-  if (!ss || !ss->tick)
-    return;
-  GtkAdjustment *adj = adjustment_for (ss);
-  gdouble value = adj ? gtk_adjustment_get_value (adj) : 0.0;
-  log_scroll_end (ss, "navigation", value);
-  gtk_widget_remove_tick_callback (GTK_WIDGET (scroller), ss->tick);
-  ss->tick = 0;
-  ss->target = ss->last_set = value;
+  cancel_motion (ss);
 }
 
 

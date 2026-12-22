@@ -1,3 +1,4 @@
+#include "smooth_scroll.h"
 #include "shortcuts.h"
 #include "dialog_host.h"
 #include <string.h>
@@ -301,8 +302,11 @@ search_changed (GtkEditable *search, GtkListBox *list)
     g_strdup (gtk_editable_get_text (search)), g_free);
   gtk_list_box_invalidate_filter (list);
   GtkWidget *scroll = gtk_widget_get_ancestor (GTK_WIDGET (list), GTK_TYPE_SCROLLED_WINDOW);
-  if (scroll) gtk_adjustment_set_value (
-    gtk_scrolled_window_get_vadjustment (GTK_SCROLLED_WINDOW (scroll)), 0);
+  if (scroll) {
+    spotifygtk_smooth_scroll_cancel (GTK_SCROLLED_WINDOW (scroll));
+    gtk_adjustment_set_value (
+      gtk_scrolled_window_get_vadjustment (GTK_SCROLLED_WINDOW (scroll)), 0);
+  }
 }
 
 static GtkWidget *
@@ -432,7 +436,7 @@ edit_clicked (GtkButton *button, gpointer unused)
   gtk_accessible_update_property (GTK_ACCESSIBLE (search),
     GTK_ACCESSIBLE_PROPERTY_LABEL, "Search keyboard shortcuts", -1);
   gtk_box_append (GTK_BOX (body), search);
-  GtkWidget *scroll = gtk_scrolled_window_new ();
+  GtkWidget *scroll = spotifygtk_smooth_scroll_new (GTK_ORIENTATION_VERTICAL);
   gtk_widget_set_vexpand (scroll, TRUE);
   gtk_scrolled_window_set_policy (GTK_SCROLLED_WINDOW (scroll),
                                   GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);

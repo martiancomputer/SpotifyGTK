@@ -4022,7 +4022,7 @@ on_list_add_to_playlist (SpotifyGtkTrackList *list, SpotifyNativeTrack *track,
   gtk_list_view_set_single_click_activate (pick->view, TRUE);
   g_signal_connect (pick->view, "activate", G_CALLBACK (pick_activate), pick);
 
-  GtkWidget *scroller = gtk_scrolled_window_new ();
+  GtkWidget *scroller = spotifygtk_smooth_scroll_new (GTK_ORIENTATION_VERTICAL);
   gtk_widget_add_css_class (scroller, "glass-scroller");
   gtk_scrolled_window_set_policy (GTK_SCROLLED_WINDOW (scroller), GTK_POLICY_NEVER, GTK_POLICY_EXTERNAL);
   gtk_scrolled_window_set_min_content_height (GTK_SCROLLED_WINDOW (scroller), PICKER_LIST_HEIGHT);
@@ -4030,7 +4030,6 @@ on_list_add_to_playlist (SpotifyGtkTrackList *list, SpotifyNativeTrack *track,
   pick->adjustment = g_object_ref (gtk_scrolled_window_get_vadjustment (pick->scroller));
   g_signal_connect (pick->adjustment, "value-changed", G_CALLBACK (pick_schedule_artwork), pick);
   g_signal_connect (pick->adjustment, "changed", G_CALLBACK (pick_schedule_artwork), pick);
-  spotifygtk_smooth_scroll_attach (pick->scroller, GTK_ORIENTATION_VERTICAL);
   gtk_scrolled_window_set_child (pick->scroller, GTK_WIDGET (pick->view));
   /* The glass helper replays rows above the viewport. Clip the viewport's
    * picking bounds separately so those rows cannot take clicks on Search. */
@@ -4040,6 +4039,7 @@ on_list_add_to_playlist (SpotifyGtkTrackList *list, SpotifyNativeTrack *track,
   gtk_box_append (GTK_BOX (destinations), viewport);
 
   GtkWidget *scrollbar = gtk_scrollbar_new (GTK_ORIENTATION_VERTICAL, pick->adjustment);
+  spotifygtk_smooth_scroll_bind_bar (pick->scroller, GTK_SCROLLBAR (scrollbar));
   gtk_widget_add_css_class (scrollbar, "search-page-scrollbar");
   gtk_widget_set_valign (scrollbar, GTK_ALIGN_END);
   gtk_widget_set_margin_end (scrollbar, PICKER_SCROLLBAR_INSET);

@@ -8,6 +8,7 @@
  * work.
  */
 
+#include "ui/smooth_scroll.h"
 #include "config.h"
 #include "player_service.h"
 #include "log_file.h"
@@ -1099,7 +1100,7 @@ build_search_page (GuiRuntime *runtime)
   runtime->search_results = gtk_list_box_new ();
   gtk_list_box_set_selection_mode (GTK_LIST_BOX (runtime->search_results), GTK_SELECTION_SINGLE);
   gtk_widget_add_css_class (runtime->search_results, "boxed-list");
-  GtkWidget *scroll = gtk_scrolled_window_new ();
+  GtkWidget *scroll = spotifygtk_smooth_scroll_new (GTK_ORIENTATION_VERTICAL);
   gtk_scrolled_window_set_child (GTK_SCROLLED_WINDOW (scroll), runtime->search_results);
   gtk_widget_set_vexpand (scroll, TRUE);
   gtk_box_append (GTK_BOX (page), scroll);

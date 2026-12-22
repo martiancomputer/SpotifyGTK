@@ -8,11 +8,13 @@ spotify_connect_sources = files(
   'ui/window.c',
   'ui/now_playing.c',
   'ui/search_page.c',
+  '../../spotify-native/src/ui/smooth_scroll.c',
+  '../../spotify-native/src/ui/settings.c',
 )
 
 executable('spotify-connect',
   spotify_connect_sources,
-  include_directories: [config_inc, include_directories('.')],
+  include_directories: [config_inc, include_directories('.'), include_directories('../../spotify-native/src')],
   dependencies: all_deps,
   install: true,
 )

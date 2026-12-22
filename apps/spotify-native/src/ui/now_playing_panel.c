@@ -333,17 +333,26 @@ marquee_tick (GtkWidget *widget, GdkFrameClock *clock, gpointer user_data)
   return G_SOURCE_CONTINUE;
 }
 
+/* A deliberate pan takes ownership until the title changes or remaps. */
+static void
+marquee_manual_scroll (GtkScrolledWindow *scroller, double destination,
+                       double delta, gpointer owner)
+{
+  Marquee *m = g_object_get_data (owner, "marquee");
+  if (m && m->tick_id)
+    on_marquee_unmapped (m->label, m);
+  (void) scroller; (void) destination; (void) delta;
+}
+
 /* A single-line label in a clipping, self-scrolling container. The label is
  * returned via *out_label so the caller can set its text; the marquee state is
  * stashed on it as "marquee" so a track change can restart the scroll. */
 static GtkWidget *
 build_marquee (GtkLabel **out_label, const gchar *css)
 {
-  GtkWidget *scroller = gtk_scrolled_window_new ();
+  GtkWidget *scroller = spotifygtk_smooth_scroll_new (GTK_ORIENTATION_HORIZONTAL);
   gtk_scrolled_window_set_policy (GTK_SCROLLED_WINDOW (scroller),
                                   GTK_POLICY_EXTERNAL, GTK_POLICY_NEVER);
-  spotifygtk_smooth_scroll_attach (GTK_SCROLLED_WINDOW (scroller),
-                                   GTK_ORIENTATION_VERTICAL);
   gtk_scrolled_window_set_propagate_natural_width (GTK_SCROLLED_WINDOW (scroller), FALSE);
   gtk_scrolled_window_set_min_content_width (GTK_SCROLLED_WINDOW (scroller), 0);
   gtk_widget_set_hexpand (scroller, TRUE);
@@ -358,6 +367,7 @@ build_marquee (GtkLabel **out_label, const gchar *css)
   m->scroller = GTK_SCROLLED_WINDOW (scroller);
   m->label = label;
   g_object_set_data (G_OBJECT (label), "marquee", m);
+  spotifygtk_smooth_scroll_set_intent_observer (m->scroller, marquee_manual_scroll, G_OBJECT (label));
   g_signal_connect (label, "map", G_CALLBACK (on_marquee_mapped), m);
   g_signal_connect (label, "unmap", G_CALLBACK (on_marquee_unmapped), m);
   g_signal_connect (label, "notify::label",
@@ -375,6 +385,7 @@ marquee_reset (GtkLabel *label)
 {
   Marquee *m = g_object_get_data (G_OBJECT (label), "marquee");
   if (m) {
+    spotifygtk_smooth_scroll_cancel (m->scroller);
     m->start_us = 0;
     marquee_start (m);
   }
@@ -586,12 +597,10 @@ spotifygtk_now_playing_panel_init (SpotifyGtkNowPlayingPanel *self)
   gtk_widget_set_visible (GTK_WIDGET (self->queue_heading), FALSE);
   gtk_box_append (GTK_BOX (queue_box), GTK_WIDGET (self->queue_heading));
 
-  GtkWidget *queue_scroller = gtk_scrolled_window_new ();
+  GtkWidget *queue_scroller = spotifygtk_smooth_scroll_new (GTK_ORIENTATION_VERTICAL);
   gtk_widget_set_vexpand (queue_scroller, TRUE);
   gtk_scrolled_window_set_policy (GTK_SCROLLED_WINDOW (queue_scroller),
                                   GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
-  spotifygtk_smooth_scroll_attach (GTK_SCROLLED_WINDOW (queue_scroller),
-                                   GTK_ORIENTATION_VERTICAL);
   gtk_scrolled_window_set_overlay_scrolling (GTK_SCROLLED_WINDOW (queue_scroller), FALSE);
 
   self->queue_list = GTK_LIST_BOX (gtk_list_box_new ());
@@ -640,7 +649,7 @@ spotifygtk_now_playing_panel_init (SpotifyGtkNowPlayingPanel *self)
    * defeats that boundary: GtkScrolledWindow then exposes the wrapped lines'
    * full minimum height. AUTOMATIC keeps the minimum fixed and scrolls only
    * when the available lyric space is truly too short. */
-  self->lyrics_timed_scroller = gtk_scrolled_window_new ();
+  self->lyrics_timed_scroller = spotifygtk_smooth_scroll_new (GTK_ORIENTATION_VERTICAL);
   gtk_widget_set_vexpand (self->lyrics_timed_scroller, TRUE);
   gtk_widget_set_hexpand (self->lyrics_timed_scroller, TRUE);
   gtk_scrolled_window_set_min_content_width (
@@ -669,7 +678,7 @@ spotifygtk_now_playing_panel_init (SpotifyGtkNowPlayingPanel *self)
   gtk_text_view_set_wrap_mode (self->lyrics_plain, GTK_WRAP_WORD_CHAR);
   gtk_text_view_set_left_margin (self->lyrics_plain, 6);
   gtk_text_view_set_right_margin (self->lyrics_plain, 6);
-  self->lyrics_plain_scroller = gtk_scrolled_window_new ();
+  self->lyrics_plain_scroller = spotifygtk_smooth_scroll_new (GTK_ORIENTATION_VERTICAL);
   gtk_widget_set_vexpand (self->lyrics_plain_scroller, TRUE);
   gtk_scrolled_window_set_min_content_width (
     GTK_SCROLLED_WINDOW (self->lyrics_plain_scroller), 0);
@@ -682,9 +691,6 @@ spotifygtk_now_playing_panel_init (SpotifyGtkNowPlayingPanel *self)
   gtk_scrolled_window_set_policy (
     GTK_SCROLLED_WINDOW (self->lyrics_plain_scroller),
     GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
-  spotifygtk_smooth_scroll_attach (
-    GTK_SCROLLED_WINDOW (self->lyrics_plain_scroller),
-    GTK_ORIENTATION_VERTICAL);
   gtk_scrolled_window_set_child (
     GTK_SCROLLED_WINDOW (self->lyrics_plain_scroller),
     GTK_WIDGET (self->lyrics_plain));
@@ -869,9 +875,9 @@ lyrics_center_tick (GtkWidget *widget, GdkFrameClock *clock,
       gdouble center = bounds.origin.y + bounds.size.height / 2.0;
       gdouble desired = gtk_adjustment_get_value (adj) +
                         center - viewport / 2.0;
-      gtk_adjustment_set_value (adj, CLAMP (desired,
-        gtk_adjustment_get_lower (adj),
-        MAX (gtk_adjustment_get_lower (adj), upper - page)));
+      GtkScrolledWindow *scroller = GTK_SCROLLED_WINDOW (widget);
+      if (!spotifygtk_smooth_scroll_get_target (scroller, NULL))
+        spotifygtk_smooth_scroll_to (scroller, desired);
     }
   }
   (void) clock;

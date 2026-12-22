@@ -1,5 +1,6 @@
 #include "config.h"
 #include "search_page.h"
+#include "ui/smooth_scroll.h"
 
 struct _SpotifySearchPage {
   AdwBin      parent_instance;
@@ -153,7 +154,7 @@ spotifygtk_search_page_constructed (GObject *object)
   gtk_list_box_set_selection_mode (self->results_list, GTK_SELECTION_SINGLE);
   gtk_widget_add_css_class (GTK_WIDGET (self->results_list), "boxed-list");
 
-  GtkWidget *scroll = gtk_scrolled_window_new ();
+  GtkWidget *scroll = spotifygtk_smooth_scroll_new (GTK_ORIENTATION_VERTICAL);
   gtk_scrolled_window_set_child (GTK_SCROLLED_WINDOW (scroll), GTK_WIDGET (self->results_list));
   gtk_widget_set_vexpand (scroll, TRUE);
 

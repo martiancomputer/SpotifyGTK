@@ -270,12 +270,10 @@ spotifygtk_sidebar_init (SpotifyGtkSidebar *self)
   gtk_widget_set_margin_bottom (GTK_WIDGET (self->pinned_heading), 8);
   gtk_box_append (GTK_BOX (self), GTK_WIDGET (self->pinned_heading));
 
-  GtkWidget *pinned_scroller = gtk_scrolled_window_new ();
+  GtkWidget *pinned_scroller = spotifygtk_smooth_scroll_new (GTK_ORIENTATION_VERTICAL);
   gtk_widget_set_vexpand (pinned_scroller, TRUE);
   gtk_scrolled_window_set_policy (GTK_SCROLLED_WINDOW (pinned_scroller),
                                   GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
-  spotifygtk_smooth_scroll_attach (GTK_SCROLLED_WINDOW (pinned_scroller),
-                                   GTK_ORIENTATION_VERTICAL);
 
   self->pinned_list = GTK_LIST_BOX (gtk_list_box_new ());
   gtk_list_box_set_selection_mode (self->pinned_list, GTK_SELECTION_NONE);

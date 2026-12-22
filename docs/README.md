@@ -228,7 +228,12 @@ another page's loading behavior.
 
 `smooth_scroll.c` intercepts discrete mouse-wheel events in capture phase and
 animates a `GtkAdjustment` toward an accumulated target. Continuous touchpad
-events remain with GTK's native kinetic scrolling.
+events remain with GTK's native kinetic scrolling. Use
+`spotifygtk_smooth_scroll_new()` for app-owned scrollers and
+`spotifygtk_smooth_scroll_attach()` for existing GTK popup scrollers. The
+same easing drives keyboard scroll actions, shelf arrows, timed lyric
+centering and overflow when zoomed. External scrollbars share their view's
+destination. Pointer drags and touch input interrupt pending motion.
 
 The animation uses elapsed-time easing, absorbs small list anchor corrections,
 treats large adjustment changes as scrollbar/keyboard/programmatic ownership,

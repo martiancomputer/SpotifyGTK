@@ -834,12 +834,11 @@ spotifygtk_home_page_init (SpotifyGtkHomePage *self)
   gtk_orientable_set_orientation (GTK_ORIENTABLE (self), GTK_ORIENTATION_VERTICAL);
   gtk_widget_set_hexpand (GTK_WIDGET (self), TRUE);
   gtk_widget_set_vexpand (GTK_WIDGET (self), TRUE);
-  GtkWidget *scroller = gtk_scrolled_window_new ();
+  GtkWidget *scroller = spotifygtk_smooth_scroll_new (GTK_ORIENTATION_VERTICAL);
   self->scroller = GTK_SCROLLED_WINDOW (scroller);
   gtk_widget_set_vexpand (scroller, TRUE);
   gtk_scrolled_window_set_policy (GTK_SCROLLED_WINDOW (scroller), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
   gtk_scrolled_window_set_overlay_scrolling (GTK_SCROLLED_WINDOW (scroller), FALSE);
-  spotifygtk_smooth_scroll_attach (GTK_SCROLLED_WINDOW (scroller), GTK_ORIENTATION_VERTICAL);
   self->content = GTK_BOX (gtk_box_new (GTK_ORIENTATION_VERTICAL, 30));
   gtk_widget_set_margin_start (GTK_WIDGET (self->content), 34);
   /* Like Library: inset the content, not the scroller. Keep the scrollbar at

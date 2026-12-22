@@ -403,6 +403,7 @@ configure_dropdown_popup (GtkWidget *widget, gint popup_width)
                                     popup_width, -1);
   }
   if (GTK_IS_SCROLLED_WINDOW (widget)) {
+    spotifygtk_smooth_scroll_attach (GTK_SCROLLED_WINDOW (widget), GTK_ORIENTATION_VERTICAL);
     gtk_scrolled_window_set_overlay_scrolling (GTK_SCROLLED_WINDOW (widget), FALSE);
     return;
   }
@@ -1235,12 +1236,10 @@ spotifygtk_settings_page_init (SpotifyGtkSettingsPage *self)
   gtk_widget_set_hexpand (GTK_WIDGET (self), TRUE);
   gtk_widget_set_vexpand (GTK_WIDGET (self), TRUE);
 
-  GtkWidget *scroller = gtk_scrolled_window_new ();
+  GtkWidget *scroller = spotifygtk_smooth_scroll_new (GTK_ORIENTATION_VERTICAL);
   gtk_widget_set_vexpand (scroller, TRUE);
   gtk_scrolled_window_set_policy (GTK_SCROLLED_WINDOW (scroller),
                                   GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
-  spotifygtk_smooth_scroll_attach (GTK_SCROLLED_WINDOW (scroller),
-                                   GTK_ORIENTATION_VERTICAL);
   gtk_scrolled_window_set_overlay_scrolling (GTK_SCROLLED_WINDOW (scroller), FALSE);
 
   GtkWidget *content = gtk_box_new (GTK_ORIENTATION_VERTICAL, 28);

@@ -1,6 +1,7 @@
 #include "presentation_view.h"
 #include "presentation_policy.h"
 #include "settings.h"
+#include "smooth_scroll.h"
 #include "widget_layout.h"
 
 /* A layout transform, not a second renderer or GtkViewport. GTK must snapshot
@@ -145,18 +146,6 @@ pan_axis (GtkAdjustment *adjustment, double delta)
   return TRUE;
 }
 
-static gboolean
-on_overflow_scroll (GtkEventControllerScroll *controller, double dx, double dy, gpointer data)
-{
-  SpotifyGtkPresentationView *self = data;
-  /* Bubble only: normal page/shelf scrolling gets first refusal. When content
-   * fits, this does nothing and owns no kinetic-scrolling animation. */
-  double step = gtk_event_controller_scroll_get_unit (controller) == GDK_SCROLL_UNIT_WHEEL ? 80 : 1;
-  gboolean horizontal = pan_axis (self->horizontal, dx * step);
-  gboolean vertical = pan_axis (self->vertical, dy * step);
-  return horizontal || vertical;
-}
-
 static void
 focus_changed (GtkRoot *root, GParamSpec *pspec, SpotifyGtkPresentationView *self)
 {
@@ -243,10 +232,6 @@ spotifygtk_presentation_view_init (SpotifyGtkPresentationView *self)
   gtk_widget_set_vexpand (GTK_WIDGET (self), TRUE);
   gtk_widget_set_overflow (GTK_WIDGET (self), GTK_OVERFLOW_HIDDEN);
   g_signal_connect_object (settings, "changed", G_CALLBACK (presentation_changed), self, 0);
-  GtkEventController *scroll = gtk_event_controller_scroll_new (GTK_EVENT_CONTROLLER_SCROLL_BOTH_AXES);
-  gtk_event_controller_set_propagation_phase (scroll, GTK_PHASE_BUBBLE);
-  g_signal_connect (scroll, "scroll", G_CALLBACK (on_overflow_scroll), self);
-  gtk_widget_add_controller (GTK_WIDGET (self), scroll);
 }
 
 GtkWidget *
@@ -271,6 +256,7 @@ spotifygtk_presentation_wrap (GtkWidget *child)
   gtk_widget_set_visible (view->vertical_bar, FALSE);
   gtk_overlay_add_overlay (GTK_OVERLAY (overlay), view->horizontal_bar);
   gtk_overlay_add_overlay (GTK_OVERLAY (overlay), view->vertical_bar);
+  spotifygtk_smooth_scroll_bind_overflow (overlay, view->horizontal, view->vertical);
   gtk_widget_set_hexpand (overlay, TRUE);
   gtk_widget_set_vexpand (overlay, TRUE);
   return overlay;

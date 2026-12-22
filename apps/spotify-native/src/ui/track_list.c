@@ -280,6 +280,7 @@ struct _SpotifyGtkTrackList {
   GtkWidget *move_hint;
   double drag_x, drag_y;
   guint move_tick;
+  gint64 drag_frame_us;
   gboolean dragging;
   gchar      *playlist_uri;      /* set only while showing a playlist */
 
@@ -1177,6 +1178,7 @@ finish_drag (SpotifyGtkTrackList *self)
   }
   if (self->dragging) gtk_widget_set_cursor (GTK_WIDGET (self->list), NULL);
   self->dragging = FALSE;
+  self->drag_frame_us = 0;
   g_clear_object (&self->moving);
 }
 
@@ -1213,17 +1215,33 @@ drag_boundary (SpotifyGtkTrackList *self)
   for (guint i = 0; i < self->bound_rows->len; i++) {
     GtkWidget *row = self->bound_rows->pdata[i];
     graphene_rect_t rect;
-    if (!gtk_widget_get_mapped (row) || !gtk_widget_compute_bounds (row, view, &rect) ||
-        self->drag_y < rect.origin.y - 1 || self->drag_y >= rect.origin.y + rect.size.height + 1)
+    /* Use the entire list item, including GTK's padding between tracks. */
+    if (!gtk_widget_get_mapped (row) ||
+        !gtk_widget_compute_bounds (gtk_widget_get_parent (row), view, &rect) ||
+        self->drag_y < rect.origin.y || self->drag_y >= rect.origin.y + rect.size.height)
       continue;
     gboolean after = self->drag_y > rect.origin.y + rect.size.height / 2;
+    guint at = GPOINTER_TO_UINT (g_object_get_data (G_OBJECT (row), "row-position")) + after;
+    /* One insertion boundary owns one line. Always paint the leading edge
+     * of the following song unless it is offscreen or we're at the end. */
+    if (after) {
+      for (guint j = 0; j < self->bound_rows->len; j++) {
+        GtkWidget *next = self->bound_rows->pdata[j];
+        if (GPOINTER_TO_UINT (g_object_get_data (G_OBJECT (next), "row-position")) == at &&
+            gtk_widget_get_mapped (next)) {
+          row = next;
+          after = FALSE;
+          break;
+        }
+      }
+    }
     if (self->move_hint != row) {
       clear_hint (self);
       self->move_hint = g_object_ref (row);
     }
     gtk_widget_remove_css_class (row, after ? "insert-above" : "insert-below");
     gtk_widget_add_css_class (row, after ? "insert-below" : "insert-above");
-    return GPOINTER_TO_UINT (g_object_get_data (G_OBJECT (row), "row-position")) + after;
+    return at;
   }
   clear_hint (self);
   return GTK_INVALID_LIST_POSITION;
@@ -1233,11 +1251,16 @@ static gboolean
 drag_scroll (GtkWidget *view, GdkFrameClock *clock, gpointer data)
 {
   SpotifyGtkTrackList *self = data;
-  (void) clock;
+  /* Preserve the 60 Hz edge speed on faster displays. Dragging is direct
+   * input, so it stops immediately when the user releases the row. */
+  gint64 now = gdk_frame_clock_get_frame_time (clock);
+  double seconds = self->drag_frame_us
+    ? CLAMP ((now - self->drag_frame_us) / 1000000.0, 0, 0.05) : 1.0 / 60;
+  self->drag_frame_us = now;
   double y = self->drag_y, height = gtk_widget_get_height (view);
   double step = y < 36 ? y - 36 : y > height - 36 ? y - height + 36 : 0;
   if (self->vadj && step && y >= 0 && y < height) {
-    gtk_adjustment_set_value (self->vadj, gtk_adjustment_get_value (self->vadj) + step * 0.4);
+    gtk_adjustment_set_value (self->vadj, gtk_adjustment_get_value (self->vadj) + step * 24 * seconds);
     drag_boundary (self);
   }
   return G_SOURCE_CONTINUE;
@@ -1549,6 +1572,7 @@ factory_unbind (GtkListItemFactory *factory, GtkListItem *list_item, gpointer us
   g_object_set_data (G_OBJECT (row), "overscan-retained", NULL);
   if (self->velocity_overscan)
     spotifygtk_track_row_release_cover (row);
+  if (self->move_hint == GTK_WIDGET (row)) clear_hint (self);
   g_ptr_array_remove_fast (self->bound_rows, row);
   if (self->trace_scroll && self->trace_started_us)
     self->trace_unbinds++;
@@ -1701,13 +1725,11 @@ spotifygtk_track_list_init (SpotifyGtkTrackList *self)
   gtk_widget_set_visible (GTK_WIDGET (self->status), FALSE);
   gtk_box_append (GTK_BOX (self), GTK_WIDGET (self->status));
 
-  GtkWidget *scroller = gtk_scrolled_window_new ();
+  GtkWidget *scroller = spotifygtk_smooth_scroll_new (GTK_ORIENTATION_VERTICAL);
   self->scroller = scroller;
   gtk_widget_set_vexpand (scroller, TRUE);
   gtk_scrolled_window_set_policy (GTK_SCROLLED_WINDOW (scroller),
                                   GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
-  spotifygtk_smooth_scroll_attach (GTK_SCROLLED_WINDOW (scroller),
-                                   GTK_ORIENTATION_VERTICAL);
 
   self->vadj = gtk_scrolled_window_get_vadjustment (GTK_SCROLLED_WINDOW (scroller));
 
