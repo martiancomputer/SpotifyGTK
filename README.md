@@ -1,4 +1,4 @@
-# SpotifyGTK
+# <img src="apps/spotify-native/data/icons/256.png" width="64" height="64" align="middle" alt=""> SpotifyGTK
 
 SpotifyGTK is an independent music player for **Linux and Windows** that brings
 your Spotify library, playlists, and local music into one desktop app.
