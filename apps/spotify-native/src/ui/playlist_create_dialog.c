@@ -3,6 +3,8 @@
 #include <string.h>
 #include <math.h>
 
+#define COVER_SIZE 320
+
 struct _SpotifyGtkPlaylistCreateDialog {
   AdwAlertDialog parent_instance;
   GtkStack *steps;
@@ -15,8 +17,9 @@ struct _SpotifyGtkPlaylistCreateDialog {
   guint step;
   GtkWidget *crop;
   GtkScale *zoom;
-  GtkWidget *skip;
   GtkWidget *choose;
+  GtkWidget *hint;
+  GtkWidget *preview;
   GdkPixbuf *image;
   cairo_surface_t *image_surface;
   GBytes *jpeg;
@@ -39,12 +42,15 @@ update_actions (SpotifyGtkPlaylistCreateDialog *self)
 {
   g_autofree gchar *name = g_strstrip (g_strdup (
     gtk_editable_get_text (GTK_EDITABLE (self->name))));
-  gboolean valid = self->step == 0
-    ? (!gtk_check_button_get_active (self->spotify) || self->spotify_available)
-    : self->step == 1 ? (*name && strlen (name) <= 256) : self->image != NULL;
+  gboolean valid;
+  if (self->step == 0)
+    valid = !gtk_check_button_get_active (self->spotify) || self->spotify_available;
+  else if (self->step == 1)
+    valid = *name && strlen (name) <= 256;
+  else
+    valid = self->image != NULL || (self->step == 2 && !self->edit_artwork);
   gtk_widget_set_sensitive (GTK_WIDGET (self->next), valid && !self->busy);
   gtk_widget_set_sensitive (GTK_WIDGET (self->back), !self->busy);
-  gtk_widget_set_sensitive (self->skip, !self->busy);
   gtk_widget_set_sensitive (GTK_WIDGET (self->steps), !self->busy);
 }
 
@@ -72,19 +78,20 @@ set_step (SpotifyGtkPlaylistCreateDialog *self, guint step)
   self->step = step; self->naming = step == 1;
   const gchar *steps[] = { "destination", "name", "image", "crop" };
   const gchar *bodies[] = { "Where should this playlist live?", "Give your playlist a name.",
-    "Choose a JPEG or PNG, or skip the image.", "Drag to position. Zoom to crop." };
+    "", "Drag to position. Zoom to crop." };
+  if (step == 3)
+    gtk_widget_add_css_class (GTK_WIDGET (self), "cropping");
+  else
+    gtk_widget_remove_css_class (GTK_WIDGET (self), "cropping");
   gtk_stack_set_visible_child_name (self->steps, steps[step]);
-  adw_alert_dialog_set_body (ADW_ALERT_DIALOG (self), self->edit_artwork && step == 2
-    ? "Choose a JPEG or PNG image." : bodies[step]);
+  adw_alert_dialog_set_body (ADW_ALERT_DIALOG (self), bodies[step]);
   gboolean created = g_object_get_data (G_OBJECT (self), "created-playlist-uri") != NULL;
   gtk_button_set_label (self->back, step == 0 || ((self->edit_artwork || created) && step == 2) ? "Cancel" : "Back");
   gtk_button_set_label (self->next, step == 3 ? (self->edit_artwork ? "Save image" : "Create") : "Next");
-  gtk_widget_set_visible (GTK_WIDGET (self->next), step != 2);
-  gtk_widget_set_visible (self->skip, step == 2 && !self->edit_artwork);
-  gtk_button_set_label (GTK_BUTTON (self->skip), "Skip image");
+  gboolean needs_image = step == 2 && self->edit_artwork && !self->image;
   gtk_widget_set_visible (GTK_WIDGET (self->error), FALSE);
   update_actions (self);
-  GtkWidget *action = step == 2 ? self->choose : GTK_WIDGET (self->next);
+  GtkWidget *action = needs_image ? self->choose : GTK_WIDGET (self->next);
   adw_dialog_set_default_widget (ADW_DIALOG (self), action);
   adw_dialog_set_focus (ADW_DIALOG (self), step == 1 ? GTK_WIDGET (self->name) : action);
 }
@@ -185,6 +192,23 @@ crop_geometry (SpotifyGtkPlaylistCreateDialog *self, double *side, double *x, do
   *x = self->crop_x - *side / 2; *y = self->crop_y - *side / 2;
 }
 
+/* The picker and cropper share the oriented source surface. Fit the entire
+ * image here, regardless of the zoom and pan on the crop step. */
+static void
+preview_draw (GtkDrawingArea *area, cairo_t *cr, gint width, gint height, gpointer data)
+{
+  SpotifyGtkPlaylistCreateDialog *self = data;
+  if (!self->image_surface || width <= 0 || height <= 0) return;
+  double w = cairo_image_surface_get_width (self->image_surface);
+  double h = cairo_image_surface_get_height (self->image_surface);
+  double scale = MIN (width / w, height / h);
+  cairo_translate (cr, (width - scale * w) / 2, (height - scale * h) / 2);
+  cairo_scale (cr, scale, scale);
+  cairo_set_source_surface (cr, self->image_surface, 0, 0);
+  cairo_paint (cr);
+  (void) area;
+}
+
 static void
 crop_draw (GtkDrawingArea *area, cairo_t *cr, gint width, gint height, gpointer data)
 {
@@ -278,8 +302,14 @@ image_loaded (GObject *source, GAsyncResult *result, gpointer data)
       self->crop_x = gdk_pixbuf_get_width (image) / 2.0;
       self->crop_y = gdk_pixbuf_get_height (image) / 2.0;
       gtk_range_set_value (GTK_RANGE (self->zoom), 1);
+      gtk_widget_set_visible (self->hint, FALSE);
+      gtk_widget_add_css_class (self->choose, "has-image");
+      gtk_widget_set_tooltip_text (self->choose, "Choose another image");
+      gtk_accessible_update_property (GTK_ACCESSIBLE (self->choose),
+        GTK_ACCESSIBLE_PROPERTY_LABEL, "Choose another image", -1);
+      gtk_widget_queue_draw (self->preview);
       gtk_widget_queue_draw (self->crop);
-      set_step (self, 3);
+      set_step (self, 2);
     } else if (!g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED)) {
       gtk_label_set_text (self->error,
         g_error_matches (error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA)
@@ -366,6 +396,19 @@ encode_crop_worker (GTask *task, gpointer source, gpointer data, GCancellable *c
 }
 
 static void
+request_creation (SpotifyGtkPlaylistCreateDialog *self)
+{
+  g_autofree gchar *name = g_strstrip (g_strdup (
+    gtk_editable_get_text (GTK_EDITABLE (self->name))));
+  if (!*name || strlen (name) > 256) return;
+  self->busy = TRUE;
+  update_actions (self);
+  gtk_button_set_label (self->next, "Creating…");
+  g_signal_emit (self, signals[CREATE_REQUESTED], 0,
+                 gtk_check_button_get_active (self->spotify), name);
+}
+
+static void
 crop_encoded (GObject *source, GAsyncResult *result, gpointer data)
 {
   SpotifyGtkPlaylistCreateDialog *self = data;
@@ -375,13 +418,13 @@ crop_encoded (GObject *source, GAsyncResult *result, gpointer data)
   if (!self->closed) {
     if (jpeg) {
       g_clear_pointer (&self->jpeg, g_bytes_unref); self->jpeg = g_bytes_ref (jpeg);
-      self->busy = TRUE; update_actions (self);
-      gtk_button_set_label (self->next, self->edit_artwork ? "Saving image…" : "Creating…");
-      if (self->edit_artwork)
+      if (self->edit_artwork) {
+        self->busy = TRUE;
+        update_actions (self);
+        gtk_button_set_label (self->next, "Saving image…");
         g_signal_emit (self, signals[ARTWORK_REQUESTED], 0, jpeg);
-      else {
-        g_autofree gchar *name = g_strstrip (g_strdup (gtk_editable_get_text (GTK_EDITABLE (self->name))));
-        g_signal_emit (self, signals[CREATE_REQUESTED], 0, gtk_check_button_get_active (self->spotify), name);
+      } else {
+        request_creation (self);
       }
     } else {
       gtk_label_set_text (self->error, "Couldn’t prepare the image. Try a different crop or choose another image.");
@@ -397,7 +440,12 @@ go_next (GtkButton *button, SpotifyGtkPlaylistCreateDialog *self)
   (void) button;
   if (self->busy || self->closed ||
       !gtk_widget_get_sensitive (GTK_WIDGET (self->next))) return;
-  if (self->step < 2) { set_step (self, self->step + 1); return; }
+  if (self->step == 2 && !self->image) {
+    if (!self->edit_artwork)
+      request_creation (self);
+    return;
+  }
+  if (self->step < 3) { set_step (self, self->step + 1); return; }
   if (self->step != 3 || !self->image) return;
   double side, x, y;
   crop_geometry (self, &side, &x, &y);
@@ -410,20 +458,6 @@ go_next (GtkButton *button, SpotifyGtkPlaylistCreateDialog *self)
   GTask *task = g_task_new (NULL, self->image_cancel, crop_encoded, g_object_ref (self));
   g_task_set_task_data (task, job, crop_job_free);
   g_task_run_in_thread (task, encode_crop_worker); g_object_unref (task);
-}
-
-static void
-skip_image (GtkButton *button, gpointer data)
-{
-  SpotifyGtkPlaylistCreateDialog *self = data;
-  if (self->busy || self->closed || self->edit_artwork) return;
-  g_clear_pointer (&self->jpeg, g_bytes_unref);
-  g_autofree gchar *name = g_strstrip (g_strdup (gtk_editable_get_text (GTK_EDITABLE (self->name))));
-  if (!*name || strlen (name) > 256) return;
-  self->busy = TRUE; update_actions (self);
-  gtk_button_set_label (GTK_BUTTON (self->skip), "Creating…");
-  g_signal_emit (self, signals[CREATE_REQUESTED], 0, gtk_check_button_get_active (self->spotify), name);
-  (void) button;
 }
 
 static void
@@ -491,11 +525,11 @@ static void
 spotifygtk_playlist_create_dialog_init (SpotifyGtkPlaylistCreateDialog *self)
 {
   self->image_cancel = g_cancellable_new ();
+  gtk_widget_add_css_class (GTK_WIDGET (self), "playlist-wizard");
   adw_dialog_set_content_width (ADW_DIALOG (self), 440);
   adw_alert_dialog_set_heading (ADW_ALERT_DIALOG (self), "Create playlist");
   adw_dialog_set_title (ADW_DIALOG (self), "Create playlist");
   GtkWidget *content = gtk_box_new (GTK_ORIENTATION_VERTICAL, 12);
-  gtk_widget_set_margin_top (content, 12);
   self->steps = GTK_STACK (gtk_stack_new ());
   gtk_stack_set_transition_type (self->steps, GTK_STACK_TRANSITION_TYPE_CROSSFADE);
   gtk_stack_set_transition_duration (self->steps, 120);
@@ -514,13 +548,36 @@ spotifygtk_playlist_create_dialog_init (SpotifyGtkPlaylistCreateDialog *self)
     GTK_ACCESSIBLE_PROPERTY_LABEL, "Playlist name", -1);
   gtk_stack_add_named (self->steps, choices, "destination");
   gtk_stack_add_named (self->steps, GTK_WIDGET (self->name), "name");
-  GtkWidget *choose = gtk_button_new_with_label ("Choose image…");
-  self->choose = choose;
-  g_signal_connect (choose, "clicked", G_CALLBACK (choose_image), self);
-  gtk_stack_add_named (self->steps, choose, "image");
-  GtkWidget *crop_step = gtk_box_new (GTK_ORIENTATION_VERTICAL, 10);
+  self->choose = gtk_button_new ();
+  gtk_widget_add_css_class (self->choose, "playlist-image-picker");
+  gtk_widget_set_halign (self->choose, GTK_ALIGN_CENTER);
+  gtk_widget_set_valign (self->choose, GTK_ALIGN_CENTER);
+  gtk_widget_set_cursor_from_name (self->choose, "pointer");
+  gtk_widget_set_overflow (self->choose, GTK_OVERFLOW_HIDDEN);
+  gtk_accessible_update_property (GTK_ACCESSIBLE (self->choose),
+    GTK_ACCESSIBLE_PROPERTY_LABEL, "Choose image", -1);
+  GtkWidget *tile = gtk_overlay_new ();
+  self->preview = gtk_drawing_area_new ();
+  gtk_widget_set_size_request (self->choose, COVER_SIZE, COVER_SIZE);
+  gtk_drawing_area_set_draw_func (GTK_DRAWING_AREA (self->preview), preview_draw, self, NULL);
+  gtk_overlay_set_child (GTK_OVERLAY (tile), self->preview);
+  self->hint = gtk_box_new (GTK_ORIENTATION_VERTICAL, 5);
+  gtk_widget_set_valign (self->hint, GTK_ALIGN_CENTER);
+  GtkWidget *icon = gtk_image_new_from_icon_name ("spotifygtk-cover-symbolic");
+  gtk_image_set_pixel_size (GTK_IMAGE (icon), 32);
+  gtk_widget_set_margin_bottom (icon, 5);
+  gtk_box_append (GTK_BOX (self->hint), icon);
+  gtk_box_append (GTK_BOX (self->hint), gtk_label_new ("Choose image"));
+  GtkWidget *formats = gtk_label_new ("JPEG or PNG");
+  gtk_widget_add_css_class (formats, "dim-text");
+  gtk_box_append (GTK_BOX (self->hint), formats);
+  gtk_overlay_add_overlay (GTK_OVERLAY (tile), self->hint);
+  gtk_button_set_child (GTK_BUTTON (self->choose), tile);
+  g_signal_connect (self->choose, "clicked", G_CALLBACK (choose_image), self);
+  gtk_stack_add_named (self->steps, self->choose, "image");
+  GtkWidget *crop_step = gtk_box_new (GTK_ORIENTATION_VERTICAL, 8);
   self->crop = gtk_drawing_area_new ();
-  gtk_widget_set_size_request (self->crop, 320, 320);
+  gtk_widget_set_size_request (self->crop, COVER_SIZE, COVER_SIZE);
   gtk_widget_set_halign (self->crop, GTK_ALIGN_CENTER);
   gtk_widget_set_cursor_from_name (self->crop, "grab");
   gtk_drawing_area_set_draw_func (GTK_DRAWING_AREA (self->crop), crop_draw, self, NULL);
@@ -537,10 +594,6 @@ spotifygtk_playlist_create_dialog_init (SpotifyGtkPlaylistCreateDialog *self)
   gtk_accessible_update_property (GTK_ACCESSIBLE (self->zoom), GTK_ACCESSIBLE_PROPERTY_LABEL, "Image zoom", -1);
   g_signal_connect (self->zoom, "value-changed", G_CALLBACK (crop_changed), self);
   gtk_box_append (GTK_BOX (crop_step), GTK_WIDGET (self->zoom));
-  GtkWidget *format = gtk_label_new ("Square JPEG · 640 × 640");
-  gtk_widget_add_css_class (format, "caption");
-  gtk_widget_add_css_class (format, "dim-label");
-  gtk_box_append (GTK_BOX (crop_step), format);
   gtk_stack_add_named (self->steps, crop_step, "crop");
   gtk_box_append (GTK_BOX (content), GTK_WIDGET (self->steps));
   self->error = GTK_LABEL (gtk_label_new (NULL));
@@ -561,12 +614,9 @@ spotifygtk_playlist_create_dialog_init (SpotifyGtkPlaylistCreateDialog *self)
   gtk_widget_add_css_class (actions, "playlist-wizard-actions");
   self->back = GTK_BUTTON (gtk_button_new_with_label ("Cancel"));
   self->next = GTK_BUTTON (gtk_button_new_with_label ("Next"));
+  gtk_widget_add_css_class (GTK_WIDGET (self->next), "playlist-next");
   gtk_box_append (GTK_BOX (actions), GTK_WIDGET (self->back));
-  self->skip = gtk_button_new_with_label ("Skip image");
-  gtk_box_append (GTK_BOX (actions), self->skip);
   gtk_box_append (GTK_BOX (actions), GTK_WIDGET (self->next));
-  g_signal_connect (self->skip, "clicked", G_CALLBACK (skip_image), self);
-  gtk_widget_set_margin_top (actions, 8);
   gtk_box_append (GTK_BOX (content), actions);
   adw_alert_dialog_set_extra_child (ADW_ALERT_DIALOG (self), content);
   g_signal_connect (self->name, "changed", G_CALLBACK (name_changed), self);
@@ -605,7 +655,6 @@ spotifygtk_playlist_create_dialog_complete (SpotifyGtkPlaylistCreateDialog *self
   }
   gtk_label_set_text (self->error, error);
   gtk_widget_set_visible (GTK_WIDGET (self->error), TRUE);
-  gtk_button_set_label (GTK_BUTTON (self->skip), "Skip image");
   gtk_button_set_label (self->next, self->step == 3 ? (self->edit_artwork ? "Save image" : "Create") : "Next");
   update_actions (self);
 }

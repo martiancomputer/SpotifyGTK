@@ -49,6 +49,11 @@ GPtrArray *spotifygtk_device_playlists_tracks (SpotifyGtkDevicePlaylists *self,
                                                const gchar *playlist_uri,
                                                GPtrArray *server_tracks);
 
+/* Fold track titles and performers without constructing a playback queue.
+ * Pass NULL for the store to index only the supplied Spotify tracks. */
+gchar *spotifygtk_playlist_search_terms (SpotifyGtkDevicePlaylists *self,
+                                        const gchar *uri, GPtrArray *tracks);
+
 /* Only accepts the editor's bounded JPEG output. File I/O runs off the UI thread. */
 void spotifygtk_device_playlists_set_artwork (SpotifyGtkDevicePlaylists *self,
   const gchar *uri, GBytes *jpeg, GCancellable *cancel, GAsyncReadyCallback callback, gpointer data);

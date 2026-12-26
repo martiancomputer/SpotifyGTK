@@ -66,6 +66,7 @@ local_album_free (gpointer data)
   g_free (album->title);
   g_free (album->artist);
   g_free (album->cover_id);
+  g_free (album->search_terms);
   g_ptr_array_unref (album->tracks);
   g_free (album);
 }
@@ -991,13 +992,22 @@ group_albums (SpotifyGtkLocalSnapshot *s)
   for (guint i = 0; i < s->albums->len; i++) {
     SpotifyGtkLocalAlbum *album = g_ptr_array_index (s->albums, i);
     g_ptr_array_sort (album->tracks, track_order);
+    GString *titles = g_string_new (album->artist);
     for (guint j = 0; j < album->tracks->len; j++) {
       const SpotifyGtkLocalTrack *track = g_ptr_array_index (album->tracks, j);
-      if (track->display->cover_id) {
+      if (!album->cover_id && track->display->cover_id)
         album->cover_id = g_strdup (track->display->cover_id);
-        break;
+      if (track->display->artists && g_strcmp0 (track->display->artists, album->artist)) {
+        if (titles->len) g_string_append_c (titles, '\n');
+        g_string_append (titles, track->display->artists);
+      }
+      if (track->display->name) {
+        if (titles->len) g_string_append_c (titles, '\n');
+        g_string_append (titles, track->display->name);
       }
     }
+    album->search_terms = g_utf8_casefold (titles->str, titles->len);
+    g_string_free (titles, TRUE);
   }
   g_ptr_array_sort (s->albums, album_order);
 }

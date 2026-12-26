@@ -16,8 +16,18 @@ install_data(desktop_file,
 install_data('com.github.spotifygtk.SpotifyNative.metainfo.xml',
   install_dir: join_paths(get_option('datadir'), 'metainfo'))
 
-# Scalable rather than a pile of rendered sizes: one SVG covers every scale a
-# HiDPI desktop asks for.
-install_data('com.github.spotifygtk.SpotifyNative.svg',
-  install_dir: join_paths(get_option('datadir'), 'icons', 'hicolor',
-                          'scalable', 'apps'))
+# Sleeve has simplified artwork at small sizes. Keep the scalable master
+# for larger launchers and use the same raster sizes for Windows Explorer.
+icon_dir = join_paths(get_option('datadir'), 'icons', 'hicolor')
+app_icon = 'com.github.spotifygtk.SpotifyNative'
+install_data(app_icon + '.svg', install_dir: join_paths(icon_dir, 'scalable', 'apps'))
+icon_pngs = []
+foreach size : ['16', '24', '32', '48', '64', '128', '256']
+  icon_png = files('icons/' + size + '.png')
+  icon_pngs += icon_png
+  install_data(icon_png, rename: app_icon + '.png',
+    install_dir: join_paths(icon_dir, size + 'x' + size, 'apps'))
+endforeach
+# The startup logo also serves large desktop launchers. ICO stops at 256.
+install_data('icons/512.png', rename: app_icon + '.png',
+  install_dir: join_paths(icon_dir, '512x512', 'apps'))

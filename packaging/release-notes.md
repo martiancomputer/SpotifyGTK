@@ -20,6 +20,3 @@ from that point.
   SpotifyGTK publisher certificate.
 - `spotifygtk-1.1.8-release-windows-x86-64.cer` — public signing certificate;
   install it into **Trusted People** before installing the MSIX.
-
-The app icon remains omitted pending the finalized design. The MSIX contains
-transparent placeholders for Windows' required logo files.

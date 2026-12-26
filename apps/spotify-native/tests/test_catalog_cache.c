@@ -16,6 +16,8 @@ void spotifygtk_native_release_free (SpotifyNativeRelease *r)
 {
   if (!r) return;
   g_free (r->uri); g_free (r->name); g_free (r->cover_id);
+  g_free (r->search_terms);
+  g_clear_pointer (&r->track_uris, g_ptr_array_unref);
   g_clear_pointer (&r->tracks, g_ptr_array_unref); g_free (r);
 }
 static void test_identity (void)
@@ -239,6 +241,8 @@ static void test_saved_library (void)
     g_assert_cmpuint (releases->len, ==, 1);
     SpotifyNativeRelease *r = releases->pdata[0];
     g_assert_cmpstr (r->name, ==, "Cached EP");
+    g_assert_cmpstr (r->search_terms, ==, "trouble in paradise");
+    g_assert_cmpuint (r->track_signature, ==, 42);
     g_assert_cmpstr (r->cover_id, ==, "abcdef");
     g_assert_cmpint (r->type, ==, SPOTIFY_ALBUM_TYPE_EP);
     g_assert_cmpuint (r->tracks->len, ==, 0);
@@ -250,6 +254,7 @@ static void test_saved_library (void)
   SpotifyNativeTrack track = { .uri = "spotify:track:fixture" };
   g_ptr_array_add (tracks, &track);
   SpotifyNativeRelease release = { .uri = "spotify:album:fixture", .name = "Cached EP",
+    .search_terms = "trouble in paradise", .track_signature = 42,
     .cover_id = "abcdef", .year = 2026, .type = SPOTIFY_ALBUM_TYPE_EP, .tracks = tracks };
   g_autoptr(GPtrArray) releases = g_ptr_array_new ();
   g_ptr_array_add (releases, &release);
@@ -260,6 +265,20 @@ static void test_saved_library (void)
   g_test_trap_subprocess (NULL, 5 * G_USEC_PER_SEC, 0);
   g_test_trap_assert_passed ();
 
+  /* The old snapshot stored titles without credits. It can populate the
+   * grid offline but must not suppress a fresh artist lookup. */
+  g_autoptr(GBytes) old_payload = g_bytes_new_from_bytes (bytes, 4, g_bytes_get_size (bytes) - 4);
+  GByteArray *v2 = g_byte_array_new ();
+  g_byte_array_append (v2, (const guint8 *) "SGL2", 4);
+  g_byte_array_append (v2, g_bytes_get_data (old_payload, NULL), g_bytes_get_size (old_payload));
+  g_autoptr(GBytes) old_bytes = g_byte_array_free_to_bytes (v2);
+  g_autoptr(GHashTable) old_dates = NULL;
+  g_autoptr(GPtrArray) old_albums = spotifygtk_catalog_library_unpack (old_bytes, &old_dates);
+  g_assert_nonnull (old_albums);
+  SpotifyNativeRelease *old = old_albums->pdata[0];
+  g_assert_cmpstr (old->search_terms, ==, "trouble in paradise");
+  g_assert_cmpuint (old->track_signature, ==, 0);
+
   /* Saving an empty collection must replace an older nonempty snapshot. */
   g_ptr_array_set_size (releases, 0);
   g_autoptr(GBytes) empty = spotifygtk_catalog_library_pack (releases, dates);
@@ -269,6 +288,22 @@ static void test_saved_library (void)
   g_autoptr(GPtrArray) restored = spotifygtk_catalog_library_unpack (saved, &empty_dates);
   g_assert_nonnull (restored);
   g_assert_cmpuint (restored->len, ==, 0);
+
+  /* Pre-index snapshots still restore the existing cards and dates. */
+  GVariantBuilder prior;
+  g_variant_builder_init (&prior, G_VARIANT_TYPE ("a(sssiii)"));
+  g_variant_builder_add (&prior, "(sssiii)", release.uri, release.name, "", 2026, 1, 42);
+  g_autoptr(GVariant) previous = g_variant_ref_sink (g_variant_builder_end (&prior));
+  GByteArray *data = g_byte_array_new ();
+  g_byte_array_append (data, (const guint8 *) "SGL1", 4);
+  g_byte_array_append (data, g_variant_get_data (previous), g_variant_get_size (previous));
+  g_autoptr(GBytes) legacy = g_byte_array_free_to_bytes (data);
+  g_autoptr(GHashTable) previous_dates = NULL;
+  g_autoptr(GPtrArray) previous_albums = spotifygtk_catalog_library_unpack (legacy, &previous_dates);
+  g_assert_nonnull (previous_albums);
+  g_assert_cmpuint (previous_albums->len, ==, 1);
+  g_assert_null (((SpotifyNativeRelease *)previous_albums->pdata[0])->search_terms);
+  g_assert_cmpint (GPOINTER_TO_INT (g_hash_table_lookup (previous_dates, release.uri)), ==, 42);
 
   g_autoptr(GBytes) broken = g_bytes_new_static ("SGL1broken", 10);
   g_autoptr(GHashTable) broken_dates = NULL;

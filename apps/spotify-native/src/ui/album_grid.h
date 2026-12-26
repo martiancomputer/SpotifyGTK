@@ -79,6 +79,7 @@ typedef struct {
   const gchar *subtitle;
   const gchar *cover_id;
   gint64 added_at; /* optional seconds since epoch; Library sorts dated cards */
+  const gchar *search_terms; /* optional folded search text, never rendered */
 } SpotifyGtkCardSpec;
 
 /*
@@ -172,8 +173,13 @@ void spotifygtk_album_grid_reset_shelf (SpotifyGtkAlbumGrid *self);
 void spotifygtk_album_grid_set_content_margins (SpotifyGtkAlbumGrid *self,
                                                 int start, int end);
 
-/* Filter cards locally by title/subtitle. Passing NULL or an empty string
+/* Update searchable content without rebinding unaffected cards or artwork. */
+void spotifygtk_album_grid_update_search_terms (SpotifyGtkAlbumGrid *self,
+                                                const gchar *uri, const gchar *terms);
+
+/* Filter by title, subtitle or indexed song and artist names. Passing NULL or an empty string
  * restores the complete model without reloading it or its artwork. */
+guint spotifygtk_album_grid_filtered_count (SpotifyGtkAlbumGrid *self);
 void spotifygtk_album_grid_set_filter_text (SpotifyGtkAlbumGrid *self,
                                             const gchar         *text);
 

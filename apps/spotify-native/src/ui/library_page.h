@@ -1,8 +1,8 @@
 /*
  * library_page.h — Library page.
  *
- * Saved releases, local albums, and optionally playlists share one virtualized
- * card grid. The window owns the rootlist request and supplies playlist cards.
+ * Library search combines saved releases, local albums, playlists and followed
+ * artists in All. Each category keeps its own scope and sort order.
  */
 
 #pragma once
@@ -36,6 +36,10 @@ void spotifygtk_library_page_set_playlists (SpotifyGtkLibraryPage *self,
                                              const SpotifyGtkCardSpec *cards,
                                              guint n_cards);
 
+/* Invalidate a playlist after a write and refresh its device-only matches. */
+void spotifygtk_library_page_playlist_changed (SpotifyGtkLibraryPage *self,
+                                               const gchar *uri, const gchar *device_terms);
+
 /* Reflect one confirmed album collection write without rebuilding the whole
  * saved-album catalogue. Saving resolves only that album's metadata; removing
  * drops it from both the backing model and the visible filtered grid. */
@@ -64,6 +68,7 @@ void spotifygtk_library_page_set_covers_loaded (SpotifyGtkLibraryPage *self,
 /* Signals:
  * - loading-changed (gboolean loading)
  * - new-playlist-requested ()
+ * - playlists-requested ()
  */
 
 G_END_DECLS

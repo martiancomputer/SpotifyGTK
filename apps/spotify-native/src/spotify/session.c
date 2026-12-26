@@ -3895,6 +3895,8 @@ spotifygtk_native_release_free (SpotifyNativeRelease *release)
   g_free (release->uri);
   g_free (release->name);
   g_free (release->cover_id);
+  g_free (release->search_terms);
+  g_clear_pointer (&release->track_uris, g_ptr_array_unref);
   g_clear_pointer (&release->tracks, g_ptr_array_unref);
   g_free (release);
 }
@@ -4144,6 +4146,15 @@ on_albums_meta (GPtrArray *albums, GError *error, gpointer user_data)
     r->year     = a->year;
     r->type     = a->type;
     r->cover_id = g_strdup (a->cover_id);
+    r->search_terms = g_strdup (a->search_terms);
+    if (a->track_uris && a->track_uris->len) {
+      if (a->needs_track_metadata)
+        r->track_uris = g_ptr_array_ref (a->track_uris);
+      /* Credit changes also invalidate the per-release search cache. */
+      r->track_signature = g_str_hash (a->search_terms ? a->search_terms : "");
+      for (guint j = 0; j < a->track_uris->len; j++)
+        r->track_signature = 33u * r->track_signature + g_str_hash (a->track_uris->pdata[j]);
+    }
     r->tracks   = g_ptr_array_new_with_free_func (
       (GDestroyNotify) spotifygtk_native_track_free);
     g_ptr_array_add (op->releases, r);
@@ -4673,7 +4684,7 @@ artist_image_map_save (gboolean portrait)
 static void
 artist_image_done (ArtistImageOp *op, const gchar *name, const gchar *cover_id)
 {
-  if (op->identity_callback && name && cover_id && !op->from_cache)
+  if (op->identity_callback && name && !op->from_cache)
     spotifygtk_catalog_card_put (op->uri, name, cover_id, op->cache_epoch);
   if (cover_id && *cover_id && op->uri) {
     artist_image_map_load (op->portrait_only);

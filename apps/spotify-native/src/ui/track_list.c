@@ -1063,12 +1063,12 @@ on_row_secondary_pressed (GtkGestureClick *gesture, gint n_press,
    * "Remove" when the track is already saved.
    */
   gboolean liked = spotifygtk_track_row_get_liked (SPOTIFYGTK_TRACK_ROW (row));
-  spotifygtk_context_menu_add (menu,
-                                 liked ? "Remove from Liked Songs"
-                                       : "Add to Liked Songs",
-                                 TRUE, NULL,
-                                 liked ? G_CALLBACK (on_menu_remove_from_liked)
-                                       : G_CALLBACK (on_menu_add_to_liked), NULL);
+  if (liked)
+    spotifygtk_context_menu_add_destructive (menu, "Remove from Liked Songs",
+                                             G_CALLBACK (on_menu_remove_from_liked), NULL);
+  else
+    spotifygtk_context_menu_add (menu, "Add to Liked Songs", TRUE, NULL,
+                                 G_CALLBACK (on_menu_add_to_liked), NULL);
   /*
    * Inside a playlist the useful verb is the opposite one. Every row on this
    * page is in the playlist being viewed, by definition, so there is nothing
@@ -1077,8 +1077,8 @@ on_row_secondary_pressed (GtkGestureClick *gesture, gint n_press,
   /* The window routes local entries to device storage; the network boundary
    * separately rejects local URIs even if a future caller gets this wrong. */
   if (self->playlist_uri)
-    spotifygtk_context_menu_add (menu, "Remove from this Playlist", TRUE, NULL,
-                                 G_CALLBACK (on_menu_remove_from_playlist), NULL);
+    spotifygtk_context_menu_add_destructive (menu, "Remove from this Playlist",
+                                             G_CALLBACK (on_menu_remove_from_playlist), NULL);
   else
     spotifygtk_context_menu_add_submenu (menu, "Add to Playlist",
                                          populate_playlist_submenu);
@@ -1711,7 +1711,10 @@ spotifygtk_track_list_init (SpotifyGtkTrackList *self)
 
   self->status = GTK_LABEL (gtk_label_new (""));
   gtk_widget_add_css_class (GTK_WIDGET (self->status), "dim-text");
-  gtk_label_set_xalign (self->status, 0.0);
+  gtk_label_set_wrap (self->status, TRUE);
+  gtk_label_set_wrap_mode (self->status, PANGO_WRAP_WORD_CHAR);
+  gtk_label_set_justify (self->status, GTK_JUSTIFY_CENTER);
+  gtk_widget_set_size_request (GTK_WIDGET (self->status), -1, 56);
   gtk_widget_set_visible (GTK_WIDGET (self->status), FALSE);
   gtk_box_append (GTK_BOX (self), GTK_WIDGET (self->status));
 
@@ -1788,7 +1791,17 @@ spotifygtk_track_list_set_page_header (SpotifyGtkTrackList *self,
   g_return_if_fail (self->page_header == NULL);
   g_return_if_fail (gtk_widget_get_parent (header) == NULL);
 
-  self->page_header = g_object_ref_sink (header);
+  /* The header is the first virtual item. Keep the message immediately
+   * below it without adding a track, changing indices or taking focus. */
+  self->page_header = g_object_ref_sink (gtk_box_new (GTK_ORIENTATION_VERTICAL, 0));
+  gtk_box_append (GTK_BOX (self->page_header), header);
+  GtkWidget *status = g_object_ref (GTK_WIDGET (self->status));
+  gtk_box_remove (GTK_BOX (self), status);
+  gtk_widget_set_margin_top (status, 0);
+  gtk_widget_set_margin_start (status, self->row_margin_start);
+  gtk_widget_set_margin_end (status, self->row_margin_end);
+  gtk_box_append (GTK_BOX (self->page_header), status);
+  g_object_unref (status);
   ensure_page_header_placeholder (self);
 }
 
@@ -1797,11 +1810,10 @@ spotifygtk_track_list_set_top_inset (SpotifyGtkTrackList *self, gint px)
 {
   g_return_if_fail (SPOTIFYGTK_IS_TRACK_LIST (self));
 
-  /* On the listview so the gap is part of the scrollable content and scrolls
-   * under the header; on the status label too, so an empty/loading message
-   * clears the header rather than hiding behind it. */
+  /* Messages inside a virtual header already inherit the list insets. */
   gtk_widget_set_margin_top (GTK_WIDGET (self->list), px);
-  gtk_widget_set_margin_top (GTK_WIDGET (self->status), px);
+  if (!self->page_header)
+    gtk_widget_set_margin_top (GTK_WIDGET (self->status), px);
 }
 
 void
@@ -1813,8 +1825,10 @@ spotifygtk_track_list_set_content_margins (SpotifyGtkTrackList *self,
 
   gtk_widget_set_margin_start (GTK_WIDGET (self->list), start);
   gtk_widget_set_margin_end (GTK_WIDGET (self->list), end);
-  gtk_widget_set_margin_start (GTK_WIDGET (self->status), start);
-  gtk_widget_set_margin_end (GTK_WIDGET (self->status), end);
+  if (!self->page_header) {
+    gtk_widget_set_margin_start (GTK_WIDGET (self->status), start);
+    gtk_widget_set_margin_end (GTK_WIDGET (self->status), end);
+  }
 }
 
 void
@@ -1971,6 +1985,16 @@ spotifygtk_track_list_insert_item (SpotifyGtkTrackList *self, guint position,
   spotifygtk_track_list_set_status (self, NULL);
 }
 
+static void
+show_empty_list (SpotifyGtkTrackList *self)
+{
+  const gchar *message = "Nothing here yet.";
+  if (self->playlist_uri)
+    message = g_str_has_prefix (self->playlist_uri, "local:playlist:")
+      ? "No tracks in this device playlist yet." : "No tracks in this playlist yet.";
+  spotifygtk_track_list_set_status (self, message);
+}
+
 void
 spotifygtk_track_list_remove_position (SpotifyGtkTrackList *self, guint position)
 {
@@ -1983,6 +2007,9 @@ spotifygtk_track_list_remove_position (SpotifyGtkTrackList *self, guint position
   const SpotifyNativeTrack *removed_track = spotifygtk_track_item_get_track (removed);
   guint device_index = removed_track ? removed_track->device_index : 0;
   g_list_store_remove (self->store, position);
+  if (self->playlist_uri &&
+      g_list_model_get_n_items (G_LIST_MODEL (self->store)) == header_prefix_len (self))
+    show_empty_list (self);
   /* Overlay anchors can put storage entries in a different visual order.
    * Keep their storage indexes accurate after deleting an earlier entry. */
   if (device_index)
@@ -2174,6 +2201,7 @@ spotifygtk_track_list_clear (SpotifyGtkTrackList *self)
   guint n = g_list_model_get_n_items (G_LIST_MODEL (self->store));
   if (n > prefix)
     g_list_store_splice (self->store, prefix, n - prefix, NULL, 0);
+  spotifygtk_track_list_set_status (self, NULL);
 }
 
 void
@@ -2390,7 +2418,7 @@ spotifygtk_track_list_set_native_tracks (SpotifyGtkTrackList *self, GPtrArray *t
     g_object_set_data (G_OBJECT (self->list), "gtk4-enhanced-item-extents-groups-v1", NULL);
     if (existing > 0)
       g_list_store_splice (self->store, prefix, existing, NULL, 0);
-    spotifygtk_track_list_set_status (self, "Nothing here yet.");
+    show_empty_list (self);
     return;
   }
 

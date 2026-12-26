@@ -1603,12 +1603,15 @@ on_artist_response (GObject *source, GAsyncResult *result, gpointer user_data)
 #define ALBUM_GROUP_ALBUM            1
 #define ALBUM_FIELD_GID              1
 #define ALBUM_FIELD_NAME             2
+#define ALBUM_FIELD_ARTIST           3
 #define ALBUM_FIELD_TYPE             4
 #define ALBUM_FIELD_DATE             6
 #define ALBUM_FIELD_DISC            11
 #define ALBUM_FIELD_COVER_GROUP     17
 #define DISC_FIELD_TRACK             3
 #define TRACK_FIELD_GID              1
+#define TRACK_FIELD_NAME             2
+#define TRACK_FIELD_ARTIST           4
 
 /* Walk the batch envelope and hand each entity payload to one of these. */
 typedef void (*EntityFunc) (const guint8 *entity, gsize len, gpointer user_data);
@@ -1627,6 +1630,7 @@ spotifygtk_release_free (SpotifyRelease *release)
   g_free (release->uri);
   g_free (release->name);
   g_free (release->cover_id);
+  g_free (release->search_terms);
   g_clear_pointer (&release->track_uris, g_ptr_array_unref);
   g_free (release);
 }
@@ -1719,6 +1723,42 @@ on_artist_releases_entity (const guint8 *artist, gsize len, gpointer user_data)
   collect_group (artist, len, ARTIST_FIELD_COMPIL_GROUP, SPOTIFY_RELEASE_COMPILATION, out);
 }
 
+/* Artist.name is repeated through the album and individual track credits.
+ * Separate fields so a phrase cannot match across unrelated titles. */
+static gboolean
+append_search_name (GString *terms, const guint8 *data, gsize len, guint field)
+{
+  const guint8 *name;
+  gsize size;
+  if (!pb_find_bytes_field (data, len, field, &name, &size) || !size ||
+      !g_utf8_validate ((const gchar *) name, size, NULL))
+    return FALSE;
+  if (terms->len) g_string_append_c (terms, '\n');
+  g_string_append_len (terms, (const gchar *) name, size);
+  return TRUE;
+}
+
+static gboolean
+append_track_terms (GString *terms, const guint8 *data, gsize len)
+{
+  if (!append_search_name (terms, data, len, TRACK_FIELD_NAME))
+    return FALSE;
+  gsize pos = 0, size;
+  guint32 field;
+  PbWireType wire;
+  guint64 number;
+  const guint8 *artist;
+  gboolean have_credit = FALSE;
+  while (pb_read_field (data, len, &pos, &field, &wire, &artist, &size, &number)) {
+    if (field != TRACK_FIELD_ARTIST || wire != PB_WIRE_LENGTH_DELIMITED)
+      continue;
+    if (!append_search_name (terms, artist, size, ARTIST_FIELD_NAME))
+      return FALSE;
+    have_credit = TRUE;
+  }
+  return have_credit;
+}
+
 static void
 on_album_entity (const guint8 *album, gsize len, gpointer user_data)
 {
@@ -1749,6 +1789,8 @@ on_album_entity (const guint8 *album, gsize len, gpointer user_data)
   /* disc is repeated, and so is track within it; both orders matter, so this
    * walks rather than taking the first of each. */
   r->track_uris = g_ptr_array_new_with_free_func (g_free);
+  g_autoptr(GString) terms = g_string_new (NULL);
+  g_autoptr(GString) songs = g_string_new (NULL);
 
   gsize         pos = 0;
   guint32       fnum;
@@ -1758,6 +1800,8 @@ on_album_entity (const guint8 *album, gsize len, gpointer user_data)
   guint64       dvarint;
 
   while (pb_read_field (album, len, &pos, &fnum, &wtype, &ddata, &dlen, &dvarint)) {
+    if (fnum == ALBUM_FIELD_ARTIST && wtype == PB_WIRE_LENGTH_DELIMITED)
+      append_search_name (terms, ddata, dlen, ARTIST_FIELD_NAME);
     if (fnum != ALBUM_FIELD_DISC || wtype != PB_WIRE_LENGTH_DELIMITED)
       continue;
 
@@ -1772,11 +1816,20 @@ on_album_entity (const guint8 *album, gsize len, gpointer user_data)
       if (tfnum != DISC_FIELD_TRACK || twtype != PB_WIRE_LENGTH_DELIMITED)
         continue;
       gchar *turi = dup_uri_from_gid (tdata, tlen, TRACK_FIELD_GID, "track");
-      if (turi)
-        g_ptr_array_add (r->track_uris, turi);
+      if (!turi) continue;
+      g_ptr_array_add (r->track_uris, turi);
+      /* A title by itself misses guest artists on compilations. Let the
+       * existing batched track lookup fill any incomplete release. */
+      if (!r->needs_track_metadata && !append_track_terms (songs, tdata, tlen))
+        r->needs_track_metadata = TRUE;
     }
   }
-
+  if (!r->needs_track_metadata && songs->len) {
+    if (terms->len) g_string_append_c (terms, '\n');
+    g_string_append_len (terms, songs->str, songs->len);
+  }
+  if (terms->len)
+    r->search_terms = g_utf8_casefold (terms->str, terms->len);
   g_ptr_array_add (out, r);
 }
 

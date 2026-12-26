@@ -162,8 +162,7 @@ eq_draw (GtkDrawingArea *area, cairo_t *cr, int width, int height, gpointer user
   gdouble origin = CLAMP (width - (text_width + EQ_WIDTH) / 2.0,
                           0.0, MAX (0, width - EQ_WIDTH));
 
-  spotifygtk_playback_bars_paint (cr, origin, seconds, height);
-
+  spotifygtk_playback_bars_paint (area, cr, origin, seconds, height);
 }
 
 static gboolean
@@ -260,15 +259,7 @@ on_row_cover_loaded (GdkTexture *texture, gpointer user_data)
   gtk_widget_set_visible (GTK_WIDGET (self->track_num), FALSE);
 }
 
-/*
- * Liked state. Shown only when liked -- a green heart means saved, nothing
- * means not, which is all a list needs to say. The action lives in the context
- * menu, where it can name what it will do rather than relying on the reader to
- * infer it from a filled or hollow shape.
- *
- * No logic behind this yet: nothing calls it, so every row reads unliked until
- * a collection read is wired up.
- */
+/* The filled heart marks saved tracks. The context menu toggles it. */
 void
 spotifygtk_track_row_set_liked (SpotifyGtkTrackRow *self, gboolean liked)
 {
@@ -565,6 +556,7 @@ spotifygtk_track_row_init (SpotifyGtkTrackRow *self)
   /* Equaliser, immediately right of the duration. Hidden unless this row is
    * the one playing. */
   self->eq_area = gtk_drawing_area_new ();
+  gtk_widget_add_css_class (self->eq_area, "playback-indicator");
   g_signal_connect (self->eq_area, "map", G_CALLBACK (on_eq_mapped), self);
   g_signal_connect (self->eq_area, "unmap", G_CALLBACK (on_eq_unmapped), self);
   gtk_widget_set_size_request (self->eq_area, EQ_WIDTH, EQ_HEIGHT);

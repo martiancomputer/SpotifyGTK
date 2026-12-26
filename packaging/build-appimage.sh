@@ -188,23 +188,9 @@ export OUTPUT="$OUT/spotifygtk-${VERSION}-release-linux-arch-x86-64.appimage"
 # DEPLOY_GTK_VERSION tells the plugin which stack to collect; without it the
 # plugin guesses and can bundle GTK3 alongside, which bloats the image and can
 # load the wrong theme engine at runtime.
-# Keep GTK's own icon theme (used by controls), but do not package the
-# unfinished SpotifyGTK application icon. AppImage launchers still require an
-# Icon key, so use the standard generic executable icon until the final art is
-# ready.
-rm -f "$APPDIR/usr/share/icons/hicolor/scalable/apps/$ID.svg"
-sed -i 's/^Icon=.*/Icon=application-x-executable/' \
-  "$APPDIR/usr/share/applications/$ID.desktop"
-generic_icon="$(find /usr/share/icons -type f \
-  -path '*/mimetypes/application-x-executable.png' -print -quit 2>/dev/null)"
-if [[ -z "$generic_icon" ]]; then
-  echo 'error: the generic Adwaita executable icon is unavailable' >&2
-  exit 1
-fi
-install -D "$generic_icon" \
-  "$APPDIR/usr/share/icons/hicolor/256x256/apps/application-x-executable.png"
 DEPLOY_GTK_VERSION=4 "$TOOLS/linuxdeploy" \
   --appdir "$APPDIR" \
+  --icon-file "$APPDIR/usr/share/icons/hicolor/256x256/apps/$ID.png" \
   --plugin gtk \
   --desktop-file "$APPDIR/usr/share/applications/$ID.desktop"
 

@@ -13,6 +13,35 @@ static SoupMessage *loopback_message_new (const gchar *method, const gchar *url)
 #include "../src/spotify/cdn.c"
 #undef soup_message_new
 
+static void
+test_album_search_credits (void)
+{
+  const guint8 gid[16] = {1};
+  g_autoptr(GByteArray) album = g_byte_array_new ();
+  g_autoptr(GByteArray) disc = g_byte_array_new ();
+  g_autoptr(GByteArray) track = g_byte_array_new ();
+  g_autoptr(GByteArray) artist = g_byte_array_new ();
+  pb_write_bytes_field (album, 1, gid, sizeof gid);
+  pb_write_bytes_field (artist, 2, (const guint8 *) "Various", 7);
+  pb_write_message_field (album, 3, artist->data, artist->len);
+  pb_write_bytes_field (track, 1, gid, sizeof gid);
+  pb_write_bytes_field (track, 2, (const guint8 *) "Trouble in Paradise", 19);
+  const gchar *credits[] = { "Lead", "BlackGummy" };
+  for (guint i = 0; i < G_N_ELEMENTS (credits); i++) {
+    g_byte_array_set_size (artist, 0);
+    pb_write_bytes_field (artist, 2, (const guint8 *) credits[i], strlen (credits[i]));
+    pb_write_message_field (track, 4, artist->data, artist->len);
+  }
+  pb_write_message_field (disc, 3, track->data, track->len);
+  pb_write_message_field (album, 11, disc->data, disc->len);
+  g_autoptr(GPtrArray) releases = g_ptr_array_new_with_free_func ((GDestroyNotify) spotifygtk_release_free);
+  on_album_entity (album->data, album->len, releases);
+  g_assert_cmpuint (releases->len, ==, 1);
+  SpotifyRelease *release = releases->pdata[0];
+  g_assert_false (release->needs_track_metadata);
+  g_assert_cmpstr (release->search_terms, ==, "various\ntrouble in paradise\nlead\nblackgummy");
+}
+
 #define TRACK_COUNT 2000
 #define JSON_PADDING (2 * 1024 * 1024)
 
@@ -645,6 +674,7 @@ main (int argc, char **argv)
     g_autofree gchar *path = g_strdup_printf ("/playback/http/storage-%u", storage_statuses[i]);
     g_test_add_data_func (path, GUINT_TO_POINTER (storage_statuses[i]), test_storage_status);
   }
+  g_test_add_func ("/spclient/album-search-credits", test_album_search_credits);
   g_test_add_data_func ("/spclient/compression/large-metadata", GUINT_TO_POINTER (200), test_metadata);
   g_test_add_data_func ("/spclient/compression/metadata-http-error", GUINT_TO_POINTER (429), test_metadata);
   g_test_add_data_func ("/spclient/compression/large-context", GUINT_TO_POINTER (200), test_context);

@@ -7,12 +7,14 @@
 
 /* Shared pixel geometry, color, and phases for song rows and media cards. */
 static inline void
-spotifygtk_playback_bars_paint (cairo_t *cr, gdouble origin, gdouble seconds,
-                                gint height)
+spotifygtk_playback_bars_paint (GtkDrawingArea *area, cairo_t *cr, gdouble origin,
+                                gdouble seconds, gint height)
 {
   static const gdouble periods[] = { 0.62, 0.43, 0.81 };
   static const gdouble phases[] = { 0.0, 0.5, 0.25 };
-  cairo_set_source_rgb (cr, 0.114, 0.725, 0.329);
+  GdkRGBA fg;
+  gtk_widget_get_color (GTK_WIDGET (area), &fg);
+  gdk_cairo_set_source_rgba (cr, &fg);
   for (guint i = 0; i < 3; i++)
     {
       gdouble t = seconds / periods[i] + phases[i];
@@ -35,8 +37,7 @@ spotifygtk_playback_indicator_draw (GtkDrawingArea *area, cairo_t *cr,
                                     gint width, gint height, gpointer data)
 {
   SpotifyGtkPlaybackIndicator *state = data;
-  spotifygtk_playback_bars_paint (cr, 0, state->seconds, height);
-  (void)area;
+  spotifygtk_playback_bars_paint (area, cr, 0, state->seconds, height);
   (void)width;
 }
 
@@ -78,6 +79,7 @@ static inline GtkWidget *
 spotifygtk_playback_indicator_new (void)
 {
   GtkWidget *area = gtk_drawing_area_new ();
+  gtk_widget_add_css_class (area, "playback-indicator");
   SpotifyGtkPlaybackIndicator *state = g_new0 (SpotifyGtkPlaybackIndicator, 1);
   g_object_set_data_full (G_OBJECT (area), "playback-indicator", state,
                           g_free);

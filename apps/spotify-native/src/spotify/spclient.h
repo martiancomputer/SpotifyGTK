@@ -258,6 +258,8 @@ typedef struct {
   gchar               *cover_id;    /* hex file_id, widest variant */
   SpotifyReleaseGroup  group;
   GPtrArray           *track_uris;  /* gchar*, in disc then track order */
+  gchar               *search_terms; /* folded album and track credits, track names */
+  gboolean             needs_track_metadata;
 } SpotifyRelease;
 
 void spotifygtk_release_free (SpotifyRelease *release);

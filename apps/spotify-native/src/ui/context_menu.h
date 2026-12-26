@@ -38,6 +38,11 @@ void spotifygtk_context_menu_add (SpotifyGtkContextMenu *menu,
                                   GCallback              cb,
                                   gpointer               cb_data);
 
+/* Removal actions keep their normal appearance until hovered or focused. */
+void spotifygtk_context_menu_add_destructive (SpotifyGtkContextMenu *menu,
+                                             const gchar *label,
+                                             GCallback cb, gpointer cb_data);
+
 /* A non-interactive divider between groups of entries. */
 void spotifygtk_context_menu_add_separator (SpotifyGtkContextMenu *menu);
 

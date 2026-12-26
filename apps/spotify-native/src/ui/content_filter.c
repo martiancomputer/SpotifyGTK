@@ -841,6 +841,7 @@ rebuild_manager (AdwDialog *dialog)
         }
       gtk_box_append (GTK_BOX (box), scopes);
       GtkWidget *remove = gtk_button_new_with_label ("Remove subscription");
+      gtk_widget_add_css_class (remove, "destructive-hover");
       gtk_widget_set_halign (remove, GTK_ALIGN_END);
       gtk_widget_set_sensitive (remove, !s->fetching);
       g_object_set_data (G_OBJECT (remove), "subscription", s);

@@ -122,7 +122,8 @@ check_encoded_imports (void)
     g_autofree gchar *path = g_build_filename (music_dir, names[i], NULL);
     gchar *argv[] = { ffmpeg, "-v", "error", "-y", "-f", "lavfi", "-i",
       "anullsrc=r=48000:cl=stereo", "-t", "0.1", "-c:a",
-      (gchar *) encoders[i], path, NULL };
+      (gchar *) encoders[i], "-metadata", "album_artist=Unknown artist",
+      "-metadata", "artist=BlackGummy", path, NULL };
     gint status = 0;
     g_assert_true (g_spawn_sync (NULL, argv, NULL, 0, NULL, NULL,
                                  NULL, NULL, &status, NULL));
@@ -133,6 +134,7 @@ check_encoded_imports (void)
   const GPtrArray *albums = spotifygtk_local_snapshot_albums (snapshot);
   g_assert_cmpuint (albums->len, ==, 1);
   const SpotifyGtkLocalAlbum *album = g_ptr_array_index ((GPtrArray *) albums, 0);
+  g_assert_nonnull (strstr (album->search_terms, "blackgummy"));
   for (guint i = 0; i < G_N_ELEMENTS (names); i++) {
     gboolean found = FALSE;
     for (guint j = 0; j < album->tracks->len; j++) {
@@ -170,6 +172,8 @@ test_catalog_reconciliation (void)
   g_assert_cmpuint (albums->len, ==, 1);
   const SpotifyGtkLocalAlbum *album = g_ptr_array_index ((GPtrArray *) albums, 0);
   g_assert_cmpstr (album->title, ==, "music");
+  g_assert_nonnull (album->search_terms);
+  g_assert_nonnull (strstr (album->search_terms, "one"));
   g_assert_true (g_str_has_prefix (album->uri, "local:album:"));
   const SpotifyGtkLocalTrack *track = g_ptr_array_index (album->tracks, 0);
   g_assert_cmpint (track->display->duration_ms, ==, 1000);

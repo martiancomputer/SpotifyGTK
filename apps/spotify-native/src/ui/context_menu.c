@@ -48,12 +48,11 @@ watch_entry_hover (GtkWidget *entry)
   gtk_widget_add_controller (entry, motion);
 }
 
-void
-spotifygtk_context_menu_add (SpotifyGtkContextMenu *menu, const gchar *label,
-                             gboolean enabled, const gchar *tooltip,
-                             GCallback cb, gpointer cb_data)
+static GtkWidget *
+add_item (SpotifyGtkContextMenu *menu, const gchar *label, gboolean enabled,
+          const gchar *tooltip, GCallback cb, gpointer cb_data)
 {
-  g_return_if_fail (menu != NULL && label != NULL);
+  g_return_val_if_fail (menu != NULL && label != NULL, NULL);
 
   GtkWidget *button = gtk_button_new_with_label (label);
   gtk_widget_add_css_class (button, "flat");
@@ -73,6 +72,23 @@ spotifygtk_context_menu_add (SpotifyGtkContextMenu *menu, const gchar *label,
 
   if (menu->has_submenu) watch_entry_hover (button);
   gtk_box_append (GTK_BOX (menu->box), button);
+  return button;
+}
+
+void
+spotifygtk_context_menu_add (SpotifyGtkContextMenu *menu, const gchar *label,
+                             gboolean enabled, const gchar *tooltip,
+                             GCallback cb, gpointer cb_data)
+{
+  add_item (menu, label, enabled, tooltip, cb, cb_data);
+}
+
+void
+spotifygtk_context_menu_add_destructive (SpotifyGtkContextMenu *menu,
+                                         const gchar *label, GCallback cb, gpointer cb_data)
+{
+  GtkWidget *button = add_item (menu, label, TRUE, NULL, cb, cb_data);
+  if (button) gtk_widget_add_css_class (button, "destructive-hover");
 }
 
 void

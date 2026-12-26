@@ -124,6 +124,7 @@ struct _SpotifyGtkAlbumItem {
   gchar   *name;
   gchar   *artist;
   gchar   *cover_id;
+  gchar   *search_terms;
 
   /* A card added URI-only, still waiting for its name and cover. See
    * spotifygtk_album_grid_add_pending_card(). */
@@ -141,6 +142,7 @@ spotifygtk_album_item_finalize (GObject *object)
   g_free (self->name);
   g_free (self->artist);
   g_free (self->cover_id);
+  g_free (self->search_terms);
   G_OBJECT_CLASS (spotifygtk_album_item_parent_class)->finalize (object);
 }
 
@@ -418,6 +420,17 @@ on_grid_viewport_changed (GtkAdjustment *adjustment, gpointer data)
   (void) adjustment;
 }
 
+guint
+spotifygtk_album_grid_filtered_count (SpotifyGtkAlbumGrid *self)
+{
+  g_return_val_if_fail (SPOTIFYGTK_IS_ALBUM_GRID (self), 0);
+  if (!self->view) return 0;
+  GtkSelectionModel *selection = self->wrap
+    ? gtk_grid_view_get_model (GTK_GRID_VIEW (self->view))
+    : gtk_list_view_get_model (GTK_LIST_VIEW (self->view));
+  return selection ? g_list_model_get_n_items (G_LIST_MODEL (selection)) : 0;
+}
+
 static gboolean
 grid_model_window (SpotifyGtkAlbumGrid *self, guint *first_out, guint *last_out,
                    gboolean *smooth_out)
@@ -425,10 +438,7 @@ grid_model_window (SpotifyGtkAlbumGrid *self, guint *first_out, guint *last_out,
   if (!self->scroller || !self->view || !self->vadj)
     return FALSE;
 
-  GtkSelectionModel *selection = self->wrap
-    ? gtk_grid_view_get_model (GTK_GRID_VIEW (self->view))
-    : gtk_list_view_get_model (GTK_LIST_VIEW (self->view));
-  guint n = selection ? g_list_model_get_n_items (G_LIST_MODEL (selection)) : 0;
+  guint n = spotifygtk_album_grid_filtered_count (self);
   if (n == 0)
     return FALSE;
 
@@ -515,11 +525,16 @@ album_item_matches_filter (gpointer item, gpointer user_data)
   if (!self->filter_text || !*self->filter_text)
     return TRUE;
 
-  /* A genuinely unresolved artist has no searchable metadata yet, so leave
-   * it visible long enough for the lazy resolver to run. Cached artist names
-   * can be filtered immediately even though their portrait callback is still
-   * pending. */
-  if (album->pending && g_strcmp0 (album->name, "Artist") == 0)
+  /* An artist placeholder is never a match. Library resolves missing
+   * names independently of which cards are currently visible. */
+  if (g_str_has_prefix (album->uri, "spotify:artist:")) {
+    if (album->pending && g_strcmp0 (album->name, "Artist") == 0)
+      return FALSE;
+    g_autofree gchar *name = g_utf8_casefold (album->name, -1);
+    return strstr (name, self->filter_text) != NULL;
+  }
+
+  if (album->search_terms && strstr (album->search_terms, self->filter_text))
     return TRUE;
 
   g_autofree gchar *name = g_utf8_casefold (album->name ? album->name : "", -1);
@@ -1439,8 +1454,7 @@ spotifygtk_album_grid_resolve_card (SpotifyGtkAlbumGrid *self, const gchar *uri,
 
     update_card_metadata (self, item, title, subtitle, cover_id, FALSE);
 
-    /* A pending artist is deliberately visible so its metadata can resolve.
-     * Re-evaluate now that its real searchable name is available. */
+    /* A newly resolved artist may enter the current search results. */
     if (self->filter && self->filter_text && *self->filter_text)
       gtk_filter_changed (GTK_FILTER (self->filter), GTK_FILTER_CHANGE_DIFFERENT);
 
@@ -1655,6 +1669,7 @@ set_card_specs (SpotifyGtkAlbumGrid       *self,
     gboolean changed = FALSE;
     for (guint i = 0; i < n_cards; i++) {
       g_autoptr(SpotifyGtkAlbumItem) item = g_list_model_get_item (G_LIST_MODEL (self->store), i);
+      changed |= g_set_str (&item->search_terms, cards[i].search_terms);
       const gchar *title = cards[i].title ? cards[i].title : cards[i].uri;
       const gchar *subtitle = cards[i].subtitle ? cards[i].subtitle : "";
       gboolean needs_metadata = pending &&
@@ -1672,6 +1687,7 @@ set_card_specs (SpotifyGtkAlbumGrid       *self,
   }
 
   guint previous_count = g_list_model_get_n_items (G_LIST_MODEL (self->store));
+  gboolean terms_changed = FALSE;
   guint common = 0;
   while (common < MIN (previous_count, n_cards))
     {
@@ -1679,6 +1695,7 @@ set_card_specs (SpotifyGtkAlbumGrid       *self,
           = g_list_model_get_item (G_LIST_MODEL (self->store), common);
       if (g_strcmp0 (existing->uri, cards[common].uri))
         break;
+      terms_changed |= g_set_str (&existing->search_terms, cards[common].search_terms);
       update_card_metadata (
           self, existing, cards[common].title ?: cards[common].uri,
           cards[common].subtitle ?: "", cards[common].cover_id,
@@ -1699,6 +1716,7 @@ set_card_specs (SpotifyGtkAlbumGrid       *self,
       SpotifyGtkAlbumItem *item = album_item_new (
           cards[i].uri, cards[i].title ? cards[i].title : cards[i].uri,
           cards[i].subtitle ? cards[i].subtitle : "", cards[i].cover_id);
+      item->search_terms = g_strdup (cards[i].search_terms);
       item->pending
           = pending
             && (g_str_has_prefix (cards[i].uri, "spotify:playlist:")
@@ -1707,6 +1725,8 @@ set_card_specs (SpotifyGtkAlbumGrid       *self,
     }
 
   g_list_store_splice (self->store, common, previous_count - common, items, n);
+  if (terms_changed && self->filter_text && *self->filter_text)
+    gtk_filter_changed (GTK_FILTER (self->filter), GTK_FILTER_CHANGE_DIFFERENT);
   if (self->outer_model) schedule_grid_settle (self);
 
 
@@ -2085,12 +2105,29 @@ album_grid_new (gboolean wrap)
 }
 
 void
+spotifygtk_album_grid_update_search_terms (SpotifyGtkAlbumGrid *self,
+                                           const gchar *uri, const gchar *terms)
+{
+  g_return_if_fail (SPOTIFYGTK_IS_ALBUM_GRID (self) && uri);
+  guint n = g_list_model_get_n_items (G_LIST_MODEL (self->store));
+  for (guint i = 0; i < n; i++) {
+    g_autoptr(SpotifyGtkAlbumItem) item = g_list_model_get_item (G_LIST_MODEL (self->store), i);
+    if (g_strcmp0 (item->uri, uri)) continue;
+    gboolean matched = album_item_matches_filter (item, self);
+    if (g_set_str (&item->search_terms, terms) && matched != album_item_matches_filter (item, self))
+      gtk_filter_changed (GTK_FILTER (self->filter), GTK_FILTER_CHANGE_DIFFERENT);
+    return;
+  }
+}
+
+void
 spotifygtk_album_grid_set_filter_text (SpotifyGtkAlbumGrid *self,
                                        const gchar         *text)
 {
   g_return_if_fail (SPOTIFYGTK_IS_ALBUM_GRID (self));
 
   g_autofree gchar *folded = g_utf8_casefold (text ? text : "", -1);
+  g_strstrip (folded);
   if (g_strcmp0 (self->filter_text, folded) == 0)
     return;
   g_free (self->filter_text);

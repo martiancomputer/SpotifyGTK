@@ -50,9 +50,8 @@ void spotifygtk_track_list_set_liked_set (SpotifyGtkTrackList *self, GHashTable 
 void spotifygtk_track_list_refresh_liked (SpotifyGtkTrackList *self);
 
 /*
- * The playlist this list is showing, or NULL for anything else. Only the track
- * context menu reads it, to offer removal from that playlist instead of
- * addition to some other one.
+ * The playlist this list is showing, or NULL for anything else. Used for the row
+ * context menu and the empty state after removing the last track.
  */
 void spotifygtk_track_list_set_playlist_uri (SpotifyGtkTrackList *self, const gchar *uri);
 const gchar *spotifygtk_track_list_get_playlist_uri (SpotifyGtkTrackList *self);

@@ -64,7 +64,6 @@ void spotifygtk_context_page_load (SpotifyGtkContextPage *self,
 const gchar *spotifygtk_context_page_title (SpotifyGtkContextPage *self);
 void spotifygtk_context_page_update_title (SpotifyGtkContextPage *self, const gchar *uri,
                                            const gchar *name);
-GtkWidget *spotifygtk_context_page_playlist_thumbnail (SpotifyGtkContextPage *self);
 void spotifygtk_context_page_position_notice (SpotifyGtkContextPage *self, GtkWidget *notice);
 void spotifygtk_context_page_refresh_playlist (SpotifyGtkContextPage *self);
 void spotifygtk_context_page_playlist_changed (SpotifyGtkContextPage *self, const gchar *uri);

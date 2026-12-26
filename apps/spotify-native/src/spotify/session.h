@@ -274,13 +274,17 @@ typedef struct {
   SpotifyReleaseGroup  group;
   gchar               *cover_id;
   GPtrArray           *tracks;  /* SpotifyNativeTrack*, in running order */
+  /* Library search retains folded song titles and credits after resolving track IDs. */
+  GPtrArray           *track_uris;
+  gchar               *search_terms;
+  guint32              track_signature;
 } SpotifyNativeRelease;
 
 void spotifygtk_native_release_free (SpotifyNativeRelease *release);
 
 /*
  * Metadata for albums the caller already has URIs for -- name, year, cover.
- * One batched request; the returned releases carry no tracks.
+ * Batched requests return track IDs without full playback records.
  *
  * For the library's saved albums, which come out of the collection rather than
  * out of any artist.

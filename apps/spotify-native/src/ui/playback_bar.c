@@ -1115,14 +1115,7 @@ spotifygtk_playback_bar_set_liked (SpotifyGtkPlaybackBar *self, gboolean liked)
   g_return_if_fail (SPOTIFYGTK_IS_PLAYBACK_BAR (self));
 
   self->liked = liked;
-  /*
-   * A real pair now. Adwaita ships no outline heart to go with
-   * emblem-favorite-symbolic (only starred/non-starred, a different visual
-   * language), so one is compiled in -- see src/ui/icons/. Carrying the state
-   * in colour alone was weak here because the accent colour *is* green: a
-   * filled grey heart and a filled green heart differ only in hue, while a
-   * stroked outline reads as unset at a glance.
-   */
+  /* Shape distinguishes saved tracks in every palette. */
   gtk_button_set_icon_name (self->like_btn,
                             liked ? "spotifygtk-heart-filled-symbolic"
                                   : "spotifygtk-heart-outline-symbolic");

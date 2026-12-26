@@ -1,7 +1,10 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <gresources>
+  <gresource prefix="/com/github/spotifygtk/SpotifyNative">
+    <file alias="startup.png">../../data/icons/512.png</file>
+  </gresource>
   <gresource prefix="/com/github/spotifygtk/SpotifyNative/icons/scalable/apps">
-    <file alias="com.github.spotifygtk.SpotifyNative.svg">../../data/com.github.spotifygtk.SpotifyNative.svg</file>
+    <file compressed="true" alias="com.github.spotifygtk.SpotifyNative.svg">../../data/com.github.spotifygtk.SpotifyNative.svg</file>
   </gresource>
   <gresource prefix="/com/github/spotifygtk/SpotifyNative/icons/scalable/status">
     <file preprocess="xml-stripblanks" alias="spotifygtk-vinyl-record.svg">icons/vinyl-record.svg</file>

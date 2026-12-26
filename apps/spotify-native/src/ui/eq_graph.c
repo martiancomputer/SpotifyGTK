@@ -246,9 +246,6 @@ draw_func (GtkDrawingArea *area, cairo_t *cr, int width, int height, gpointer da
    */
   GdkRGBA bg = { 1.0 - fg.red, 1.0 - fg.green, 1.0 - fg.blue, 1.0 };
 
-
-  const gdouble ar = 0.114, ag = 0.725, ab = 0.329;   /* @accent #1db954 */
-
   /* Static layer: panel, grid and labels. Redrawn only when the size changes. */
   /*
    * Rebuild on a palette change as well as a resize.
@@ -341,8 +338,8 @@ draw_func (GtkDrawingArea *area, cairo_t *cr, int width, int height, gpointer da
   cairo_close_path (cr);
 
   cairo_pattern_t *grad = cairo_pattern_create_linear (0, plot_top, 0, plot_bot);
-  cairo_pattern_add_color_stop_rgba (grad, 0.0, ar, ag, ab, 0.34);
-  cairo_pattern_add_color_stop_rgba (grad, 1.0, ar, ag, ab, 0.02);
+  cairo_pattern_add_color_stop_rgba (grad, 0.0, fg.red, fg.green, fg.blue, 0.34);
+  cairo_pattern_add_color_stop_rgba (grad, 1.0, fg.red, fg.green, fg.blue, 0.02);
   cairo_set_source (cr, grad);
   cairo_fill (cr);
   cairo_pattern_destroy (grad);
@@ -351,7 +348,7 @@ draw_func (GtkDrawingArea *area, cairo_t *cr, int width, int height, gpointer da
    * response trace does, instead of reading as a flat vector line. */
   cairo_new_path (cr);
   cairo_append_path (cr, curve);
-  cairo_set_source_rgba (cr, ar, ag, ab, 0.18);
+  cairo_set_source_rgba (cr, fg.red, fg.green, fg.blue, 0.18);
   cairo_set_line_width (cr, 6.0);
   cairo_set_line_join (cr, CAIRO_LINE_JOIN_ROUND);
   cairo_stroke (cr);
@@ -359,7 +356,7 @@ draw_func (GtkDrawingArea *area, cairo_t *cr, int width, int height, gpointer da
   cairo_new_path (cr);
   cairo_append_path (cr, curve);
   cairo_path_destroy (curve);
-  cairo_set_source_rgba (cr, ar, ag, ab, 0.98);
+  cairo_set_source_rgba (cr, fg.red, fg.green, fg.blue, 0.98);
   cairo_set_line_width (cr, 2.0);
   cairo_set_line_join (cr, CAIRO_LINE_JOIN_ROUND);
   cairo_stroke (cr);
@@ -374,7 +371,7 @@ draw_func (GtkDrawingArea *area, cairo_t *cr, int width, int height, gpointer da
     cairo_save (cr);
     cairo_rectangle (cr, x0, plot_top, x1 - x0, plot_bot - plot_top);
     cairo_clip (cr);
-    cairo_set_source_rgba (cr, ar, ag, ab, 0.22);
+    cairo_set_source_rgba (cr, fg.red, fg.green, fg.blue, 0.22);
     cairo_set_line_width (cr, 1.0);
     cairo_move_to (cr, fx, plot_top);
     cairo_line_to (cr, fx, plot_bot);
@@ -390,7 +387,7 @@ draw_func (GtkDrawingArea *area, cairo_t *cr, int width, int height, gpointer da
     gboolean hot = (b == self->active_band || b == self->hover_band);
     gdouble  r   = hot ? HANDLE_R + 1.5 : HANDLE_R;
 
-    cairo_set_source_rgba (cr, ar, ag, ab, 1.0);
+    cairo_set_source_rgba (cr, fg.red, fg.green, fg.blue, 1.0);
     cairo_arc (cr, x, y, r, 0, 2 * G_PI);
     cairo_fill (cr);
 
@@ -421,7 +418,7 @@ draw_func (GtkDrawingArea *area, cairo_t *cr, int width, int height, gpointer da
     rounded_rect (cr, bx - 7.0, by - 2.0, ext.width + 14.0, ext.height + 10.0, 4.0);
     cairo_fill (cr);
 
-    cairo_set_source_rgba (cr, ar, ag, ab, 1.0);
+    cairo_set_source_rgba (cr, fg.red, fg.green, fg.blue, 1.0);
     cairo_move_to (cr, bx, by + ext.height + 2.0);
     cairo_show_text (cr, txt);
   }

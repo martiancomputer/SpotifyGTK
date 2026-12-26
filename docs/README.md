@@ -284,8 +284,15 @@ Liked Songs is paged through collection-v2. Date-added keeps the collection's
 newest-first order because `added_at` is present in that response; Length and
 A–Z are local sorts. Shared liked URI state keeps rows, menus and the playback
 bar consistent. Library resolves saved album URIs in batches and separates
-albums, EPs, singles and followed artists. Artist names use a small persistent
-metadata index.
+albums, EPs, singles and followed artists. The Library filter matches release
+names, song titles and artist credits. Separate lines in the search index keep
+phrases from matching across two different songs. Saved albums use batched
+metadata lookups, and the local scan indexes album artists and performers.
+In All and Playlists, the filter also checks the songs and performers in
+each playlist. Device entries stay local. Spotify playlist metadata loads
+one playlist at a time while the filter is active, with the same 10,000-track
+ceiling as adding a playlist to the queue. All also includes followed artists.
+Switching categories keeps the query and applies it to the selected category.
 
 Local Files adds a separate Library filter; All interleaves saved releases and
 local albums by their saved/modified date. Settings accepts multiple music
@@ -309,8 +316,7 @@ filtered first. Playlist cards resolve names and artwork from the playlist
 metadata as they enter the viewport. A missing cover uses the same grayscale
 crossed-photo symbol as other media. The playlist menu reuses the existing
 rename and cover editors, and checks ownership before offering changes.
-The removal dialog reuses the displayed thumbnail or requests a small one
-through the shared artwork loader for compact headers.
+The removal dialog identifies the playlist by name and defaults to Cancel.
 
 ## Playback and Connect
 
@@ -426,7 +432,7 @@ an explicit `GSK_RENDERER` environment value takes precedence.
 
 | Section / control | Stored key | Values | What it changes | When it applies |
 |---|---|---|---|---|
-| Interface → Theme | `theme` | Dark, White, Milk, Dark+ | Selects the application palette. Accent green is reserved for state such as liked, followed, pinned and selected items. | Immediately; CSS is reloaded. |
+| Interface → Theme | `theme` | Dark, White, Milk, Dark+ | Selects the application palette. Saved items, pins and playback indicators use the theme’s text color. | Immediately; CSS is reloaded. |
 | Interface → Previews | `media-mode` | Media, Now playing only, None | Controls which artwork surfaces may request covers. “Now playing only” prevents list/grid artwork work; “None” prevents artwork requests altogether. | Immediately for new requests; existing images are released by the loader. |
 | Interface → Expanded album and playlist view | `compact-mode` | Off (compact, default), On (expanded) | The toggle enables a scrolling artwork-led hero: cover at left, type and title at right, then the save action and release metadata on one line, followed by a divider and numbered tracks. Off keeps the short header and row covers. It also selects the corresponding search presentation. The hero cover is only decoded and retained while expanded; both views share one virtualized track list. | Immediately and retained across launches. |
 | Interface → Page crossfade | `page-crossfade` | Off/On (default On) | Fades between main pages. With it off, pages switch instantly. Outgoing artwork is released after the destination's first painted frame, or once the crossfade completes. | Immediately and retained across launches. |

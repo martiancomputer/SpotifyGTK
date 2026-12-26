@@ -128,6 +128,12 @@ release CPU, memory, frame-time, or latency measurements.
   edge-to-edge bars across settings pages or dialogs. Place each action beside
   its related control or in a compact action row, normally aligned to the right;
   group related actions together and keep consistent padding and spacing.
+- In playlist dialogs, use 18–24 logical pixels above the heading and match
+  bottom padding to the side margins (24 px at normal size). Leave 12–16 px
+  from the heading to the first control when there is no subtitle. With a
+  subtitle, leave 4–8 px between the text lines and 12–16 px below the hint.
+  Count libadwaita’s built-in spacing together with widget margins. Check the
+  rendered gaps at every step, including create and change-cover dialogs.
 - Keep related typography tightly grouped: album/playlist type labels belong
   close to their display titles. Reserve larger gaps for separate sections or
   control rows, rather than empty space inside a heading.

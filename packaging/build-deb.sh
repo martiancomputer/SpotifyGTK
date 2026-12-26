@@ -129,11 +129,6 @@ else
   echo "Depends: glib-networking, libadwaita-1-0, libsoup-3.0-0, libjson-glib-1.0-0, libogg0, libvorbis0a, libvorbisfile3" >> "$STAGE/DEBIAN/control"
 fi
 
-# Avoid using the system app icon until the finalized design is ready. GTK's
-# symbolic theme assets remain bundled separately in portable formats.
-sed -i '/^Icon=/d' "$STAGE/usr/share/applications/"*.desktop
-rm -f "$STAGE/usr/share/icons/hicolor/scalable/apps/com.github.spotifygtk.SpotifyNative.svg"
-
 # Trigger the caches a desktop needs refreshed; without these the launcher
 # entry and icon do not appear until something else happens to rebuild them.
 cat > "$STAGE/DEBIAN/triggers" <<'EOF'

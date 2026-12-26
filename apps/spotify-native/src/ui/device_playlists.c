@@ -507,6 +507,30 @@ spotifygtk_device_playlist_info_free (SpotifyGtkDevicePlaylistInfo *info)
   g_free (info);
 }
 
+gchar *
+spotifygtk_playlist_search_terms (SpotifyGtkDevicePlaylists *self,
+                                  const gchar *uri, GPtrArray *tracks)
+{
+  DevicePlaylist *local = self && uri ? g_hash_table_lookup (self->lists, uri) : NULL;
+  if (!local && !tracks) return NULL;
+  GPtrArray *sources[] = { local ? local->tracks : NULL, tracks };
+  g_autoptr(GString) terms = g_string_new (NULL);
+  for (guint i = 0; i < G_N_ELEMENTS (sources); i++) {
+    GPtrArray *rows = sources[i];
+    for (guint j = 0; rows && j < rows->len; j++) {
+      const SpotifyNativeTrack *track = rows->pdata[j];
+      if (!track) continue;
+      const gchar *fields[] = { track->name, track->artists };
+      for (guint k = 0; k < G_N_ELEMENTS (fields); k++) {
+        if (!fields[k] || !*fields[k]) continue;
+        if (terms->len) g_string_append_c (terms, '\n');
+        g_string_append (terms, fields[k]);
+      }
+    }
+  }
+  return terms->len ? g_utf8_casefold (terms->str, terms->len) : NULL;
+}
+
 GPtrArray *
 spotifygtk_device_playlists_list (SpotifyGtkDevicePlaylists *self)
 {

@@ -33,6 +33,7 @@ typedef struct {
   gchar *cover_id;
   gint year;
   gint64 added_at;
+  gchar *search_terms; /* folded title and artist fields */
   GPtrArray *tracks; /* borrowed SpotifyGtkLocalTrack*, snapshot owns them */
 } SpotifyGtkLocalAlbum;
 

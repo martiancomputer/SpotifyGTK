@@ -71,6 +71,12 @@ test_mixed_playlist_and_overlay (void)
   g_assert_false (spotifygtk_device_playlists_add (store, spotify_list, &remote));
   g_assert_true (spotifygtk_device_playlists_add (store, spotify_list, &local));
   spotifygtk_device_playlists_set_overlay_name (store, spotify_list, "Remote with local");
+  g_autoptr(GPtrArray) remote_rows = g_ptr_array_new ();
+  g_ptr_array_add (remote_rows, &remote);
+  g_autofree gchar *terms = spotifygtk_playlist_search_terms (store, spotify_list, remote_rows);
+  g_assert_cmpstr (terms, ==, "local\nartist\nspotify\nartist");
+  g_autofree gchar *server_only = spotifygtk_playlist_search_terms (NULL, NULL, remote_rows);
+  g_assert_cmpstr (server_only, ==, "spotify\nartist");
   g_autoptr(GPtrArray) listed = spotifygtk_device_playlists_list (store);
   gboolean found_overlay = FALSE;
   gint64 created_at = 0;

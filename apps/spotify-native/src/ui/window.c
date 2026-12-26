@@ -27,6 +27,7 @@
 #include "../audio/output.h"
 #include "../audio/sink.h"
 #include "../spotify/connect_options.h"
+#include "app_logo.h"
 #include "artist_page.h"
 #include "collection_sync.h"
 #include "config.h"
@@ -2818,6 +2819,28 @@ on_playlists_timeout (gpointer user_data)
   return G_SOURCE_REMOVE;
 }
 
+/* Device tracks are already in memory, including local additions to Spotify
+ * playlists. Search their metadata without constructing merged playback rows. */
+static void
+publish_library_playlists (SpotifyGtkNativeWindow *self, SpotifyGtkCardSpec *cards, guint count)
+{
+  for (guint i = 0; i < count; i++)
+    cards[i].search_terms = spotifygtk_playlist_search_terms (self->device_playlists,
+                                                             cards[i].uri, NULL);
+  spotifygtk_library_page_set_playlists (self->library_page, cards, count);
+  for (guint i = 0; i < count; i++) {
+    g_free ((gchar *) cards[i].search_terms);
+    cards[i].search_terms = NULL;
+  }
+}
+
+static void
+refresh_playlist_search (SpotifyGtkNativeWindow *self, const gchar *uri)
+{
+  g_autofree gchar *terms = spotifygtk_playlist_search_terms (self->device_playlists, uri, NULL);
+  spotifygtk_library_page_playlist_changed (self->library_page, uri, terms);
+}
+
 static void
 on_page_playlists_listed (gboolean ok, gint32 status, SpotifyPlaylistEntry *entries,
                           guint n_entries, gpointer user_data)
@@ -2924,7 +2947,7 @@ on_page_playlists_listed (gboolean ok, gint32 status, SpotifyPlaylistEntry *entr
    * appending each entry makes GridView revalidate its layout N times before
    * the first frame and can leave that work running until a resize. */
   spotifygtk_album_grid_set_pending_cards (self->playlists_grid, cards, added);
-  spotifygtk_library_page_set_playlists (self->library_page, cards, added);
+  publish_library_playlists (self, cards, added);
 
   if (added == 0)
     set_playlists_status (self, ok ? "No playlists yet." :
@@ -3002,7 +3025,7 @@ reload_playlists (SpotifyGtkNativeWindow *self)
     }
     if (self->playlists_grid)
       spotifygtk_album_grid_set_cards (self->playlists_grid, cards, device->len);
-    spotifygtk_library_page_set_playlists (self->library_page, cards, device->len);
+    publish_library_playlists (self, cards, device->len);
     set_playlists_status (self, device->len ? NULL : "No device playlists yet.");
     return;
   }
@@ -3048,7 +3071,7 @@ reload_playlists (SpotifyGtkNativeWindow *self)
  * may hold the same track twice; playlist.c reconciles it with what the server
  * returns and refuses if it cannot.
  */
-typedef struct { GWeakRef win; gchar *uri; gint position; } RemoveTrackOp;
+typedef struct { GWeakRef win; gchar *playlist; gint position; guint generation; } RemoveTrackOp;
 
 static void
 on_track_removed_from_playlist (gboolean ok, gint32 status, gpointer user_data)
@@ -3056,19 +3079,22 @@ on_track_removed_from_playlist (gboolean ok, gint32 status, gpointer user_data)
   RemoveTrackOp *op = user_data;
   g_autoptr(SpotifyGtkNativeWindow) self = g_weak_ref_get (&op->win);
 
-  if (self && ok) {
-    /* Drop the row rather than reloading: the page is already right except for
-     * this one entry, and a reload loses the scroll position. */
-    spotifygtk_track_list_remove_position (
-      spotifygtk_context_page_get_list (self->context_page), (guint) op->position);
-    note_local_write (self);
-  } else if (self) {
-    g_warning ("window: could not remove %s from the playlist (status %d)",
-               op->uri, status);
+  if (ok)
+    spotifygtk_catalog_context_invalidate (op->playlist);
+  if (self && self->account_generation == op->generation) {
+    if (ok) {
+      SpotifyGtkTrackList *list = spotifygtk_context_page_get_list (self->context_page);
+      if (!g_strcmp0 (op->playlist, spotifygtk_track_list_get_playlist_uri (list)))
+        spotifygtk_track_list_remove_position (list, (guint) op->position);
+      spotifygtk_context_page_playlist_changed (self->context_page, op->playlist);
+      refresh_playlist_search (self, op->playlist);
+      note_local_write (self);
+    } else {
+      g_warning ("window: could not remove track from playlist (status %d)", status);
+    }
   }
-
   g_weak_ref_clear (&op->win);
-  g_free (op->uri);
+  g_free (op->playlist);
   g_free (op);
 }
 
@@ -3228,8 +3254,10 @@ on_list_remove_from_playlist (SpotifyGtkTrackList *list, gpointer track_ptr,
       g_str_has_prefix (track->uri, "local:track:")) {
     gint device_index = spotifygtk_track_list_device_index_at (list, position);
     if (device_index >= 0 && spotifygtk_device_playlists_remove_at (
-          self->device_playlists, playlist, (guint) device_index, track->uri))
+          self->device_playlists, playlist, (guint) device_index, track->uri)) {
       spotifygtk_track_list_remove_position (list, (guint) position);
+      refresh_playlist_search (self, playlist);
+    }
     return;
   }
 
@@ -3239,7 +3267,8 @@ on_list_remove_from_playlist (SpotifyGtkTrackList *list, gpointer track_ptr,
 
   RemoveTrackOp *op = g_new0 (RemoveTrackOp, 1);
   g_weak_ref_init (&op->win, self);
-  op->uri = g_strdup (track->uri);
+  op->playlist = g_strdup (playlist);
+  op->generation = self->account_generation;
   op->position = position;
 
   spotifygtk_playlist_remove_track (m, playlist, track->uri,
@@ -3485,6 +3514,7 @@ on_playlist_pick_add_done (gboolean ok, gint32 status, gpointer data)
     spotifygtk_catalog_context_invalidate (add->playlist_uri);
     if (window && window->account_generation == add->account_generation) {
       note_local_write (window);
+      refresh_playlist_search (window, add->playlist_uri);
       spotifygtk_context_page_playlist_track_added (
           window->context_page, add->playlist_uri, add->track);
     }
@@ -3535,6 +3565,7 @@ pick_add_track (PlaylistPick *pick, SpotifyGtkTrackItem *item)
     }
     if (g_str_has_prefix (uri, "spotify:playlist:"))
       spotifygtk_device_playlists_set_overlay_name (pick->window->device_playlists, uri, destination->name);
+    refresh_playlist_search (pick->window, uri);
     pick->window->playlists_loaded = FALSE;
     notice_show (pick->window->feedback, NOTICE_SUCCESS, NULL, "Song added to playlist", NULL, NULL);
   } else {
@@ -4980,10 +5011,7 @@ confirm_playlist_removal (SpotifyGtkNativeWindow *self, const gchar *uri, gboole
   adw_alert_dialog_set_prefer_wide_layout (alert, TRUE);
 #endif
   adw_alert_dialog_set_heading_use_markup (alert, FALSE);
-  GtkWidget *preview = gtk_box_new (GTK_ORIENTATION_VERTICAL, 0);
-  gtk_widget_set_size_request (preview, 320, -1);
-  gtk_box_append (GTK_BOX (preview), spotifygtk_context_page_playlist_thumbnail (self->context_page));
-  adw_alert_dialog_set_extra_child (alert, preview);
+  gtk_widget_add_css_class (GTK_WIDGET (alert), "playlist-removal");
   adw_alert_dialog_add_responses (alert, "cancel", "Cancel",
                                   "remove", device ? "Delete playlist" : "Remove playlist", NULL);
   adw_alert_dialog_set_response_appearance (alert, "remove", ADW_RESPONSE_DESTRUCTIVE);
@@ -5082,9 +5110,9 @@ on_header_action (GtkWidget *anchor, const gchar *uri, const gchar *kind, gpoint
   spotifygtk_context_menu_add (menu, "Change cover", TRUE, NULL,
                                G_CALLBACK (playlist_menu_chosen), GINT_TO_POINTER (PLAYLIST_COVER));
   spotifygtk_context_menu_add_separator (menu);
-  spotifygtk_context_menu_add (menu, target->device ? "Delete playlist" : "Remove playlist",
-                               TRUE, NULL, G_CALLBACK (playlist_menu_chosen),
-                               GINT_TO_POINTER (PLAYLIST_REMOVE));
+  spotifygtk_context_menu_add_destructive (menu,
+    target->device ? "Delete playlist" : "Remove playlist",
+    G_CALLBACK (playlist_menu_chosen), GINT_TO_POINTER (PLAYLIST_REMOVE));
   spotifygtk_context_menu_present (menu, anchor, gtk_widget_get_width (anchor) / 2,
                                    gtk_widget_get_height (anchor), target, playlist_target_free);
 }
@@ -6655,6 +6683,14 @@ on_new_device_playlist (GtkButton *button, gpointer user_data)
 }
 
 static void
+on_library_playlists_requested (SpotifyGtkLibraryPage *page, SpotifyGtkNativeWindow *self)
+{
+  if (!self->playlists_loaded && !self->playlists_loading)
+    reload_playlists (self);
+  (void) page;
+}
+
+static void
 on_library_new_playlist (SpotifyGtkLibraryPage *page, gpointer user_data)
 {
   show_playlist_create_dialog (user_data);
@@ -7192,7 +7228,7 @@ on_player_position_changed (SpotifyNativePlayerService *player,
  * bar left no way to close or resize the window while signed out.
  *
  * Styled from the same @-colours as everything else — @bg_content ground,
- * @accent for the button — rather than a login-specific palette.
+ * @fg for the button — rather than a login-specific palette.
  */
 static void
 on_auth_completed (NativeAuth *auth, gboolean success, gpointer user_data)
@@ -7328,6 +7364,7 @@ check_playlist_action (GtkButton *button, SpotifyGtkNativeWindow *self)
   notice_hide (self->feedback);
   spotifygtk_catalog_context_invalidate (uri);
   spotifygtk_context_page_playlist_changed (self->context_page, uri);
+  refresh_playlist_search (self, uri);
   g_autofree gchar *name = NULL, *cover = NULL;
   spotifygtk_catalog_card_get (uri, &name, &cover);
   navigate_to_context (self, uri, name ? name : "Playlist", "Playlist");
@@ -7395,9 +7432,13 @@ build_login_gate (SpotifyGtkNativeWindow *self)
   gtk_widget_set_valign (centre, GTK_ALIGN_CENTER);
   gtk_widget_set_vexpand (centre, TRUE);
 
+  GtkWidget *heading = gtk_box_new (GTK_ORIENTATION_VERTICAL, 0);
+  gtk_box_append (GTK_BOX (heading), spotifygtk_app_logo_new (160));
+
   GtkWidget *title = gtk_label_new ("SpotifyGTK");
   gtk_widget_add_css_class (title, "title-text");
-  gtk_box_append (GTK_BOX (centre), title);
+  gtk_box_append (GTK_BOX (heading), title);
+  gtk_box_append (GTK_BOX (centre), heading);
 
   GtkWidget *blurb = gtk_label_new (
     "Sign in with your Spotify account to load your library and play music.");
@@ -7496,6 +7537,10 @@ on_logout_choice (GObject *source, GAsyncResult *result, gpointer user_data)
   cancel_connect_request (self);
   spotifygtk_playback_bar_close_connect_dialog (self->playback_bar);
   spotifygtk_home_page_set_session (self->home_page, NULL);
+  self->playlists_generation++;
+  self->playlists_loaded = self->playlists_loading = FALSE;
+  g_clear_handle_id (&self->playlists_timeout_id, g_source_remove);
+  set_loading_source (self, self->playlists_grid, FALSE);
   spotifygtk_library_page_set_session (self->library_page, NULL);
   spotifygtk_native_session_disconnect (self->session);
   spotifygtk_context_page_set_session (self->context_page, NULL);
@@ -8012,22 +8057,8 @@ navigate_to_context (SpotifyGtkNativeWindow *self, const gchar *uri,
 
 /* === Theming ===================================================== */
 /*
- * The reference design is one dark stylesheet; White and Milk are the same
- * rules over a different palette. To stop the three from drifting, the rule
- * body below is written once against named colours (@bg_chrome, @accent, …)
- * and each theme supplies only the palette that defines them — so a rule
- * added or tweaked once takes effect in all three.
- *
- * Controls and sliders share the same palette across all four themes.
- *
- *   @bg_chrome  window chrome / playback bar (deepest)
- *   @bg_panel   sidebar / now-playing panel
- *   @bg_content main content
- *   @bg_card    cards and rows
- *   @accent     green, and genuinely only for state: liked, followed, pinned,
- *               the active toggle, the selected sidebar row. Anything merely
- *               decorative or structural takes an @fg tone instead, which is
- *               why the progress fill and the equaliser bars are not green.
+ * All four themes share these rules. The current foreground also marks
+ * saved, pinned and active controls. Shape and weight distinguish states.
  */
 
 /* The shared rule body. Every colour is an @-name resolved by the palette
@@ -8070,7 +8101,7 @@ static const gchar *theme_body =
   /* Login gate: opaque so nothing shows through, and drawn from the same
    * palette as the rest of the UI rather than a sign-in-specific one. */
   ".login-gate { background-color: @bg_content; }"
-  ".login-button { background-color: @accent; color: @on_accent;"
+  ".login-button { background-color: @fg; color: @on_accent;"
   "  font-size: 15px; font-weight: 700; border-radius: 999px;"
   "  padding: 12px 34px; min-height: 0;"
   "  transition: background-color 140ms ease; }"
@@ -8152,13 +8183,13 @@ static const gchar *theme_body =
   ".sidebar-item:hover { background-color: @bg_card; }"
   ".sidebar-item:selected { background-color: @bg_selected; }"
   ".sidebar-item:selected label { color: @fg_strong; font-weight: 600; }"
-  ".sidebar-item:selected image { color: @accent; }"
+  ".sidebar-item:selected image { color: @fg; }"
   ".sidebar-heading { color: @fg_dimmer; font-size: 12px; font-weight: 700;"
   "  letter-spacing: 0.6px; }"
   ".pinned-card { background-color: transparent; border-radius: 8px;"
   "  margin: 1px 10px; }"
   ".pinned-card:hover { background-color: @bg_card; }"
-  ".pin-icon { color: @accent; }"
+  ".pin-icon { color: @fg; }"
   ".sidebar-action { color: @fg_dim; font-size: 13px; }"
 
   /* ── Typography ────────────────────────────────────────────── */
@@ -8211,9 +8242,8 @@ static const gchar *theme_body =
   ".art-large { background-color: @art_bg; border-radius: 12px;"
   "  color: @art_glyph; }"
   ".media-card .art-large { background: transparent; border-radius: 3px; }"
-  ".media-card .art-large.missing-art, image.missing-art, .playlist-thumbnail"
+  ".media-card .art-large.missing-art, image.missing-art"
   "  { background: @missing_bg; color: @missing_fg; }"
-  ".playlist-thumbnail { border-radius: 8px; }"
   /* The artist page's banner. A larger radius than the art tiles because it
    * spans the page rather than sitting in a row of equals, and the same
    * palette entry so it reads as the same family of surface. */
@@ -8240,7 +8270,7 @@ static const gchar *theme_body =
   "list.shortcuts-editor > row { padding: 0; }"
   ".shortcut-row { padding: 4px 0; }"
   ".shortcut-name { color: @fg_strong; font-size: 14px; font-weight: 600; }"
-  ".shortcut-record-status { color: @accent; font-size: 12px; }"
+  ".shortcut-record-status { color: @fg; font-size: 12px; }"
   "button.shortcut-binding, button.shortcut-binding:hover, button.shortcut-binding:active"
   "  { background: transparent; border: none; box-shadow: none; padding: 2px;"
   "    min-width: 0; min-height: 0; border-radius: 11px; }"
@@ -8291,7 +8321,7 @@ static const gchar *theme_body =
   ".home-rotation-tile:hover { background: @bg_hover; }"
   ".home-rotation-icon { border-radius: 9px; }"
   ".home-repeat-icon { background: #274152; color: #4ed4df; }"
-  ".home-local-icon { background: #29483c; color: #7df2ab; }"
+  ".home-local-icon { background: alpha(@fg,0.12); color: @fg; }"
   ".home-liked-icon { background: #4e324c; color: #e4b9db; }"
   /* Suppress ListView's row hover/focus fill around the single card button. */
   ".home-shelf listview, .home-shelf listview > row"
@@ -8300,8 +8330,11 @@ static const gchar *theme_body =
   /* ── Transport ─────────────────────────────────────────────── */
   ".transport-button { color: @fg_sidebar; min-width: 32px; min-height: 32px; }"
   ".transport-button:hover { color: @fg_strong; }"
-  ".toggle-active { color: @accent; }"
-  ".like-active { color: @accent; }"
+  ".toggle-active { color: @fg; background-image: linear-gradient(@fg, @fg);"
+  "  background-size: 10px 2px; background-repeat: no-repeat;"
+  "  background-position: center 90%; }"
+  ".like-active, .playback-indicator { color: @fg; }"
+  ".playback-bar button.like-active { color: #1db954; }"
   /* The row's liked mark is an indicator inside the duration column, not a
    * control -- no padding, no hover state, nothing to click. */
   ".row-like { padding: 0; }"
@@ -8310,10 +8343,6 @@ static const gchar *theme_body =
   "scale { min-height: 18px; }"
   "scale trough { background-color: @trough; min-height: 4px;"
   "  border-radius: 2px; }"
-  /* Neutral, not green. The progress fill is the largest coloured area in the
-   * window and it is not telling anyone anything -- position is read from where
-   * the fill ends, not from its colour. Green is worth more kept for the things
-   * that do carry state, and it goes further when it is rarer. */
   "scale highlight { background-color: @fg_strong; border-radius: 2px; }"
   "scale:disabled highlight { background-color: @trough_muted; }"
   /* `margin: 0` is load-bearing: libadwaita puts a negative margin on scale
@@ -8328,7 +8357,7 @@ static const gchar *theme_body =
   ".volume-scale { padding: 8px 4px; }"
   ".volume-scale slider { min-width: 14px; min-height: 14px; border-radius: 7px;"
   " margin: -5px 0; padding: 0; border: 0; box-shadow: none; }"
-  ".volume-scale:hover highlight, .volume-scale:focus highlight { background-color: @accent; }"
+  ".volume-scale:hover highlight, .volume-scale:focus highlight { background-color: @fg; }"
 
   /* ── Text selection ────────────────────────────────────────── */
   /* One selection colour everywhere: the search entry, and any selectable
@@ -8344,9 +8373,7 @@ static const gchar *theme_body =
   /* Three bars beside the duration on whichever row is playing. The
    * animation is driven in C (track_row.c) rather than by a CSS keyframe,
    * so the tick can be stopped outright when no row is playing instead of
-   * leaving the compositor animating an offscreen widget forever.
-   * NOTE: the eq bars are also drawn in Cairo with a hardcoded green in
-   * track_row.c; a non-green accent would want updating there too. */
+   * leaving the compositor animating an offscreen widget forever. */
   ".eq-bar { background-color: @fg_dim; border-radius: 1px; }"
 
   /* ── Popovers / context menus ──────────────────────────────── */
@@ -8363,6 +8390,9 @@ static const gchar *theme_body =
   "popover modelbutton:hover, popover button.model:hover"
   "  { background-color: @bg_hover; }"
   "popover separator { background-color: @border; }"
+  "button.destructive-hover:hover:not(:disabled), button.destructive-hover:focus-visible:not(:disabled)"
+  "  { background: alpha(@destructive,0.18); color: mix(@destructive,@fg_strong,0.28);"
+  "    box-shadow: inset 0 0 0 1px alpha(@destructive,0.26), 0 0 6px alpha(@destructive,0.14); }"
   "popover.settings-dropdown-menu contents { padding: 8px; }"
   ".settings-dropdown-menu listview > row { padding: 6px 10px; border-radius: 6px; }"
   ".settings-dropdown-menu scrollbar.vertical,"
@@ -8390,8 +8420,6 @@ static const gchar *theme_body =
 
   /* ── Scrollbars ────────────────────────────────────────────── */
   /* Non-overlay, so it sits in a gutter beside the list, not over it. */
-  /* Destructive header action: ordinary until the pointer is on it, then the
-   * colour says what it does. Red at rest would shout on every playlist page. */
   /* Greyed rather than hidden: the track is part of the release and its
    * absence would look like a gap in the tracklist. Dimmed to read as
    * unavailable at a glance, the way Spotify greys them. */
@@ -8412,14 +8440,6 @@ static const gchar *theme_body =
   ".artwork-viewer sheet { background: transparent; border: 0; border-radius: 0;"
   " padding: 0; box-shadow: none; outline: none; }"
   ".dialog-title { font-size: 15px; font-weight: 700; color: @fg_strong; }"
-  /*
-   * A dialog's primary action is white, not green.
-   *
-   * login-button is the accent pill, which is right for signing in -- one
-   * green thing on an otherwise empty screen. Reused in dialogs it became the
-   * loudest colour in the window, and for actions that carry no state at all.
-   * White reads as primary without spending the accent on it.
-   */
   ".dialog-primary { background-color: @fg_strong; color: @bg_chrome;"
   "  font-size: 13px; font-weight: 700; border-radius: 999px;"
   "  padding: 8px 22px; min-height: 0; border: none;"
@@ -8431,10 +8451,29 @@ static const gchar *theme_body =
   "  padding: 8px 18px; min-height: 0; border: none;"
   "  transition: background-color 140ms ease; }"
   ".dialog-secondary:hover { background-color: @bg_hover; color: @fg_strong; }"
-  /* Creation uses the rename dialog's native alert surface. Custom actions
-   * keep both wizard steps in that same dialog instead of closing on Next. */
+  ".playlist-removal .message-area { padding-top: 20px; padding-bottom: 0; border-spacing: 6px; }"
+  ".playlist-removal .response-area { padding-top: 14px; }"
+  /* The wizard puts its own buttons in the message area. Remove the gap
+   * before the empty response area, keeping Adwaita's outer padding. */
+  ".playlist-wizard .message-area { padding-top: 18px; padding-bottom: 0; border-spacing: 14px; }"
+  ".playlist-wizard .message-area.has-body { border-spacing: 4px; }"
+  ".playlist-wizard .response-area { padding-top: 0; }"
+  ".playlist-wizard:not(.cropping) .playlist-wizard-actions { margin-top: 8px; }"
+  ".playlist-wizard.cropping scale { padding: 4px 8px; }"
   ".playlist-wizard-actions button { border-radius: 12px; min-height: 20px;"
-  "  padding: 12px; font-weight: 700; }"
+  "  padding: 12px 8px; font-weight: 700; }"
+  ".spotifygtk-dialog .playlist-wizard-actions button.playlist-next:disabled"
+  "  { opacity: 1; color: @fg_dim; }"
+  ".spotifygtk-dialog .playlist-wizard-actions button.playlist-next:not(:disabled)"
+  "  { background-color: @fg; color: @bg_chrome; }"
+  ".spotifygtk-dialog .playlist-wizard-actions button.playlist-next:hover:not(:disabled)"
+  "  { background-color: @ctrl_fill_hover; }"
+  ".playlist-image-picker .dim-text { font-weight: 400; font-size: 12px; }"
+  "button.playlist-image-picker { padding: 0; background: alpha(@fg,0.045);"
+  "  border: 1px dashed alpha(@fg,0.32); border-radius: 12px; color: @fg; }"
+  "button.playlist-image-picker.has-image { border: 1px solid alpha(@fg,0.12); }"
+  "button.playlist-image-picker:hover { background: alpha(@fg,0.09);"
+  "  border-color: alpha(@fg,0.62); }"
   ".playlist-destination { border-radius: 10px; padding: 10px;"
   "  background-color: alpha(currentColor, 0.06); }"
   ".playlist-create-button { border-radius: 8px; }"
@@ -8452,8 +8491,8 @@ static const gchar *theme_body =
   ".notice.caution .notice-icon { color: @caution_color; }"
   ".notice.failure { background-color: mix(@bg_content,@destructive,0.08); border-color: alpha(@destructive,0.32); }"
   ".notice.failure .notice-icon { color: @destructive; }"
-  ".notice.positive { background-color: mix(@bg_content,@accent,0.09); border-color: alpha(@accent,0.34); }"
-  ".notice.positive .notice-icon { color: @accent; }"
+  ".notice.positive { background-color: mix(@bg_content,@fg,0.09); border-color: alpha(@fg,0.34); }"
+  ".notice.positive .notice-icon { color: @fg; }"
   ".spotifygtk-dialog .response-area button.destructive-action { background: #bd2736; color: white; }"
   ".spotifygtk-dialog .response-area button.destructive-action:hover { background: #a21b28; }"
   ".dialog-section { font-size: 11px; font-weight: 700; letter-spacing: 0.6px;"
@@ -8488,7 +8527,7 @@ static const gchar *palette_dark =
   "@define-color fg #e8e8e8;         @define-color fg_strong #ffffff;"
   "@define-color fg_dim #9a9a9a;     @define-color fg_dimmer #7a7a7a;"
   "@define-color fg_sidebar #b8b8b8;"
-  "@define-color accent #1db954;     @define-color selection #60A5FA;"
+  "@define-color selection #60A5FA;"
   "@define-color destructive #e5484d; @define-color caution_color #ffbd58;"
   "@define-color on_accent #0a0a0a;"
   "@define-color ctrl_fill #ffffff;  @define-color ctrl_fill_hover #f0f0f0;"
@@ -8499,7 +8538,7 @@ static const gchar *palette_dark =
   "@define-color missing_bg #191919; @define-color missing_fg #888888;"
   "@define-color art_bg #151515;     @define-color art_glyph #3e3e3e;";
 
-/* Crisp white: dark ink on white, same green accent, a deeper blue selection
+/* Crisp white: dark ink on white, with a deeper blue selection
  * that stays legible on light. Play button / knob invert to near-black. */
 static const gchar *palette_white =
   "@define-color shortcut_panel #ffffff;"
@@ -8514,7 +8553,7 @@ static const gchar *palette_white =
   "@define-color fg #202020;         @define-color fg_strong #0a0a0a;"
   "@define-color fg_dim #6a6a6a;     @define-color fg_dimmer #8a8a8a;"
   "@define-color fg_sidebar #565656;"
-  "@define-color accent #1db954;     @define-color selection #2f6fed;"
+  "@define-color selection #2f6fed;"
   "@define-color destructive #d32f2f; @define-color caution_color #925300;"
   "@define-color on_accent #ffffff;"
   "@define-color ctrl_fill #0a0a0a;  @define-color ctrl_fill_hover #2a2a2a;"
@@ -8541,7 +8580,7 @@ static const gchar *palette_dark_plus =
   "@define-color fg #e4e4e4;         @define-color fg_strong #f2f2f2;"
   "@define-color fg_dim #a8a8a8;     @define-color fg_dimmer #737373;"
   "@define-color fg_sidebar #b6b6b6;"
-  "@define-color accent #1db954;     @define-color selection #60A5FA;"
+  "@define-color selection #60A5FA;"
   "@define-color destructive #e5484d; @define-color caution_color #ffbd58;"
   "@define-color on_accent #000000;"
   "@define-color ctrl_fill #f2f2f2;  @define-color ctrl_fill_hover #d8d8d8;"
@@ -8567,7 +8606,7 @@ static const gchar *palette_milk =
   "@define-color fg #34302a;         @define-color fg_strong #1e1b15;"
   "@define-color fg_dim #75695a;     @define-color fg_dimmer #9a8d78;"
   "@define-color fg_sidebar #6a5f4f;"
-  "@define-color accent #1db954;     @define-color selection #2f6fed;"
+  "@define-color selection #2f6fed;"
   "@define-color destructive #d32f2f; @define-color caution_color #925300;"
   "@define-color on_accent #ffffff;"
   "@define-color ctrl_fill #2a241b;  @define-color ctrl_fill_hover #43392c;"
@@ -9100,6 +9139,8 @@ spotifygtk_native_window_constructed (GObject *object)
   self->library_page = spotifygtk_library_page_new ();
   g_signal_connect (self->library_page, "loading-changed",
                     G_CALLBACK (on_page_loading_changed), self);
+  g_signal_connect (self->library_page, "playlists-requested",
+                    G_CALLBACK (on_library_playlists_requested), self);
   g_signal_connect (self->library_page, "new-playlist-requested",
                     G_CALLBACK (on_library_new_playlist), self);
   self->settings_page = spotifygtk_settings_page_new ();

@@ -393,6 +393,83 @@ on_expanded_play_clicked (GtkButton *button, gpointer user_data)
   (void) button;
 }
 
+/* Fit the expanded heading at its actual allocation. Measure the same font,
+ * spacing, fallback glyphs and wrap points GtkLabel uses. Scaling the label's
+ * allocation keeps its text accessible and avoids a CSS resize feedback loop. */
+static GtkSizeRequestMode
+title_request_mode (GtkWidget *widget)
+{
+  return GTK_SIZE_REQUEST_HEIGHT_FOR_WIDTH;
+}
+
+static int
+title_layout_width (GtkWidget *label, int width)
+{
+  int minimum, natural;
+  gtk_widget_measure (label, GTK_ORIENTATION_HORIZONTAL, -1, &minimum, &natural, NULL, NULL);
+  if (width < 0) return MAX (natural, 1);
+  if (natural <= width) return width;
+
+  /* Keep a near-fit on one line. Otherwise find the largest type that fits
+   * two lines. At 30% of the 80px display size allow a third line. */
+  if (natural <= width * 1.2) return natural;
+  g_autoptr(PangoLayout) probe = pango_layout_copy (gtk_label_get_layout (GTK_LABEL (label)));
+  int low = MAX (minimum, width);
+  int high = MIN (natural, MAX (low, width * 10 / 3));
+  while (low < high) {
+    int mid = low + (high - low) / 2;
+    pango_layout_set_width (probe, mid * PANGO_SCALE);
+    if (pango_layout_get_line_count (probe) > 2 || pango_layout_is_ellipsized (probe))
+      low = mid + 1;
+    else
+      high = mid;
+  }
+  return MAX (low, 1);
+}
+
+static void
+title_measure (GtkWidget *widget, GtkOrientation orientation, int for_size,
+               int *minimum, int *natural, int *min_baseline, int *nat_baseline)
+{
+  GtkWidget *label = gtk_widget_get_first_child (widget);
+  *min_baseline = *nat_baseline = -1;
+  if (orientation == GTK_ORIENTATION_HORIZONTAL) {
+    gtk_widget_measure (label, orientation, -1, minimum, natural, NULL, NULL);
+    return;
+  }
+  int width = title_layout_width (label, for_size);
+  int height;
+  gtk_widget_measure (label, orientation, width, &height, NULL, NULL, NULL);
+  /* Scaling can make a narrower title shorter. Only the natural size
+   * follows its text, so GTK can negotiate either axis independently. */
+  *minimum = 0;
+  *natural = for_size < 0 ? height : (int) (((gint64) height * for_size + width - 1) / width);
+}
+
+static void
+title_allocate (GtkWidget *widget, int width, int height, int baseline)
+{
+  GtkWidget *label = gtk_widget_get_first_child (widget);
+  if (width <= 0 || height <= 0) return;
+  int logical_width = title_layout_width (label, width);
+  int logical_height;
+  gtk_widget_measure (label, GTK_ORIENTATION_VERTICAL, logical_width,
+                      &logical_height, NULL, NULL, NULL);
+  float scale = MIN ((float) width / logical_width, (float) height / MAX (1, logical_height));
+  gtk_widget_allocate (label, logical_width, logical_height, -1,
+                       scale == 1 ? NULL : gsk_transform_scale (NULL, scale, scale));
+}
+
+static gboolean
+title_tooltip (GtkWidget *widget, int x, int y, gboolean keyboard, GtkTooltip *tooltip,
+               gpointer data)
+{
+  GtkLabel *label = GTK_LABEL (widget);
+  if (!pango_layout_is_ellipsized (gtk_label_get_layout (label))) return FALSE;
+  gtk_tooltip_set_text (tooltip, gtk_label_get_text (label));
+  return TRUE;
+}
+
 static void
 spotifygtk_context_page_init (SpotifyGtkContextPage *self)
 {
@@ -498,9 +575,15 @@ spotifygtk_context_page_init (SpotifyGtkContextPage *self)
   gtk_label_set_xalign (self->expanded_title, 0);
   gtk_label_set_wrap (self->expanded_title, TRUE);
   gtk_label_set_wrap_mode (self->expanded_title, PANGO_WRAP_WORD_CHAR);
-  gtk_label_set_lines (self->expanded_title, 2);
+  gtk_label_set_lines (self->expanded_title, 3);
   gtk_label_set_ellipsize (self->expanded_title, PANGO_ELLIPSIZE_END);
-  gtk_box_append (GTK_BOX (hero_heading), GTK_WIDGET (self->expanded_title));
+  gtk_widget_set_has_tooltip (GTK_WIDGET (self->expanded_title), TRUE);
+  g_signal_connect (self->expanded_title, "query-tooltip", G_CALLBACK (title_tooltip), NULL);
+  GtkWidget *title_fit = gtk_box_new (GTK_ORIENTATION_VERTICAL, 0);
+  gtk_widget_set_layout_manager (title_fit, gtk_custom_layout_new (
+    title_request_mode, title_measure, title_allocate));
+  gtk_box_append (GTK_BOX (title_fit), GTK_WIDGET (self->expanded_title));
+  gtk_box_append (GTK_BOX (hero_heading), title_fit);
   gtk_box_append (GTK_BOX (hero_text), hero_heading);
 
   /* Keep the action and release details on one baseline below the title.
@@ -754,7 +837,6 @@ spotifygtk_context_page_load (SpotifyGtkContextPage *self,
   gtk_label_set_text (self->title_label, title ? title : "");
   gtk_label_set_text (self->expanded_kind, kind ? kind : "");
   gtk_label_set_text (self->expanded_title, title ? title : "");
-  gtk_widget_set_tooltip_text (GTK_WIDGET (self->expanded_title), title);
   if (g_str_has_prefix (uri, "spotify:playlist:") &&
       (!title || !*title || g_str_has_prefix (title, "spotify:"))) {
     g_autofree gchar *cached_name = NULL, *cover = NULL;
@@ -762,7 +844,6 @@ spotifygtk_context_page_load (SpotifyGtkContextPage *self,
     const gchar *display = cached_name ? cached_name : "Playlist";
     gtk_label_set_text (self->title_label, display);
     gtk_label_set_text (self->expanded_title, display);
-    gtk_widget_set_tooltip_text (GTK_WIDGET (self->expanded_title), display);
   }
   /* Already showing this exactly — don't re-fetch on a repeat navigation. */
   if (same_context && !self->context_dirty && !self->in_flight &&
@@ -863,7 +944,6 @@ spotifygtk_context_page_load (SpotifyGtkContextPage *self,
     if (visible && (cached || visible->len > 0)) {
       update_expanded_metadata (self, visible);
       spotifygtk_track_list_set_native_tracks (self->list, visible);
-      spotifygtk_track_list_set_status (self->list, NULL);
       spotifygtk_track_list_scroll_to_top (self->list);
       set_loading (self, FALSE);
       return;
@@ -926,50 +1006,6 @@ spotifygtk_context_page_update_title (SpotifyGtkContextPage *self, const gchar *
   if (g_strcmp0 (uri, self->current_uri)) return;
   gtk_label_set_text (self->title_label, name);
   gtk_label_set_text (self->expanded_title, name);
-  gtk_widget_set_tooltip_text (GTK_WIDGET (self->expanded_title), name);
-}
-
-static void
-thumbnail_ready (GdkTexture *texture, gpointer data)
-{
-  if (!texture) return;
-  gtk_picture_set_paintable (GTK_PICTURE (data), GDK_PAINTABLE (texture));
-  gtk_widget_set_visible (GTK_WIDGET (data), TRUE);
-}
-
-static void
-cancel_thumbnail (gpointer data)
-{
-  g_cancellable_cancel (data);
-  g_object_unref (data);
-}
-
-GtkWidget *
-spotifygtk_context_page_playlist_thumbnail (SpotifyGtkContextPage *self)
-{
-  GtkWidget *frame = gtk_overlay_new ();
-  gtk_widget_set_size_request (frame, 80, 80);
-  gtk_widget_set_halign (frame, GTK_ALIGN_CENTER);
-  gtk_widget_set_overflow (frame, GTK_OVERFLOW_HIDDEN);
-  gtk_widget_add_css_class (frame, "playlist-thumbnail");
-  GtkWidget *fallback = gtk_image_new_from_icon_name ("spotifygtk-missing-art-symbolic");
-  gtk_image_set_pixel_size (GTK_IMAGE (fallback), 24);
-  gtk_overlay_set_child (GTK_OVERLAY (frame), fallback);
-
-  /* Reuse the visible cover. Compact headers may have only the image ID. */
-  GdkPaintable *cover = gtk_picture_get_paintable (self->expanded_cover);
-  if (!cover && !self->context_cover_id) return frame;
-  GtkWidget *picture = gtk_picture_new_for_paintable (cover);
-  gtk_picture_set_content_fit (GTK_PICTURE (picture), GTK_CONTENT_FIT_COVER);
-  gtk_widget_set_visible (picture, cover != NULL);
-  gtk_overlay_add_overlay (GTK_OVERLAY (frame), picture);
-  if (!cover) {
-    GCancellable *cancel = g_cancellable_new ();
-    g_object_set_data_full (G_OBJECT (picture), "thumbnail-request", cancel, cancel_thumbnail);
-    spotifygtk_cover_load (self->context_cover_id,
-      80 * gtk_widget_get_scale_factor (GTK_WIDGET (self)), cancel, thumbnail_ready, picture);
-  }
-  return frame;
 }
 
 /* Preserve the current rows and scroll anchor until a fresh read succeeds. */

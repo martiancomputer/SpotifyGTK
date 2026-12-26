@@ -12,6 +12,7 @@
 #include "library_page.h"
 #include "album_grid.h"
 #include "local_catalog.h"
+#include "device_playlists.h"
 #include "settings.h"
 #include "smooth_scroll.h"
 #include "../log_file.h"
@@ -33,6 +34,27 @@ typedef enum {
   N_LIBRARY_VIEWS
 } LibraryView;
 
+typedef struct {
+  gchar *uri, *name, *cover;
+  gint date;
+  gboolean requested;
+} LibraryArtist;
+
+static SpotifyGtkCardSpec
+artist_spec (const LibraryArtist *artist)
+{
+  return (SpotifyGtkCardSpec) {
+    .uri = artist->uri, .title = artist->name ? artist->name : "Artist",
+    .subtitle = "Artist", .cover_id = artist->cover, .added_at = artist->date
+  };
+}
+
+typedef struct {
+  SpotifyGtkCardSpec card;
+  gchar *device_terms; /* Local overlay, kept separate from the Spotify response. */
+  gint64 indexed_at;
+} LibraryPlaylist;
+
 struct _SpotifyGtkLibraryPage {
   GtkBox parent_instance;
 
@@ -52,13 +74,17 @@ struct _SpotifyGtkLibraryPage {
   LibraryView           active_view;
   gboolean              sort_desc[N_LIBRARY_VIEWS];
   GPtrArray            *saved_releases; /* SpotifyNativeRelease*, owned */
-  GPtrArray            *playlists; /* owned playlist card snapshots */
+  GPtrArray            *playlists; /* LibraryPlaylist*, in rootlist order */
+  GCancellable         *playlist_cancel;
+  guint                 playlist_cursor, playlist_failures;
   gboolean              separate_playlists;
+  gboolean              has_release_cards;
   SpotifyGtkLocalSnapshot *local_snapshot; /* referenced; immutable until swap */
   GPtrArray            *saved_album_uris; /* gchar*, gathered across pages */
   GHashTable           *saved_album_dates; /* album URI -> added_at */
-  GPtrArray            *followed_artist_uris; /* gchar*, copied from window */
-  gboolean              artists_populated;
+  GPtrArray            *followed_artists; /* LibraryArtist*, sorted by follow date */
+  guint                 artist_generation, artist_cursor, artist_requests;
+  gboolean              filtering, reading_artists;
   /* Invalidates callbacks from a previous load. Without it a second load
    * clears and re-splices the model while the first one's reads are still
    * arriving, and a splice destroys the item a bound card is showing -- the
@@ -68,6 +94,7 @@ struct _SpotifyGtkLibraryPage {
   GtkWidget            *new_playlist_button;
   SpotifyNativeSession *session;         /* not owned */
   GCancellable         *load_cancel;
+  GCancellable         *titles_cancel;
   guint                 load_timeout_id;
   guint                 load_retry_count;
   gboolean              loading;
@@ -82,7 +109,7 @@ struct _SpotifyGtkLibraryPage {
 
 G_DEFINE_FINAL_TYPE (SpotifyGtkLibraryPage, spotifygtk_library_page, GTK_TYPE_BOX)
 
-enum { LOADING_CHANGED, NEW_PLAYLIST_REQUESTED, N_SIGNALS };
+enum { LOADING_CHANGED, NEW_PLAYLIST_REQUESTED, PLAYLISTS_REQUESTED, N_SIGNALS };
 static guint signals[N_SIGNALS];
 
 static void
@@ -95,10 +122,17 @@ set_loading (SpotifyGtkLibraryPage *self, gboolean loading)
   g_signal_emit (self, signals[LOADING_CHANGED], 0, loading);
 }
 
+static void stop_playlist_index (SpotifyGtkLibraryPage *self);
+
 static void
 spotifygtk_library_page_dispose (GObject *object)
 {
   SpotifyGtkLibraryPage *self = SPOTIFYGTK_LIBRARY_PAGE (object);
+  stop_playlist_index (self);
+  if (self->titles_cancel) {
+    g_cancellable_cancel (self->titles_cancel);
+    g_clear_object (&self->titles_cancel);
+  }
   if (self->load_cancel) {
     g_cancellable_cancel (self->load_cancel);
     g_clear_object (&self->load_cancel);
@@ -113,7 +147,8 @@ spotifygtk_library_page_dispose (GObject *object)
   g_clear_pointer (&self->playlists, g_ptr_array_unref);
   spotifygtk_local_snapshot_unref (self->local_snapshot);
   self->local_snapshot = NULL;
-  g_clear_pointer (&self->followed_artist_uris, g_ptr_array_unref);
+  self->artist_generation++;
+  g_clear_pointer (&self->followed_artists, g_ptr_array_unref);
   self->session = NULL;
   G_OBJECT_CLASS (spotifygtk_library_page_parent_class)->dispose (object);
 }
@@ -125,6 +160,9 @@ spotifygtk_library_page_class_init (SpotifyGtkLibraryPageClass *klass)
   signals[LOADING_CHANGED] = g_signal_new ("loading-changed",
     G_TYPE_FROM_CLASS (klass), G_SIGNAL_RUN_LAST, 0, NULL, NULL, NULL,
     G_TYPE_NONE, 1, G_TYPE_BOOLEAN);
+  signals[PLAYLISTS_REQUESTED] = g_signal_new ("playlists-requested",
+    G_TYPE_FROM_CLASS (klass), G_SIGNAL_RUN_LAST, 0, NULL, NULL, NULL,
+    G_TYPE_NONE, 0);
   signals[NEW_PLAYLIST_REQUESTED] = g_signal_new ("new-playlist-requested",
     G_TYPE_FROM_CLASS (klass), G_SIGNAL_RUN_LAST, 0, NULL, NULL, NULL,
     G_TYPE_NONE, 0);
@@ -153,6 +191,8 @@ on_new_playlist_clicked (GtkButton *button, gpointer user_data)
  */
 typedef struct { GWeakRef page; guint generation; } LibLoad;
 static void start_library_load (SpotifyGtkLibraryPage *self);
+static void index_song_titles (SpotifyGtkLibraryPage *self);
+static void resolve_filtered_artists (SpotifyGtkLibraryPage *self);
 static void on_view_clicked (GtkToggleButton *button, gpointer user_data);
 static const gchar *const VIEW_NAMES[] = {
   "All", "Albums", "EPs", "Singles", "Playlists", "Local Files", "Artists"
@@ -253,18 +293,22 @@ typedef struct {
   const SpotifyNativeRelease *release;
   const SpotifyGtkLocalAlbum *local;
   const SpotifyGtkCardSpec *playlist;
+  const LibraryArtist *artist;
   gint64 date;
 } LibraryCardEntry;
 
 static void
 library_playlist_free (gpointer data)
 {
-  SpotifyGtkCardSpec *card = data;
+  LibraryPlaylist *playlist = data;
+  SpotifyGtkCardSpec *card = &playlist->card;
   g_free ((gchar *) card->uri);
   g_free ((gchar *) card->title);
   g_free ((gchar *) card->subtitle);
   g_free ((gchar *) card->cover_id);
-  g_free (card);
+  g_free ((gchar *) card->search_terms);
+  g_free (playlist->device_terms);
+  g_free (playlist);
 }
 
 static gint
@@ -277,19 +321,153 @@ library_card_compare (gconstpointer a, gconstpointer b, gpointer data)
     return self->sort_desc[self->active_view]
       ? (left->date > right->date ? 1 : -1)
       : (left->date > right->date ? -1 : 1);
-  const gchar *left_name = left->playlist ? left->playlist->title :
+  const gchar *left_name = left->artist ? left->artist->name : left->playlist ? left->playlist->title :
     left->local ? left->local->title : left->release->name;
-  const gchar *right_name = right->playlist ? right->playlist->title :
+  const gchar *right_name = right->artist ? right->artist->name : right->playlist ? right->playlist->title :
     right->local ? right->local->title : right->release->name;
   return g_strcmp0 (left_name, right_name);
+}
+
+/* Keep a pending title lookup distinct from a completed empty result. */
+static void
+update_song_filter_status (SpotifyGtkLibraryPage *self)
+{
+  gboolean finding_artists = self->reading_artists || self->artist_requests;
+  if (self->active_view == LIBRARY_ARTISTS) {
+    gboolean empty = !self->followed_artists || !self->followed_artists->len;
+    gboolean none = !spotifygtk_album_grid_filtered_count (self->artists);
+    gtk_widget_set_visible (self->artists_status, none);
+    gtk_label_set_text (GTK_LABEL (self->artists_status),
+      finding_artists ? "Looking up artists…" : empty ? "No followed artists yet." : "No matches.");
+    return;
+  }
+  if (spotifygtk_album_grid_filtered_count (self->albums)) {
+    gtk_widget_set_visible (self->albums_status, FALSE);
+    return;
+  }
+  if (!self->has_release_cards) return; /* Preserve empty-library and load errors. */
+  gboolean pending = self->playlist_cancel || (self->titles_cancel && self->active_view <= LIBRARY_SINGLES) ||
+                     (self->active_view == LIBRARY_ALL && finding_artists);
+  const gchar *message = pending ? "Looking up songs and artists…" :
+    self->playlist_failures ? "Some playlists couldn’t be searched." : "No matches.";
+  gtk_label_set_text (GTK_LABEL (self->albums_status), message);
+  gtk_widget_set_visible (self->albums_status, TRUE);
+}
+
+/* One metadata read at a time. The card list owns the index, while the
+ * current filter only decides which cards it displays. A new keystroke
+ * therefore never discards completed work or starts a competing scan. */
+static void
+stop_playlist_index (SpotifyGtkLibraryPage *self)
+{
+  if (self->playlist_cancel) {
+    g_cancellable_cancel (self->playlist_cancel);
+    g_clear_object (&self->playlist_cancel);
+  }
+  self->playlist_cursor = 0;
+  self->playlist_failures = 0;
+}
+
+static void
+publish_playlist_terms (SpotifyGtkLibraryPage *self, LibraryPlaylist *playlist)
+{
+  const SpotifyGtkCardSpec *card = &playlist->card;
+  spotifygtk_album_grid_update_search_terms (self->albums_primary, card->uri, card->search_terms);
+  spotifygtk_album_grid_update_search_terms (self->albums_alt, card->uri, card->search_terms);
+}
+
+static void index_playlists (SpotifyGtkLibraryPage *self);
+
+static void
+on_playlist_tracks (GObject *source, GAsyncResult *result, gpointer data)
+{
+  GWeakRef *owner = data;
+  g_autoptr(SpotifyGtkLibraryPage) self = g_weak_ref_get (owner);
+  g_weak_ref_clear (owner);
+  g_free (owner);
+  g_autoptr(GPtrArray) tracks = spotifygtk_native_session_load_tracks_finish (
+    SPOTIFYGTK_NATIVE_SESSION (source), result, NULL);
+  if (!self || source != G_OBJECT (self->session) ||
+      self->playlist_cancel != g_task_get_cancellable (G_TASK (result)))
+    return;
+
+  /* Replacing the rootlist or changing account cancels this request before
+   * modifying the array. Sorting changes only the display order. */
+  LibraryPlaylist *playlist = self->playlists->pdata[self->playlist_cursor - 1];
+  g_clear_object (&self->playlist_cancel);
+  if (tracks) {
+    g_autofree gchar *remote = spotifygtk_playlist_search_terms (NULL, NULL, tracks);
+    g_free ((gchar *) playlist->card.search_terms);
+    playlist->card.search_terms = remote && playlist->device_terms
+      ? g_strconcat (playlist->device_terms, "\n", remote, NULL)
+      : remote ? g_steal_pointer (&remote) : g_strdup (playlist->device_terms);
+    playlist->indexed_at = g_get_monotonic_time ();
+    publish_playlist_terms (self, playlist);
+  } else {
+    self->playlist_failures++;
+  }
+  index_playlists (self);
+  update_song_filter_status (self);
+}
+
+static void
+index_playlists (SpotifyGtkLibraryPage *self)
+{
+  /* Replacing a query can briefly emit an empty one. The current read is
+   * independent of the text, so finish it before deciding whether to stop. */
+  if (self->playlist_cancel) return;
+  if (!self->filtering || !gtk_widget_get_mapped (GTK_WIDGET (self)) ||
+      (self->active_view != LIBRARY_ALL && self->active_view != LIBRARY_PLAYLISTS)) {
+    stop_playlist_index (self);
+    return;
+  }
+  if (!self->playlists || !self->session ||
+      spotifygtk_native_session_get_state (self->session) != SPOTIFYGTK_SESSION_READY)
+    return;
+  gint64 now = g_get_monotonic_time ();
+  while (self->playlist_cursor < self->playlists->len) {
+    LibraryPlaylist *playlist = self->playlists->pdata[self->playlist_cursor++];
+    if (!g_str_has_prefix (playlist->card.uri, "spotify:playlist:") ||
+        (playlist->indexed_at && now - playlist->indexed_at < 300 * G_USEC_PER_SEC))
+      continue;
+    GWeakRef *owner = g_new0 (GWeakRef, 1);
+    g_weak_ref_init (owner, self);
+    self->playlist_cancel = g_cancellable_new ();
+    spotifygtk_native_session_load_tracks (self->session, playlist->card.uri,
+      SPOTIFYGTK_SESSION_MAX_TRACKS, self->playlist_cancel, on_playlist_tracks, owner);
+    break;
+  }
+}
+
+void
+spotifygtk_library_page_playlist_changed (SpotifyGtkLibraryPage *self,
+                                         const gchar *uri, const gchar *device_terms)
+{
+  g_return_if_fail (SPOTIFYGTK_IS_LIBRARY_PAGE (self));
+  for (guint i = 0; self->playlists && i < self->playlists->len; i++) {
+    LibraryPlaylist *playlist = self->playlists->pdata[i];
+    if (g_strcmp0 (playlist->card.uri, uri)) continue;
+    stop_playlist_index (self);
+    playlist->indexed_at = 0;
+    if (g_str_has_prefix (uri, "spotify:playlist:"))
+      g_set_str (&playlist->device_terms, device_terms);
+    g_free ((gchar *) playlist->card.search_terms);
+    playlist->card.search_terms = g_strdup (device_terms);
+    publish_playlist_terms (self, playlist);
+    index_playlists (self);
+    update_song_filter_status (self);
+    break;
+  }
 }
 
 static void
 show_release_view (SpotifyGtkLibraryPage *self)
 {
+  index_playlists (self);
   if (self->active_view == LIBRARY_ARTISTS)
     return;
 
+  index_song_titles (self);
   GArray *entries = g_array_new (FALSE, FALSE, sizeof (LibraryCardEntry));
   for (guint i = 0; self->saved_releases &&
                     i < self->saved_releases->len; i++) {
@@ -314,14 +492,23 @@ show_release_view (SpotifyGtkLibraryPage *self)
       g_array_append_val (entries, entry);
     }
   }
-  if (!self->separate_playlists &&
+  if ((!self->separate_playlists || self->filtering) &&
       (self->active_view == LIBRARY_ALL ||
        self->active_view == LIBRARY_PLAYLISTS)) {
     for (guint i = 0; self->playlists && i < self->playlists->len; i++) {
-      const SpotifyGtkCardSpec *playlist = g_ptr_array_index (self->playlists, i);
+      LibraryPlaylist *item = self->playlists->pdata[i];
+      const SpotifyGtkCardSpec *playlist = &item->card;
       LibraryCardEntry entry = { .playlist = playlist,
                                  .date = playlist->added_at > 0
                                    ? playlist->added_at : -(gint64) i - 1 };
+      g_array_append_val (entries, entry);
+    }
+  }
+
+  if (self->active_view == LIBRARY_ALL && self->filtering) {
+    for (guint i = 0; self->followed_artists && i < self->followed_artists->len; i++) {
+      LibraryArtist *artist = self->followed_artists->pdata[i];
+      LibraryCardEntry entry = { .artist = artist, .date = artist->date };
       g_array_append_val (entries, entry);
     }
   }
@@ -335,6 +522,10 @@ show_release_view (SpotifyGtkLibraryPage *self)
   guint out = 0;
   for (guint i = 0; i < entries->len; i++) {
     LibraryCardEntry *entry = &g_array_index (entries, LibraryCardEntry, i);
+    if (entry->artist) {
+      specs[out++] = artist_spec (entry->artist);
+      continue;
+    }
     const SpotifyGtkLocalAlbum *local = entry->local;
     const SpotifyNativeRelease *release = entry->release;
     const SpotifyGtkCardSpec *playlist = entry->playlist;
@@ -346,6 +537,8 @@ show_release_view (SpotifyGtkLibraryPage *self)
     specs[out].title    = playlist ? playlist->title : local ? local->title :
                           release->name ? release->name : "Unknown release";
     specs[out].subtitle = sub;
+    specs[out].search_terms = playlist ? playlist->search_terms : local ? local->search_terms :
+                              release ? release->search_terms : NULL;
     specs[out].cover_id = playlist ? playlist->cover_id :
                           local ? local->cover_id : release->cover_id;
     out++;
@@ -362,12 +555,15 @@ show_release_view (SpotifyGtkLibraryPage *self)
       : self->active_view == LIBRARY_PLAYLISTS
         ? "No playlists yet."
       : "No saved albums yet.";
+  self->has_release_cards = out > 0;
   gboolean local_empty = self->active_view == LIBRARY_LOCAL && out == 0;
   GtkWidget *empty_state = self->albums == self->albums_primary
     ? self->local_empty_primary : self->local_empty_alt;
   gtk_widget_set_visible (empty_state, local_empty);
   gtk_widget_set_visible (self->albums_status, out == 0 && !local_empty);
   gtk_label_set_text (GTK_LABEL (self->albums_status), out == 0 ? empty : "");
+  resolve_filtered_artists (self);
+  if (out) update_song_filter_status (self);
 }
 
 void
@@ -376,20 +572,36 @@ spotifygtk_library_page_set_playlists (SpotifyGtkLibraryPage *self,
                                         guint n_cards)
 {
   g_return_if_fail (SPOTIFYGTK_IS_LIBRARY_PAGE (self));
+  stop_playlist_index (self);
+  g_autoptr(GHashTable) previous = g_hash_table_new (g_str_hash, g_str_equal);
+  for (guint i = 0; self->playlists && i < self->playlists->len; i++) {
+    LibraryPlaylist *item = self->playlists->pdata[i];
+    g_hash_table_insert (previous, (gpointer) item->card.uri, item);
+  }
   g_autoptr(GPtrArray) next = g_ptr_array_new_with_free_func (library_playlist_free);
   for (guint i = 0; cards && i < n_cards; i++) {
     if (!cards[i].uri) continue;
-    SpotifyGtkCardSpec *card = g_new0 (SpotifyGtkCardSpec, 1);
+    LibraryPlaylist *item = g_new0 (LibraryPlaylist, 1);
+    SpotifyGtkCardSpec *card = &item->card;
+    LibraryPlaylist *old = g_hash_table_lookup (previous, cards[i].uri);
+    if (g_str_has_prefix (cards[i].uri, "spotify:playlist:"))
+      item->device_terms = g_strdup (cards[i].search_terms);
+    if (old && old->indexed_at && !g_strcmp0 (old->device_terms, item->device_terms)) {
+      item->indexed_at = old->indexed_at;
+      card->search_terms = g_strdup (old->card.search_terms);
+    } else {
+      card->search_terms = g_strdup (cards[i].search_terms);
+    }
     card->uri = g_strdup (cards[i].uri);
     card->title = g_strdup (cards[i].title);
     card->subtitle = g_strdup (cards[i].subtitle);
     card->cover_id = g_strdup (cards[i].cover_id);
     card->added_at = cards[i].added_at;
-    g_ptr_array_add (next, card);
+    g_ptr_array_add (next, item);
   }
   g_clear_pointer (&self->playlists, g_ptr_array_unref);
   self->playlists = g_steal_pointer (&next);
-  if (!self->separate_playlists &&
+  if ((!self->separate_playlists || self->filtering) &&
       (self->active_view == LIBRARY_ALL ||
        self->active_view == LIBRARY_PLAYLISTS))
     show_release_view (self);
@@ -400,7 +612,8 @@ spotifygtk_library_page_resolve_playlist (SpotifyGtkLibraryPage *self,
   const gchar *uri, const gchar *name, const gchar *cover)
 {
   for (guint i = 0; self->playlists && i < self->playlists->len; i++) {
-    SpotifyGtkCardSpec *card = self->playlists->pdata[i];
+    LibraryPlaylist *item = self->playlists->pdata[i];
+    SpotifyGtkCardSpec *card = &item->card;
     if (g_strcmp0 (card->uri, uri) != 0) continue;
     g_free ((gchar *) card->title); card->title = g_strdup (name);
     g_free ((gchar *) card->cover_id); card->cover_id = g_strdup (cover);
@@ -408,6 +621,7 @@ spotifygtk_library_page_resolve_playlist (SpotifyGtkLibraryPage *self,
   }
   spotifygtk_album_grid_resolve_card (self->albums_primary, uri, name, "Playlist", cover);
   spotifygtk_album_grid_resolve_card (self->albums_alt, uri, name, "Playlist", cover);
+  if (self->filtering) update_song_filter_status (self);
 }
 
 static void
@@ -545,6 +759,132 @@ static void save_library_cache (SpotifyGtkLibraryPage *self, guint epoch)
   start_library_cache_write (self);
 }
 
+/* A single lookup serves every query typed while it is in flight. Keep
+ * the original membership arrays alive so a removed or replaced album
+ * cannot receive the previous album's results. */
+typedef struct {
+  GWeakRef page;
+  GHashTable *slices; /* track URI array -> number of entries requested */
+  guint epoch;
+} TitleBatch;
+
+static void
+on_song_titles (GObject *source, GAsyncResult *result, gpointer data)
+{
+  TitleBatch *batch = data;
+  g_autoptr(SpotifyGtkLibraryPage) self = g_weak_ref_get (&batch->page);
+  g_weak_ref_clear (&batch->page);
+  g_autoptr(GHashTable) slices = batch->slices;
+  guint epoch = batch->epoch;
+  g_free (batch);
+
+  g_autoptr(GPtrArray) tracks = spotifygtk_native_session_load_tracks_finish (
+    SPOTIFYGTK_NATIVE_SESSION (source), result, NULL);
+  if (!self || self->session != (SpotifyNativeSession *) source ||
+      self->titles_cancel != g_task_get_cancellable (G_TASK (result)))
+    return;
+  g_clear_object (&self->titles_cancel);
+  if (!tracks) {
+    if (self->active_view <= LIBRARY_SINGLES &&
+        *gtk_editable_get_text (GTK_EDITABLE (self->filter_entry)) &&
+        !spotifygtk_album_grid_filtered_count (self->albums)) {
+      gtk_label_set_text (GTK_LABEL (self->albums_status), "Couldn’t look up songs and artists. Try again.");
+      gtk_widget_set_visible (self->albums_status, TRUE);
+    }
+    return;
+  }
+
+  g_autoptr(GHashTable) by_uri = g_hash_table_new (g_str_hash, g_str_equal);
+  for (guint i = 0; i < tracks->len; i++) {
+    SpotifyNativeTrack *track = tracks->pdata[i];
+    if (track->uri)
+      g_hash_table_insert (by_uri, track->uri, track);
+  }
+  for (guint i = 0; self->saved_releases && i < self->saved_releases->len; i++) {
+    SpotifyNativeRelease *release = self->saved_releases->pdata[i];
+    GPtrArray *ids = release->track_uris;
+    guint count = GPOINTER_TO_UINT (g_hash_table_lookup (slices, ids));
+    if (!count) continue;
+    GString *terms = g_string_new (release->search_terms);
+    const gchar *last_artists = NULL;
+    for (guint j = 0; j < count; j++) {
+      const SpotifyNativeTrack *track = g_hash_table_lookup (by_uri, ids->pdata[j]);
+      if (!track || !track->name || !track->artists)
+        release->track_signature = 0; /* Incomplete, refresh next session. */
+      if (!track) continue;
+      if (track->name)
+        g_string_append_printf (terms, "\n%s", track->name);
+      if (track->artists && g_strcmp0 (last_artists, track->artists)) {
+        g_string_append_printf (terms, "\n%s", track->artists);
+        last_artists = track->artists;
+      }
+    }
+    g_free (release->search_terms);
+    release->search_terms = g_utf8_casefold (terms->str, terms->len);
+    g_string_free (terms, TRUE);
+    if (count == ids->len)
+      g_clear_pointer (&release->track_uris, g_ptr_array_unref);
+    else
+      g_ptr_array_remove_range (ids, 0, count);
+  }
+  show_release_view (self);
+  if (!self->titles_cancel)
+    save_library_cache (self, epoch);
+}
+
+static void
+index_song_titles (SpotifyGtkLibraryPage *self)
+{
+  if (!self->loaded || !self->saved_releases || self->titles_cancel ||
+      self->active_view > LIBRARY_SINGLES || !self->session ||
+      !self->filtering ||
+      spotifygtk_native_session_get_state (self->session) != SPOTIFYGTK_SESSION_READY)
+    return;
+
+  g_autoptr(GPtrArray) uris = g_ptr_array_new ();
+  g_autoptr(GHashTable) slices = g_hash_table_new_full (
+    g_direct_hash, g_direct_equal, (GDestroyNotify) g_ptr_array_unref, NULL);
+  for (guint i = 0; i < self->saved_releases->len; i++) {
+    SpotifyNativeRelease *release = self->saved_releases->pdata[i];
+    GPtrArray *ids = release->track_uris;
+    if (!ids || !release_in_view (release, self->active_view)) continue;
+    guint count = MIN (ids->len, SPOTIFYGTK_SESSION_MAX_BATCH - uris->len);
+    g_hash_table_insert (slices, g_ptr_array_ref (ids), GUINT_TO_POINTER (count));
+    for (guint j = 0; j < count; j++)
+      g_ptr_array_add (uris, ids->pdata[j]);
+    if (uris->len == SPOTIFYGTK_SESSION_MAX_BATCH) break;
+  }
+  if (!uris->len) return;
+  TitleBatch *batch = g_new0 (TitleBatch, 1);
+  g_weak_ref_init (&batch->page, self);
+  batch->slices = g_steal_pointer (&slices);
+  batch->epoch = spotifygtk_catalog_cache_epoch ();
+  self->titles_cancel = g_cancellable_new ();
+  spotifygtk_native_session_load_track_uris (self->session,
+    (const gchar *const *) uris->pdata, uris->len, self->titles_cancel, on_song_titles, batch);
+}
+
+static void
+reuse_song_titles (GPtrArray *previous, GPtrArray *fresh)
+{
+  if (!previous) return;
+  g_autoptr(GHashTable) old = g_hash_table_new (g_str_hash, g_str_equal);
+  for (guint i = 0; i < previous->len; i++) {
+    SpotifyNativeRelease *release = previous->pdata[i];
+    if (release->search_terms && !release->track_uris && release->track_signature)
+      g_hash_table_insert (old, release->uri, release);
+  }
+  for (guint i = 0; i < fresh->len; i++) {
+    SpotifyNativeRelease *release = fresh->pdata[i];
+    SpotifyNativeRelease *cached = g_hash_table_lookup (old, release->uri);
+    if (release->track_uris && cached && cached->track_signature == release->track_signature) {
+      g_free (release->search_terms);
+      release->search_terms = g_steal_pointer (&cached->search_terms);
+      g_clear_pointer (&release->track_uris, g_ptr_array_unref);
+    }
+  }
+}
+
 static void
 on_album_meta_loaded (GObject *source, GAsyncResult *result, gpointer user_data)
 {
@@ -578,6 +918,7 @@ on_album_meta_loaded (GObject *source, GAsyncResult *result, gpointer user_data)
   self->load_retry_count = 0;
   g_clear_pointer (&self->cached_album_dates, g_hash_table_unref);
 
+  reuse_song_titles (self->saved_releases, albums);
   g_clear_pointer (&self->saved_releases, g_ptr_array_unref);
   self->saved_releases = g_steal_pointer (&albums);
   g_message ("library: loaded %u saved album(s)", self->saved_releases->len);
@@ -687,9 +1028,18 @@ spotifygtk_library_page_set_session (SpotifyGtkLibraryPage *self,
    * same session and the already resolved album model remains valid; clearing
    * it here discarded every cached name/cover association and started the
    * expensive collection load again in the middle of normal UI activity. */
-  if (self->session == session && g_strcmp0 (self->cache_key, key) == 0)
+  if (self->session == session && g_strcmp0 (self->cache_key, key) == 0) {
+    index_song_titles (self);
+    index_playlists (self);
+    resolve_filtered_artists (self);
     return;
+  }
 
+  stop_playlist_index (self);
+  if (self->session) {
+    g_clear_pointer (&self->playlists, g_ptr_array_unref);
+    spotifygtk_library_page_set_followed_artists (self, NULL, NULL);
+  }
   self->session = session;
   self->cache_generation++;
   g_free (self->cache_key);
@@ -700,6 +1050,10 @@ spotifygtk_library_page_set_session (SpotifyGtkLibraryPage *self,
   g_clear_handle_id (&self->load_timeout_id, g_source_remove);
   self->load_retry_count = 0;
 
+  if (self->titles_cancel) {
+    g_cancellable_cancel (self->titles_cancel);
+    g_clear_object (&self->titles_cancel);
+  }
   if (self->load_cancel) {
     g_cancellable_cancel (self->load_cancel);
     g_clear_object (&self->load_cancel);
@@ -894,125 +1248,195 @@ spotifygtk_library_page_set_album_saved (SpotifyGtkLibraryPage *self,
                                          on_saved_album_added_loaded, update);
 }
 
-static void
-populate_artist_cards (SpotifyGtkLibraryPage *self)
-{
-  if (self->artists_populated)
-    return;
-  self->artists_populated = TRUE;
+typedef struct {
+  GWeakRef page;
+  guint generation;
+  guint index;
+} ArtistLookup;
 
-  guint n = self->followed_artist_uris ? self->followed_artist_uris->len : 0;
-  g_autofree SpotifyGtkCardSpec *specs = g_new0 (SpotifyGtkCardSpec, MAX (n, 1));
-  g_autoptr(GPtrArray) identities = g_ptr_array_new_with_free_func (g_free);
-  for (guint i = 0; i < n; i++) {
-    const gchar *uri = g_ptr_array_index (self->followed_artist_uris, self->sort_desc[LIBRARY_ARTISTS] ? n - 1 - i : i);
-    specs[i].uri = uri;
-    specs[i].title = "Artist";
-    specs[i].subtitle = "Followed artist";
-    gchar *name = NULL, *cover = NULL;
-    if (spotifygtk_catalog_card_get (uri, &name, &cover)) {
-      specs[i].title = name;
-      specs[i].cover_id = cover;
-      g_ptr_array_add (identities, name);
-      g_ptr_array_add (identities, cover);
-    }
-  }
-  spotifygtk_album_grid_set_pending_cards (self->artists, specs, n);
-  gtk_widget_set_visible (self->artists_status, n == 0);
-  gtk_label_set_text (GTK_LABEL (self->artists_status),
-                      n == 0 ? "No followed artists yet." : "");
+static void
+artist_lookup_free (gpointer data)
+{
+  ArtistLookup *lookup = data;
+  g_weak_ref_clear (&lookup->page);
+  g_free (lookup);
+}
+
+static ArtistLookup *
+artist_lookup_new (SpotifyGtkLibraryPage *self)
+{
+  ArtistLookup *lookup = g_new0 (ArtistLookup, 1);
+  g_weak_ref_init (&lookup->page, self);
+  lookup->generation = self->artist_generation;
+  return lookup;
+}
+
+static void
+artist_free (gpointer data)
+{
+  LibraryArtist *artist = data;
+  g_free (artist->uri);
+  g_free (artist->name);
+  g_free (artist->cover);
+  g_free (artist);
 }
 
 static gint
-followed_date_compare (gconstpointer a, gconstpointer b, gpointer data)
+followed_date_compare (gconstpointer a, gconstpointer b)
 {
-  const gchar *left = *(gchar *const *) a, *right = *(gchar *const *) b;
-  GHashTable *dates = data;
-  gint da = dates ? GPOINTER_TO_INT (g_hash_table_lookup (dates, left)) : 0;
-  gint db = dates ? GPOINTER_TO_INT (g_hash_table_lookup (dates, right)) : 0;
-  return da != db ? (db > da) - (db < da) : g_strcmp0 (left, right);
+  const LibraryArtist *left = *(LibraryArtist * const *)a;
+  const LibraryArtist *right = *(LibraryArtist * const *)b;
+  if (left->date != right->date)
+    return left->date > right->date ? -1 : 1;
+  return g_strcmp0 (left->uri, right->uri);
+}
+
+static void
+populate_artist_cards (SpotifyGtkLibraryPage *self)
+{
+  guint n = self->followed_artists ? self->followed_artists->len : 0;
+  g_autofree SpotifyGtkCardSpec *specs = g_new0 (SpotifyGtkCardSpec, n);
+  for (guint i = 0; i < n; i++) {
+    LibraryArtist *artist = self->followed_artists->pdata[
+      self->sort_desc[LIBRARY_ARTISTS] ? n - 1 - i : i];
+    specs[i] = artist_spec (artist);
+  }
+  spotifygtk_album_grid_set_pending_cards (self->artists, specs, n);
+  resolve_filtered_artists (self);
+  update_song_filter_status (self);
+}
+
+/* Read cached identities once per follow-list change, never per keystroke. */
+static void
+read_artist_cards (GTask *task, gpointer source, gpointer data, GCancellable *cancel)
+{
+  GPtrArray *cards = data;
+  for (guint i = 0; i < cards->len; i++) {
+    LibraryArtist *artist = cards->pdata[i];
+    spotifygtk_catalog_card_get (artist->uri, &artist->name, &artist->cover);
+  }
+  g_task_return_boolean (task, TRUE);
+  (void) source;
+  (void) cancel;
+}
+
+static void
+on_artist_cards_read (GObject *source, GAsyncResult *result, gpointer data)
+{
+  ArtistLookup *lookup = data;
+  g_autoptr(SpotifyGtkLibraryPage) self = g_weak_ref_get (&lookup->page);
+  if (self && lookup->generation == self->artist_generation) {
+    self->followed_artists = g_ptr_array_ref (g_task_get_task_data (G_TASK (result)));
+    self->reading_artists = FALSE;
+    if (self->active_view == LIBRARY_ARTISTS)
+      populate_artist_cards (self);
+    else if (self->active_view == LIBRARY_ALL && self->filtering)
+      show_release_view (self);
+  }
+  artist_lookup_free (lookup);
+  (void) source;
 }
 
 void
 spotifygtk_library_page_set_followed_artists (SpotifyGtkLibraryPage *self,
-                                              GHashTable            *uris, GHashTable *dates)
+                                              GHashTable *uris, GHashTable *dates)
 {
   g_return_if_fail (SPOTIFYGTK_IS_LIBRARY_PAGE (self));
-
-  g_clear_pointer (&self->followed_artist_uris, g_ptr_array_unref);
-  self->followed_artist_uris = g_ptr_array_new_with_free_func (g_free);
+  self->artist_generation++;
+  self->artist_cursor = self->artist_requests = 0;
+  g_clear_pointer (&self->followed_artists, g_ptr_array_unref);
+  GPtrArray *artists = g_ptr_array_new_with_free_func (artist_free);
   if (uris) {
     GHashTableIter it;
     gpointer key;
     g_hash_table_iter_init (&it, uris);
-    while (g_hash_table_iter_next (&it, &key, NULL))
-      if (g_str_has_prefix ((const gchar *) key, "spotify:artist:"))
-        g_ptr_array_add (self->followed_artist_uris, g_strdup (key));
+    while (g_hash_table_iter_next (&it, &key, NULL)) {
+      if (!g_str_has_prefix (key, "spotify:artist:")) continue;
+      LibraryArtist *artist = g_new0 (LibraryArtist, 1);
+      artist->uri = g_strdup (key);
+      artist->date = dates ? GPOINTER_TO_INT (g_hash_table_lookup (dates, key)) : 0;
+      g_ptr_array_add (artists, artist);
+    }
   }
-  g_ptr_array_sort_with_data (self->followed_artist_uris, followed_date_compare, dates);
-  self->artists_populated = FALSE;
-  if (self->content_stack &&
-      g_strcmp0 (gtk_stack_get_visible_child_name (self->content_stack), "artists") == 0)
+  g_ptr_array_sort (artists, followed_date_compare);
+  self->reading_artists = artists->len > 0;
+  if (self->reading_artists) {
+    g_autoptr(GTask) task = g_task_new (NULL, NULL, on_artist_cards_read, artist_lookup_new (self));
+    g_task_set_task_data (task, artists, (GDestroyNotify) g_ptr_array_unref);
+    g_task_run_in_thread (task, read_artist_cards);
+  } else {
+    g_ptr_array_unref (artists);
+    if (self->active_view == LIBRARY_ALL && self->filtering)
+      show_release_view (self);
     populate_artist_cards (self);
-}
-
-typedef struct {
-  GWeakRef page;
-  guint generation;
-  gchar *uri;
-  gchar *name;
-  gchar *cover_id;
-  guint remaining;
-} ArtistCardLoad;
-
-static void
-artist_card_load_complete (ArtistCardLoad *load)
-{
-  if (--load->remaining != 0)
-    return;
-  g_autoptr(SpotifyGtkLibraryPage) self = g_weak_ref_get (&load->page);
-  if (self && load->generation == self->generation)
-    spotifygtk_album_grid_resolve_card (self->artists, load->uri,
-      load->name ? load->name : "Artist", "Artist", load->cover_id);
-  g_weak_ref_clear (&load->page);
-  g_free (load->uri);
-  g_free (load->name);
-  g_free (load->cover_id);
-  g_free (load);
-}
-
-static void
-on_artist_card_identity (const gchar *name, const gchar *cover_id,
-                         gpointer user_data)
-{
-  ArtistCardLoad *load = user_data;
-  if (name && *name) {
-    g_free (load->name);
-    load->name = g_strdup (name);
   }
-  if (cover_id && *cover_id) {
-    g_free (load->cover_id);
-    load->cover_id = g_strdup (cover_id);
-  }
-  artist_card_load_complete (load);
 }
 
 static void
-on_artist_card_needs_resolve (SpotifyGtkAlbumGrid *grid,
-                              const gchar *uri,
-                              gpointer user_data)
+on_artist_card_identity (const gchar *name, const gchar *cover_id, gpointer data)
 {
-  SpotifyGtkLibraryPage *self = user_data;
-  if (!self->session || !uri)
+  ArtistLookup *lookup = data;
+  g_autoptr(SpotifyGtkLibraryPage) self = g_weak_ref_get (&lookup->page);
+  if (self && lookup->generation == self->artist_generation) {
+    LibraryArtist *artist = self->followed_artists->pdata[lookup->index];
+    self->artist_requests--;
+    if (name && *name) g_set_str (&artist->name, name);
+    if (cover_id && *cover_id) g_set_str (&artist->cover, cover_id);
+    if (artist->name) {
+      SpotifyGtkAlbumGrid *grids[] = {self->artists, self->albums_primary, self->albums_alt};
+      for (guint i = 0; i < G_N_ELEMENTS (grids); i++)
+        spotifygtk_album_grid_resolve_card (grids[i], artist->uri, artist->name,
+                                           "Artist", artist->cover);
+    }
+    resolve_filtered_artists (self);
+    update_song_filter_status (self);
+  }
+  artist_lookup_free (lookup);
+}
+
+static void
+request_artist (SpotifyGtkLibraryPage *self, guint index)
+{
+  LibraryArtist *artist = self->followed_artists->pdata[index];
+  if (artist->requested || !self->session ||
+      spotifygtk_native_session_get_state (self->session) != SPOTIFYGTK_SESSION_READY)
     return;
-  ArtistCardLoad *load = g_new0 (ArtistCardLoad, 1);
-  g_weak_ref_init (&load->page, self);
-  load->generation = self->generation;
-  load->uri = g_strdup (uri);
-  spotifygtk_catalog_card_get (uri, &load->name, &load->cover_id);
-  load->remaining = 1;
-  spotifygtk_native_session_get_artist_identity (
-    self->session, uri, on_artist_card_identity, load);
+  ArtistLookup *lookup = artist_lookup_new (self);
+  lookup->index = index;
+  artist->requested = TRUE;
+  self->artist_requests++;
+  spotifygtk_native_session_get_artist_identity (self->session, artist->uri,
+                                                 on_artist_card_identity, lookup);
+}
+
+/* Filtering hides unresolved cards, so they can no longer rely on being
+ * scrolled into view to learn their names. Bound requests across both tabs. */
+static void
+resolve_filtered_artists (SpotifyGtkLibraryPage *self)
+{
+  if (!self->filtering || !self->followed_artists || !self->session ||
+      (self->active_view != LIBRARY_ALL && self->active_view != LIBRARY_ARTISTS) ||
+      spotifygtk_native_session_get_state (self->session) != SPOTIFYGTK_SESSION_READY)
+    return;
+  while (self->artist_requests < 4 && self->artist_cursor < self->followed_artists->len) {
+    guint i = self->artist_cursor++;
+    LibraryArtist *artist = self->followed_artists->pdata[i];
+    if (!artist->name) request_artist (self, i);
+  }
+}
+
+static void
+on_artist_card_needs_resolve (SpotifyGtkAlbumGrid *grid, const gchar *uri, gpointer data)
+{
+  SpotifyGtkLibraryPage *self = data;
+  if (!uri || !g_str_has_prefix (uri, "spotify:artist:")) return;
+  for (guint i = 0; self->followed_artists && i < self->followed_artists->len; i++) {
+    LibraryArtist *artist = self->followed_artists->pdata[i];
+    if (g_str_equal (artist->uri, uri)) {
+      request_artist (self, i);
+      break;
+    }
+  }
   (void) grid;
 }
 
@@ -1056,6 +1480,7 @@ on_view_clicked (GtkToggleButton *button, gpointer user_data)
   if (self->active_view != view)
     gtk_revealer_set_reveal_child (GTK_REVEALER (self->header_revealer), TRUE);
   self->active_view = view;
+  if (artists) stop_playlist_index (self);
   refresh_view_labels (self);
 
   /* GtkStack keeps the hidden child alive, including each card's texture.
@@ -1100,7 +1525,6 @@ on_view_sort_clicked (GtkButton *button, gpointer data)
   LibraryView view = GPOINTER_TO_UINT (g_object_get_data (G_OBJECT (button), "library-view"));
   if (view == self->active_view)
     self->sort_desc[view] = !self->sort_desc[view];
-  self->artists_populated = FALSE;
   on_view_clicked (GTK_TOGGLE_BUTTON (button), self);
 }
 
@@ -1130,11 +1554,25 @@ on_filter_changed (GtkSearchEntry *entry, gpointer user_data)
 {
   SpotifyGtkLibraryPage *self = user_data;
   const gchar *text = gtk_editable_get_text (GTK_EDITABLE (entry));
+  while (g_ascii_isspace (*text)) text++;
+  gboolean was_filtering = self->filtering;
+  self->filtering = *text != '\0';
+  if (self->filtering && !was_filtering && self->separate_playlists)
+    g_signal_emit (self, signals[PLAYLISTS_REQUESTED], 0);
   spotifygtk_album_grid_set_filter_text (self->albums, text);
   spotifygtk_album_grid_set_filter_text (
     self->albums == self->albums_primary ? self->albums_alt : self->albums_primary,
     text);
   spotifygtk_album_grid_set_filter_text (self->artists, text);
+  if (self->active_view == LIBRARY_ALL && was_filtering != self->filtering &&
+      (self->followed_artists || (self->separate_playlists && self->playlists))) {
+    show_release_view (self);
+    return;
+  }
+  index_song_titles (self);
+  index_playlists (self);
+  resolve_filtered_artists (self);
+  update_song_filter_status (self);
 }
 
 void
@@ -1273,6 +1711,8 @@ spotifygtk_library_page_init (SpotifyGtkLibraryPage *self)
   GtkWidget *filter_controls = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 12);
   gtk_widget_set_hexpand (filter_controls, TRUE);
 
+  g_signal_connect (self, "map", G_CALLBACK (index_playlists), NULL);
+  g_signal_connect (self, "unmap", G_CALLBACK (stop_playlist_index), NULL);
   self->filter_entry = GTK_SEARCH_ENTRY (gtk_search_entry_new ());
   gtk_search_entry_set_placeholder_text (self->filter_entry, "Filter library");
   gtk_widget_set_halign (GTK_WIDGET (self->filter_entry), GTK_ALIGN_START);
@@ -1375,6 +1815,10 @@ spotifygtk_library_page_init (SpotifyGtkLibraryPage *self)
   self->artists = spotifygtk_album_grid_new_grid ();
   spotifygtk_album_grid_set_content_margins (self->artists, 35, 2);
   gtk_widget_set_vexpand (GTK_WIDGET (self->artists), TRUE);
+  g_signal_connect (self->albums_primary, "card-needs-resolve",
+                    G_CALLBACK (on_artist_card_needs_resolve), self);
+  g_signal_connect (self->albums_alt, "card-needs-resolve",
+                    G_CALLBACK (on_artist_card_needs_resolve), self);
   g_signal_connect (self->artists, "card-needs-resolve",
                     G_CALLBACK (on_artist_card_needs_resolve), self);
   gtk_box_append (GTK_BOX (artists_page), GTK_WIDGET (self->artists));

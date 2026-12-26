@@ -629,6 +629,8 @@ on_tracks_loaded (GObject *source, GAsyncResult *result, gpointer user_data)
     spotifygtk_album_grid_reset_shelf (self->albums);
   sync_result_layout (self);
   spotifygtk_track_list_set_native_tracks (self->results, shown);
+  if (hidden && !shown->len)
+    spotifygtk_track_list_set_status (self->results, NULL);
   if (new_query)
     spotifygtk_track_list_scroll_to_top (self->results);
   request_playlists (self, query);
@@ -808,6 +810,8 @@ render_filter_changes (SpotifyGtkSearchPage *self)
       render_albums (self, filtered);
       sync_result_layout (self);
       spotifygtk_track_list_set_native_tracks (self->results, filtered);
+      if (hidden && !filtered->len)
+        spotifygtk_track_list_set_status (self->results, NULL);
     }
 }
 
@@ -900,10 +904,8 @@ spotifygtk_search_page_init (SpotifyGtkSearchPage *self)
   self->message = GTK_LABEL (gtk_label_new (NULL));
   gtk_widget_add_css_class (GTK_WIDGET (self->message), "dim-label");
   gtk_widget_set_visible (GTK_WIDGET (self->message), FALSE);
-  gtk_box_append (GTK_BOX (controls), GTK_WIDGET (self->message));
   self->failure = notice_new (G_CALLBACK (on_search_activate), self);
   gtk_widget_set_halign (self->failure->box, GTK_ALIGN_CENTER);
-  gtk_box_append (GTK_BOX (controls), self->failure->box);
   gtk_box_append (GTK_BOX (self), controls);
 
   self->albums_section = gtk_box_new (GTK_ORIENTATION_VERTICAL, 0);
@@ -919,6 +921,8 @@ spotifygtk_search_page_init (SpotifyGtkSearchPage *self)
   spotifygtk_album_grid_set_content_margins (self->albums, 18, 0);
   gtk_box_append (GTK_BOX (self->albums_section), GTK_WIDGET (self->albums));
   gtk_box_append (GTK_BOX (header), self->albums_section);
+  gtk_box_append (GTK_BOX (header), GTK_WIDGET (self->message));
+  gtk_box_append (GTK_BOX (header), self->failure->box);
 
   self->page_header = header;
   spotifygtk_track_list_set_page_header (self->results, header);

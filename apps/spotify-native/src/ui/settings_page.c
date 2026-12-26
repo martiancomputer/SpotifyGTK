@@ -8,6 +8,7 @@
  */
 
 #include "settings_page.h"
+#include "app_logo.h"
 #include "audio/output.h"
 #include "audio/sink.h"
 #include "config.h"
@@ -170,6 +171,7 @@ refresh_local_directories (SpotifyGtkSettingsPage *self)
     gtk_widget_set_tooltip_text (label, path);
     gtk_box_append (GTK_BOX (row), label);
     GtkWidget *remove = gtk_button_new_with_label ("Remove");
+    gtk_widget_add_css_class (remove, "destructive-hover");
     g_object_set_data_full (G_OBJECT (remove), "local-path", g_strdup (path), g_free);
     g_signal_connect_swapped (remove, "clicked",
                               G_CALLBACK (on_local_directory_remove), self);
@@ -1724,32 +1726,44 @@ spotifygtk_settings_page_init (SpotifyGtkSettingsPage *self)
   /* --- About --- */
   GtkWidget *about_group = build_group ("About");
 
-  /*
-   * A real link rather than a button: it can be middle-clicked, copied and
-   * read without being activated, which a button cannot.
-   */
-  GtkWidget *repo = gtk_link_button_new_with_label (REPO_URL, "Open on GitHub");
-  gtk_widget_add_css_class (repo, "pill-button");
-  gtk_widget_set_valign (repo, GTK_ALIGN_CENTER);
-  gtk_box_append (GTK_BOX (about_group),
-                  build_row ("Repository",
-                             "SpotifyGTK is a native Spotify client for Linux, "
-                             "written in C and licensed GPLv3. Source, issues "
-                             "and releases live here.",
-                             repo));
+  GtkWidget *about_card = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 18);
+  gtk_widget_add_css_class (about_card, "card");
+  gtk_widget_set_margin_top (about_card, 2);
 
+  GtkWidget *logo = spotifygtk_app_logo_new (112);
+  gtk_widget_set_margin_start (logo, 16);
+  gtk_widget_set_margin_top (logo, 16);
+  gtk_widget_set_margin_bottom (logo, 16);
+  gtk_box_append (GTK_BOX (about_card), logo);
+
+  GtkWidget *details = gtk_box_new (GTK_ORIENTATION_VERTICAL, 5);
+  gtk_widget_set_valign (details, GTK_ALIGN_CENTER);
+  gtk_widget_set_hexpand (details, TRUE);
+  gtk_widget_set_margin_start (details, 16);
+  gtk_widget_set_margin_top (details, 16);
+  gtk_widget_set_margin_bottom (details, 16);
   g_autofree gchar *since = installed_on ();
-  GtkWidget *since_label = gtk_label_new (since);
-  gtk_widget_add_css_class (since_label, "dim-text");
-  gtk_widget_set_valign (since_label, GTK_ALIGN_CENTER);
-  gtk_widget_set_margin_end (since_label, 16);
-  gtk_box_append (GTK_BOX (about_group),
-                  build_row ("Installed",
-                             "When this copy was first run. Version numbers "
-                             "will join it here once there is something to "
-                             "number.",
-                             since_label));
+  g_autofree gchar *first_run = g_strdup_printf ("First run · %s", since);
+  const gchar *lines[] = {
+    "SpotifyGTK " APP_VERSION,
+    "Native Spotify client for Linux and Windows · GPLv3",
+    first_run
+  };
+  for (guint i = 0; i < G_N_ELEMENTS (lines); i++) {
+    GtkWidget *label = gtk_label_new (lines[i]);
+    gtk_widget_add_css_class (label, i == 0 ? "section-heading" : "dim-text");
+    gtk_label_set_xalign (GTK_LABEL (label), 0);
+    gtk_label_set_wrap (GTK_LABEL (label), TRUE);
+    gtk_box_append (GTK_BOX (details), label);
+  }
+  gtk_box_append (GTK_BOX (about_card), details);
 
+  GtkWidget *repo = gtk_link_button_new_with_label (REPO_URL, "Open on GitHub");
+  gtk_widget_add_css_class (repo, "settings-action");
+  gtk_widget_set_valign (repo, GTK_ALIGN_CENTER);
+  gtk_widget_set_margin_end (repo, 16);
+  gtk_box_append (GTK_BOX (about_card), repo);
+  gtk_box_append (GTK_BOX (about_group), about_card);
   gtk_box_append (GTK_BOX (content), about_group);
 
   /* Settings contain aspect-ratio previews. Use their natural height when

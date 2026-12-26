@@ -77,30 +77,7 @@ mkdir -p "$package_output" "$package_signing"
 chmod 700 "$package_signing"
 package_stage="$(mktemp -d "$package_output/stage.XXXXXXXX")"
 cp -R "$package_bundle/." "$package_stage/"
-mkdir -p "$package_stage/Assets"
-# MSIX manifests require logo PNGs. Generate transparent placeholders until
-# the finalized visual identity is ready; do not bundle the temporary icon.
-python3 - "$package_stage/Assets" <<'PY'
-from pathlib import Path
-import struct
-import sys
-import zlib
-
-assets = Path(sys.argv[1])
-def chunk(kind, payload):
-    return struct.pack('>I', len(payload)) + kind + payload + struct.pack('>I', zlib.crc32(kind + payload))
-for name, size in [('StoreLogo.png', 50), ('Square44x44Logo.png', 44),
-                   ('Square150x150Logo.png', 150), ('Square44x44Logo.scale-200.png', 88),
-                   ('Square150x150Logo.scale-200.png', 300)]:
-    width = height = size
-    # RGBA scanlines, fully transparent; no rasterized branding is included.
-    scanline = b'\x00' + bytes(width * 4)
-    raw = scanline * height
-    png = (b'\x89PNG\r\n\x1a\n' +
-           chunk(b'IHDR', struct.pack('>IIBBBBB', width, height, 8, 6, 0, 0, 0)) +
-           chunk(b'IDAT', zlib.compress(raw, 9)) + chunk(b'IEND', b''))
-    (assets / name).write_bytes(png)
-PY
+bash "$package_root/prepare-msix-assets.sh" "$package_stage/Assets"
 sed "s/@VERSION@/$package_version/g" "$package_root/AppxManifest.xml.in" > "$package_stage/AppxManifest.xml"
 
 # Generate once and reuse for upgrades. Only the public certificate is copied

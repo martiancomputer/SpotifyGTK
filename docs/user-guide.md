@@ -7,6 +7,7 @@ Premium. Select a song in Home, Search, Library, Liked Songs, an album, or a
 playlist to start playback.
 
 The bottom player has playback controls, seeking, shuffle, repeat, and volume.
+The heart beside the song turns green when the song is liked.
 The Now Playing panel provides the queue and lyrics. Lyrics depend on matching
 data being available for the song.
 
@@ -15,7 +16,7 @@ changed in Settings. The app saves the last song and playback position so you
 can resume later. Pause is retained during automatic next-track preparation and
 playback recovery. A queued track also respects a newer pause or resume action.
 
-Album, playlist, and artist cards show green playback bars in their lower-right
+Album, playlist, and artist cards show playback bars in the theme’s text color in their lower-right
 corner. Only the album, playlist, or artist where playback started is marked.
 Other albums and artists containing the song remain unmarked. Pausing freezes
 the bars; changing the source or stopping playback updates them across Home,
@@ -35,7 +36,15 @@ space. Opening one hides the other. The menu and queue buttons reopen them.
 ## Library and playlists
 
 Use Library to browse saved albums, EPs, singles, playlists, local files, and
-artists. Search and sorting controls help narrow the collection.
+artists. In **Filter library**, enter a song title or artist name to find
+releases and playlists containing that song or credit, including collaborations.
+**All** also matches followed artists and playlist names. **Playlists** searches
+Spotify and device playlists, including local songs added to Spotify playlists.
+Spotify playlists are checked one at a time, so matches can appear as the
+contents load. Each playlist appears once. Select **Albums**,
+**EPs**, **Singles**, **Local Files**, **Playlists** or **Artists** to narrow
+the same query. SpotifyGTK looks up missing metadata in the background
+and reuses it on later searches when caching is enabled.
 
 Use a song's context menu to like it, queue it, or add it to a playlist.
 Hover over Add to Playlist to search existing playlists or choose New Playlist.
@@ -46,7 +55,9 @@ in the background, and playlist changes or signing out invalidate the relevant
 cached state. Artwork is loaded for visible rows and released when the menu closes.
 
 New Playlist opens the creation flow for a Spotify playlist or a device playlist.
-You can choose an image, adjust its crop and zoom, or skip the image step.
+Click the square to preview a JPEG or PNG. Click it again to replace the image,
+or choose **Next** to crop and zoom. To create a playlist without a cover, click
+**Next** with the square empty.
 Open a playlist you own and select **…** for **Rename playlist** or
 **Change cover**. The same options are available on device playlists.
 
@@ -62,7 +73,7 @@ again. For an order conflict, choose **Refresh playlist** to load the current
 order before moving the song.
 
 In the **…** menu, choose **Delete playlist** or **Remove playlist**.
-Check the name and cover before confirming. Deleting a device playlist keeps
+Check the playlist name before confirming. Deleting a device playlist keeps
 your music files. Removing a Spotify playlist takes it out of your library
 across devices. Other people with its link may still have access.
 

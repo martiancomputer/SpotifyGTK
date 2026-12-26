@@ -41,10 +41,11 @@ test_steps_and_retry (void)
   go_next (dialog->next, dialog);
   g_assert_cmpuint (dialog->step, ==, 2);
   g_assert_cmpuint (creation.count, ==, 0);
-  skip_image (GTK_BUTTON (dialog->skip), dialog);
-  skip_image (GTK_BUTTON (dialog->skip), dialog);
+  go_next (dialog->next, dialog);
+  go_next (dialog->next, dialog);
   g_assert_cmpuint (creation.count, ==, 1);
   g_assert_true (creation.spotify);
+  g_assert_null (spotifygtk_playlist_create_dialog_dup_artwork (dialog));
   g_assert_cmpstr (creation.name, ==, "New playlist");
   g_assert_true (dialog->busy);
   go_back (dialog->back, dialog);
@@ -52,8 +53,8 @@ test_steps_and_retry (void)
   spotifygtk_playlist_create_dialog_complete (dialog, "Try again");
   g_assert_false (dialog->busy);
   g_assert_true (gtk_widget_get_visible (GTK_WIDGET (dialog->error)));
-  g_assert_true (gtk_widget_get_sensitive (dialog->skip));
-  skip_image (GTK_BUTTON (dialog->skip), dialog);
+  g_assert_true (gtk_widget_get_sensitive (GTK_WIDGET (dialog->next)));
+  go_next (dialog->next, dialog);
   g_assert_cmpuint (creation.count, ==, 2);
   g_free (creation.name);
 }
@@ -77,7 +78,7 @@ test_signed_out_and_byte_limit (void)
   g_assert_cmpuint (creation.count, ==, 0);
   gtk_editable_set_text (GTK_EDITABLE (dialog->name), "Device playlist");
   go_next (dialog->next, dialog);
-  skip_image (GTK_BUTTON (dialog->skip), dialog);
+  go_next (dialog->next, dialog);
   g_assert_cmpuint (creation.count, ==, 1);
   g_assert_false (creation.spotify);
   g_free (creation.name);
@@ -124,7 +125,7 @@ test_present_keyboard_and_close (void)
   g_signal_emit_by_name (dialog->name, "activate");
   settle ();
   g_assert_cmpuint (dialog->step, ==, 2);
-  skip_image (GTK_BUTTON (dialog->skip), dialog);
+  go_next (dialog->next, dialog);
   g_assert_cmpuint (creation.count, ==, 1);
   g_assert_false (dialog->closed);
   spotifygtk_playlist_create_dialog_complete (dialog, NULL);
@@ -167,6 +168,15 @@ test_crop_encoding (void)
   spotifygtk_dialog_prepare (ADW_DIALOG (dialog));
   adw_dialog_present (ADW_DIALOG (dialog), parent);
   settle ();
+  g_assert_true (gtk_widget_get_mapped (dialog->hint));
+  g_assert_true (gtk_widget_get_mapped (GTK_WIDGET (dialog->next)));
+  g_assert_true (gtk_widget_get_sensitive (GTK_WIDGET (dialog->next)));
+  g_assert_true (adw_dialog_get_default_widget (ADW_DIALOG (dialog)) == GTK_WIDGET (dialog->next));
+  /* The standalone Adwaita theme has different horizontal and vertical
+   * button padding. Measure the clickable square including its padding. */
+  graphene_rect_t tile;
+  g_assert_true (gtk_widget_compute_bounds (dialog->choose, parent, &tile));
+  g_assert_cmpfloat_with_epsilon (tile.size.width, tile.size.height, 1);
   /* A non-square, two-colour input detects both crop position and stretching. */
   g_autoptr(GdkPixbuf) image = gdk_pixbuf_new (GDK_COLORSPACE_RGB, FALSE, 8, 400, 200);
   gdk_pixbuf_fill (image, 0xff0000ff);
@@ -182,6 +192,24 @@ test_crop_encoding (void)
   gint64 deadline = g_get_monotonic_time () + 5 * G_USEC_PER_SEC;
   while (dialog->busy && g_get_monotonic_time () < deadline) { g_main_context_iteration (NULL, FALSE); g_usleep (1000); }
   g_assert_nonnull (dialog->image); g_assert_nonnull (dialog->image_surface);
+  settle ();
+  g_assert_cmpuint (dialog->step, ==, 2);
+  g_assert_false (gtk_widget_get_visible (dialog->hint));
+  g_assert_true (gtk_widget_get_mapped (dialog->preview));
+  g_assert_true (adw_dialog_get_default_widget (ADW_DIALOG (dialog)) == GTK_WIDGET (dialog->next));
+  g_assert_true (gtk_widget_get_sensitive (GTK_WIDGET (dialog->next)));
+  g_assert_cmpuint (creation.count, ==, 0);
+  save_artwork_preview (parent, "playlist-image-preview.png");
+  g_signal_emit_by_name (dialog->next, "clicked");
+  g_assert_cmpuint (dialog->step, ==, 3);
+  g_assert_true (gtk_widget_has_css_class (GTK_WIDGET (dialog), "cropping"));
+  g_assert_null (gtk_widget_get_next_sibling (GTK_WIDGET (dialog->zoom)));
+  go_back (dialog->back, dialog);
+  g_assert_cmpuint (dialog->step, ==, 2);
+  g_assert_false (gtk_widget_has_css_class (GTK_WIDGET (dialog), "cropping"));
+  g_assert_true (gtk_widget_get_visible (GTK_WIDGET (dialog->next)));
+  g_assert_false (gtk_widget_get_visible (dialog->hint));
+  g_signal_emit_by_name (dialog->next, "clicked");
   g_assert_cmpuint (dialog->step, ==, 3);
   gtk_range_set_value (GTK_RANGE (dialog->zoom), 2);
   if (g_getenv ("SPOTIFYGTK_TEST_REAL_POINTER")) {
