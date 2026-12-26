@@ -1,4 +1,4 @@
-# SpotifyGTK 1.1.9
+# SpotifyGTK 1.1.10
 
 This release brings the white Sleeve app icon, broader Search results, improved
 playlist editing, and fixes across playback, artwork, and window layout.
@@ -33,15 +33,18 @@ playlist editing, and fixes across playback, artwork, and window layout.
 - Reuse metadata, artwork and queue rows, improve incremental local indexing,
   and provide bounded content filters and optional development diagnostics.
 
+The Debian package also preserves execute permissions for the application and
+its bundled browser-launch helper.
+
 ## Downloads
 
-- `spotifygtk-1.1.9-release-linux-debian-x86-64.deb` includes the pinned GTK
+- `spotifygtk-1.1.10-release-linux-debian-x86-64.deb` includes the pinned GTK
   runtime. Other system libraries are supplied by the distribution.
-- `spotifygtk-1.1.9-release-linux-arch-x86-64.appimage` bundles the pinned GTK
+- `spotifygtk-1.1.10-release-linux-arch-x86-64.appimage` bundles the pinned GTK
   runtime.
-- `spotifygtk-1.1.9-release-windows-x86-64.msix` is signed with the SpotifyGTK
+- `spotifygtk-1.1.10-release-windows-x86-64.msix` is signed with the SpotifyGTK
   publisher certificate.
-- `spotifygtk-1.1.9-release-windows-x86-64.cer` is the public certificate needed
+- `spotifygtk-1.1.10-release-windows-x86-64.cer` is the public certificate needed
   for MSIX installation. Follow the Windows installation guide.
 
 Spotify streaming requires a Premium account. Spotify's explicit playback

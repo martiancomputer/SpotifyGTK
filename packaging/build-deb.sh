@@ -140,6 +140,11 @@ find "$STAGE" -type d -exec chmod 755 {} +
 find "$STAGE/usr" -type f -exec chmod 644 {} + 2>/dev/null || true
 find "$STAGE/usr/lib/spotifygtk/gtk" -type f -name 'libgtk-4.so*' -exec chmod 755 {} +
 chmod 755 "$STAGE"/usr/bin/* 2>/dev/null || true
+# The wrapper and the matching GIO helper live beside the bundled runtime.
+# Restore their executable modes after normalizing installed data files.
+if [[ "$native_binary" != usr/bin/spotify-native ]]; then
+  chmod 755 "$STAGE/$native_binary" "$STAGE/usr/lib/spotifygtk/gtk/gio-launch-desktop"
+fi
 
 dpkg-deb --build --root-owner-group "$STAGE" "$OUT/$PKG.deb" >/dev/null
 echo "==> $OUT/$PKG.deb"
