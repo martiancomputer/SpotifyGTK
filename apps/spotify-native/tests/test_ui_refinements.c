@@ -782,6 +782,11 @@ test_shared_card_design (void)
     GtkWidget *row = gtk_widget_get_parent (card);
     GtkWidget *art = g_object_get_data (G_OBJECT (card), "art");
     g_assert_cmpint (gtk_widget_get_overflow (art), ==, GTK_OVERFLOW_HIDDEN);
+    g_assert_cmpstr (gtk_image_get_icon_name (GTK_IMAGE (art)), ==, "spotifygtk-missing-art-symbolic");
+    g_assert_cmpint (gtk_image_get_pixel_size (GTK_IMAGE (art)), ==, 32);
+    g_assert_cmpint (gtk_widget_get_width (art), ==, 176);
+    g_assert_cmpint (gtk_widget_get_height (art), ==, 176);
+    save_preview (window, shelf ? "missing-shelf.png" : "missing-grid.png");
     /* Opaque coloured pixels reveal whether the real image is corner-clipped,
      * rather than just giving its empty placeholder a rounded background. */
     g_autofree guint8 *pixels = g_malloc (176 * 176 * 4);
@@ -792,6 +797,8 @@ test_shared_card_design (void)
     g_autoptr(GBytes) bytes = g_bytes_new (pixels, 176 * 176 * 4);
     g_autoptr(GdkTexture) fixture = gdk_memory_texture_new (176, 176,
       GDK_MEMORY_R8G8B8A8, bytes, 176 * 4);
+    gtk_image_set_pixel_size (GTK_IMAGE (art), 176);
+    gtk_widget_remove_css_class (art, "missing-art");
     gtk_image_set_from_paintable (GTK_IMAGE (art), GDK_PAINTABLE (fixture));
     for (guint i = 0; i < G_N_ELEMENTS (themes); i++) {
       apply_theme (themes[i]);
@@ -1846,6 +1853,73 @@ test_uncertain_append (void)
   g_assert_false (spotifygtk_playlist_write_uncertain (403));
 }
 
+static GtkWidget *
+find_mapped_icon_button (GtkWidget *root, const gchar *icon)
+{
+  if (GTK_IS_BUTTON (root) && gtk_widget_get_mapped (root) &&
+      !g_strcmp0 (gtk_button_get_icon_name (GTK_BUTTON (root)), icon))
+    return root;
+  for (GtkWidget *child = gtk_widget_get_first_child (root); child;
+       child = gtk_widget_get_next_sibling (child)) {
+    GtkWidget *button = find_mapped_icon_button (child, icon);
+    if (button) return button;
+  }
+  return NULL;
+}
+
+static void
+select_playlist_option (SpotifyGtkNativeWindow *window, const gchar *choice)
+{
+  GtkWidget *button = find_mapped_icon_button (GTK_WIDGET (window->context_page), "spotifygtk-more-symbolic");
+  g_assert_nonnull (button);
+  g_signal_emit_by_name (button, "clicked");
+  settle ();
+  GtkWidget *popup = find_type (button, GTK_TYPE_POPOVER);
+  g_assert_nonnull (popup);
+  g_assert_nonnull (button_for (popup, "Rename playlist…"));
+  g_assert_nonnull (button_for (popup, "Change cover…"));
+  g_assert_nonnull (button_for (popup, "Delete playlist…"));
+  save_preview (popup, "playlist-options.png");
+  g_signal_emit_by_name (button_for (popup, choice), "clicked");
+  settle ();
+}
+
+static void
+test_flat_transport (void)
+{
+  GtkWidget *window = gtk_window_new ();
+  SpotifyGtkPlaybackBar *bar = spotifygtk_playback_bar_new ();
+  gtk_window_set_child (GTK_WINDOW (window), GTK_WIDGET (bar));
+  gtk_window_set_default_size (GTK_WINDOW (window), 1000, 108);
+  gtk_window_present (GTK_WINDOW (window));
+  gtk_window_set_focus (GTK_WINDOW (window), NULL);
+  spotifygtk_playback_bar_set_skip_sensitive (bar, TRUE, TRUE);
+  for (int i = 0; i < 4; i++) {
+    apply_theme (i & 2 ? SPOTIFYGTK_THEME_LIGHT : SPOTIFYGTK_THEME_DARK_PLUS);
+    spotifygtk_playback_bar_set_playing (bar, i & 1);
+    settle ();
+    GtkWidget *button = find_mapped_icon_button (GTK_WIDGET (bar),
+      i & 1 ? "spotifygtk-pause-symbolic" : "spotifygtk-play-symbolic");
+    g_assert_nonnull (button);
+    g_assert_true (gtk_widget_has_css_class (button, "transport-button"));
+    g_assert_true (gtk_widget_has_css_class (button, "flat"));
+    graphene_rect_t b = bounds (button, window);
+    g_assert_cmpfloat (b.size.width, >=, 34);
+    g_assert_cmpfloat (b.size.height, >=, 34);
+    gint x = (gint) (b.origin.x + b.size.width / 2);
+    gint y = (gint) (b.origin.y + b.size.height / 2);
+    g_assert_cmpint (ABS (x - gtk_widget_get_width (window) / 2), <=, 1);
+    g_autoptr(GdkTexture) frame = render (window);
+    /* Sample inside the old disk but outside the glyph, then in the gap. */
+    assert_same_surface (frame, x - 12, y - 2, b.origin.x - 4, y - 2);
+    g_autofree gchar *name = g_strdup_printf ("flat-%s-%s.png",
+      i & 2 ? "light" : "dark", i & 1 ? "pause" : "play");
+    save_preview (window, name);
+  }
+  gtk_window_destroy (GTK_WINDOW (window));
+  apply_theme (SPOTIFYGTK_THEME_DARK_PLUS);
+}
+
 static void
 test_notices (void)
 {
@@ -1889,13 +1963,14 @@ test_notices (void)
   }
   g_signal_emit_by_name (window->order_notice->action, "clicked");
   g_assert_false (gtk_widget_get_visible (window->order_notice->box));
-  on_context_action (uri, "Playlist", window);
-  settle ();
+  select_playlist_option (window, "Delete playlist…");
   AdwAlertDialog *alert = ADW_ALERT_DIALOG (adw_application_window_get_visible_dialog (
     ADW_APPLICATION_WINDOW (window)));
   g_assert_nonnull (alert);
   g_assert_nonnull (strstr (adw_alert_dialog_get_heading (alert), "Dusk Signal"));
   g_assert_cmpstr (adw_alert_dialog_get_default_response (alert), ==, "cancel");
+  GtkWidget *no_art = find_type (adw_alert_dialog_get_extra_child (alert), GTK_TYPE_IMAGE);
+  g_assert_cmpstr (gtk_image_get_icon_name (GTK_IMAGE (no_art)), ==, "spotifygtk-missing-art-symbolic");
   save_preview (host, "notice-delete.png");
   adw_dialog_close (ADW_DIALOG (alert));
   settle ();
@@ -1918,9 +1993,34 @@ test_notices (void)
   save_preview (host, "notice-playback.png");
   on_player_state_changed (window->player, SPOTIFYGTK_PLAYER_PLAYING, "", window);
   g_assert_false (gtk_widget_get_visible (window->playback_notice->box));
-  on_context_action (uri, "Playlist", window);
+  spotifygtk_settings_set_compact_mode (settings, TRUE);
   settle ();
+  select_playlist_option (window, "Rename playlist…");
   alert = ADW_ALERT_DIALOG (adw_application_window_get_visible_dialog (ADW_APPLICATION_WINDOW (window)));
+  GtkWidget *name = adw_alert_dialog_get_extra_child (alert);
+  g_assert_cmpstr (gtk_editable_get_text (GTK_EDITABLE (name)), ==, "Dusk Signal");
+  gtk_editable_set_text (GTK_EDITABLE (name), "Updated title");
+  g_signal_emit_by_name (button_for (GTK_WIDGET (alert), "Rename"), "clicked");
+  settle ();
+  g_assert_cmpstr (spotifygtk_context_page_title (window->context_page), ==, "Updated title");
+  select_playlist_option (window, "Change cover…");
+  AdwDialog *editor = adw_application_window_get_visible_dialog (ADW_APPLICATION_WINDOW (window));
+  g_assert_true (SPOTIFYGTK_IS_PLAYLIST_CREATE_DIALOG (editor));
+  adw_dialog_close (editor);
+  settle ();
+  spotifygtk_settings_set_compact_mode (settings, FALSE);
+  settle ();
+  /* Verify the confirmation reuses the exact displayed texture. */
+  g_autoptr(GBytes) pixel = g_bytes_new_static ("abcd", 4);
+  g_autoptr(GdkTexture) cover = gdk_memory_texture_new (1, 1, GDK_MEMORY_R8G8B8A8, pixel, 4);
+  spotifygtk_context_page_load (window->context_page, uri, "Updated title", "Playlist", NULL, cover);
+  settle ();
+  select_playlist_option (window, "Delete playlist…");
+  alert = ADW_ALERT_DIALOG (adw_application_window_get_visible_dialog (ADW_APPLICATION_WINDOW (window)));
+  g_assert_nonnull (strstr (adw_alert_dialog_get_heading (alert), "Updated title"));
+  GtkWidget *thumb = find_type (adw_alert_dialog_get_extra_child (alert), GTK_TYPE_PICTURE);
+  g_assert_nonnull (thumb);
+  g_assert_true (gtk_picture_get_paintable (GTK_PICTURE (thumb)) == GDK_PAINTABLE (cover));
   GtkWidget *confirm = button_for (GTK_WIDGET (alert), "Delete playlist");
   g_assert_nonnull (confirm);
   g_signal_emit_by_name (confirm, "clicked");
@@ -3629,6 +3729,7 @@ main (int argc, char **argv)
   adw_init ();
   g_object_set (gtk_settings_get_default (), "gtk-enable-animations", FALSE, NULL);
   apply_theme (SPOTIFYGTK_THEME_DARK_PLUS);
+  g_test_add_func ("/ui/transport/flat", test_flat_transport);
   g_test_add_func ("/ui/feedback/icons", test_symbolic_icons);
   g_test_add_func ("/ui/feedback/append", test_uncertain_append);
   g_test_add_func ("/ui/feedback/notices", test_notices);

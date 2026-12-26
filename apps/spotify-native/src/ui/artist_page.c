@@ -285,7 +285,10 @@ release_header_new (const SpotifyNativeTrack *track, gpointer data)
                                ARTIST_RELEASE_COVER_PX);
   gtk_widget_set_overflow (frame, GTK_OVERFLOW_HIDDEN);
   gtk_widget_add_css_class (frame, "artist-release-cover");
-  gtk_overlay_set_child (GTK_OVERLAY (frame), gtk_box_new (GTK_ORIENTATION_VERTICAL, 0));
+  GtkWidget *missing = gtk_image_new_from_icon_name ("spotifygtk-missing-art-symbolic");
+  gtk_image_set_pixel_size (GTK_IMAGE (missing), 36);
+  gtk_widget_add_css_class (missing, "missing-art");
+  gtk_overlay_set_child (GTK_OVERLAY (frame), missing);
   GtkPicture *picture = GTK_PICTURE (gtk_picture_new ());
   gtk_picture_set_can_shrink (picture, TRUE);
   gtk_picture_set_content_fit (picture, GTK_CONTENT_FIT_COVER);

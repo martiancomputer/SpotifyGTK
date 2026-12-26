@@ -459,7 +459,7 @@ spotifygtk_home_page_set_feed (SpotifyGtkHomePage *self, const SpotifyHomeFeed *
     gtk_label_set_text (q->subtitle, card->subtitle);
     gtk_widget_set_tooltip_text (q->open, card->title);
     gtk_image_set_from_icon_name (g_object_get_data (G_OBJECT (q->tile), "placeholder"),
-                                  spotifygtk_card_placeholder (card->uri));
+                                  "spotifygtk-missing-art-symbolic");
     set_quick_visible (q, TRUE);
   }
   HomeQuickCard *liked = &self->quick[next++];
@@ -715,7 +715,7 @@ create_quick_grid (SpotifyGtkHomePage *self)
     gtk_widget_add_css_class (art, "home-quick-art");
     gtk_widget_set_overflow (art, GTK_OVERFLOW_HIDDEN);
     gtk_widget_set_size_request (art, 64, 64);
-    GtkWidget *placeholder = gtk_image_new_from_icon_name ("spotifygtk-album-symbolic");
+    GtkWidget *placeholder = gtk_image_new_from_icon_name ("spotifygtk-missing-art-symbolic");
     gtk_image_set_pixel_size (GTK_IMAGE (placeholder), 30);
     gtk_overlay_set_child (GTK_OVERLAY (art), placeholder);
     g_object_set_data (G_OBJECT (card->tile), "placeholder", placeholder);

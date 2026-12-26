@@ -203,8 +203,10 @@ spotifygtk_playlist_page_init (SpotifyGtkPlaylistPage *self)
   /* Header */
   GtkWidget *header = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 24);
 
-  self->cover_image = GTK_IMAGE (gtk_image_new_from_icon_name ("spotifygtk-playlist-symbolic"));
-  gtk_image_set_pixel_size (self->cover_image, 200);
+  self->cover_image = GTK_IMAGE (gtk_image_new_from_icon_name ("spotifygtk-missing-art-symbolic"));
+  gtk_widget_set_size_request (GTK_WIDGET (self->cover_image), 200, 200);
+  gtk_image_set_pixel_size (self->cover_image, 32);
+  gtk_widget_add_css_class (GTK_WIDGET (self->cover_image), "missing-art");
   gtk_widget_add_css_class (GTK_WIDGET (self->cover_image), "card");
   gtk_box_append (GTK_BOX (header), GTK_WIDGET (self->cover_image));
 

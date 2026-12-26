@@ -37,6 +37,7 @@
     <file alias="spotifygtk-maximize-symbolic.svg">icons/spotifygtk-maximize-symbolic.svg</file>
     <file alias="spotifygtk-menu-symbolic.svg">icons/spotifygtk-menu-symbolic.svg</file>
     <file alias="spotifygtk-minimize-symbolic.svg">icons/spotifygtk-minimize-symbolic.svg</file>
+    <file alias="spotifygtk-missing-art-symbolic.svg">icons/spotifygtk-missing-art-symbolic.svg</file>
     <file alias="spotifygtk-more-symbolic.svg">icons/spotifygtk-more-symbolic.svg</file>
     <file alias="spotifygtk-mute-symbolic.svg">icons/spotifygtk-mute-symbolic.svg</file>
     <file alias="spotifygtk-next-symbolic.svg">icons/spotifygtk-next-symbolic.svg</file>
@@ -73,5 +74,8 @@
     <file alias="spotifygtk-volume-low-symbolic.svg">icons/spotifygtk-volume-low-symbolic.svg</file>
     <file alias="spotifygtk-volume-medium-symbolic.svg">icons/spotifygtk-volume-medium-symbolic.svg</file>
     <file alias="spotifygtk-warning-symbolic.svg">icons/spotifygtk-warning-symbolic.svg</file>
+  </gresource>
+  <gresource prefix="/com/github/spotifygtk/licenses">
+    <file alias="THIRD_PARTY_LICENSES">../../../../THIRD_PARTY_LICENSES</file>
   </gresource>
 </gresources>

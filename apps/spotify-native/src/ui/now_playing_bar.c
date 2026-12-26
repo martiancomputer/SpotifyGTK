@@ -176,8 +176,10 @@ spotifygtk_now_playing_bar_init (SpotifyGtkNowPlayingBar *self)
   GtkWidget *left = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 12);
   gtk_widget_set_size_request (left, 240, -1);
 
-  self->album_art = GTK_IMAGE (gtk_image_new_from_icon_name ("spotifygtk-track-symbolic"));
-  gtk_image_set_pixel_size (self->album_art, 56);
+  self->album_art = GTK_IMAGE (gtk_image_new_from_icon_name ("spotifygtk-missing-art-symbolic"));
+  gtk_widget_set_size_request (GTK_WIDGET (self->album_art), 56, 56);
+  gtk_image_set_pixel_size (self->album_art, 22);
+  gtk_widget_add_css_class (GTK_WIDGET (self->album_art), "missing-art");
   gtk_widget_add_css_class (GTK_WIDGET (self->album_art), "card");
   gtk_box_append (GTK_BOX (left), GTK_WIDGET (self->album_art));
 
@@ -211,12 +213,9 @@ spotifygtk_now_playing_bar_init (SpotifyGtkNowPlayingBar *self)
 
   self->shuffle_btn = GTK_BUTTON (create_icon_button ("spotifygtk-shuffle-symbolic", "Shuffle"));
   self->prev_btn = GTK_BUTTON (create_icon_button ("spotifygtk-previous-symbolic", "Previous"));
-  self->play_pause_btn = GTK_BUTTON (gtk_button_new_from_icon_name ("spotifygtk-play-symbolic"));
+  self->play_pause_btn = GTK_BUTTON (create_icon_button ("spotifygtk-play-symbolic", "Play"));
   self->next_btn = GTK_BUTTON (create_icon_button ("spotifygtk-next-symbolic", "Next"));
   self->repeat_btn = GTK_BUTTON (create_icon_button ("spotifygtk-repeat-symbolic", "Repeat"));
-
-  gtk_widget_add_css_class (GTK_WIDGET (self->play_pause_btn), "circular");
-  gtk_widget_add_css_class (GTK_WIDGET (self->play_pause_btn), "suggested-action");
 
   g_signal_connect (self->play_pause_btn, "clicked", G_CALLBACK (on_play_pause_clicked), self);
   g_signal_connect_swapped (self->next_btn, "clicked", G_CALLBACK (g_signal_emit_by_name), self);
@@ -304,9 +303,9 @@ spotifygtk_now_playing_bar_set_album_art (SpotifyGtkNowPlayingBar *self,
   g_return_if_fail (SPOTIFYGTK_IS_NOW_PLAYING_BAR (self));
   if (image_path && *image_path) {
     /* TODO: Use image_cache when wired */
-    gtk_image_set_from_icon_name (self->album_art, "spotifygtk-track-symbolic");
+    gtk_image_set_from_icon_name (self->album_art, "spotifygtk-missing-art-symbolic");
   } else {
-    gtk_image_set_from_icon_name (self->album_art, "spotifygtk-track-symbolic");
+    gtk_image_set_from_icon_name (self->album_art, "spotifygtk-missing-art-symbolic");
   }
 }
 

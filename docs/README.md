@@ -19,7 +19,7 @@ Electron, and a Rust image runtime are intentionally not dependencies.
 
 ## Icons and notices
 
-The native and Connect clients share the symbolic SVGs listed in
+The native and Connect clients share the Lucide-based symbolic SVGs listed in
 `apps/spotify-native/src/ui/actions.gresource.xml`. Use app-prefixed names
 for controls. Expand strokes into filled outlines when adding symbols so
 GTK mask rendering preserves thin lines and holes at small sizes.
@@ -305,12 +305,12 @@ pipeline, including high-resolution sources; 24/32-bit device containers do
 not make this bit-perfect high-resolution playback.
 
 The playlist rootlist interleaves folder markers and playlist URIs. Markers are
-filtered first. A playlist card initially knows its URI; its head supplies the
-name and a one-track context supplies a cover. Resolution is driven by the
-settled viewport, preventing cold startup from issuing two requests for every
-playlist. Creating, deleting and renaming playlists work through existing
-operations. Playlist artwork upload is not implemented because it is a separate
-image-upload endpoint.
+filtered first. Playlist cards resolve names and artwork from the playlist
+metadata as they enter the viewport. A missing cover uses the same grayscale
+crossed-photo symbol as other media. The playlist menu reuses the existing
+rename and cover editors, and checks ownership before offering changes.
+The removal dialog reuses the displayed thumbnail or requests a small one
+through the shared artwork loader for compact headers.
 
 ## Playback and Connect
 

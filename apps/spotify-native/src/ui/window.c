@@ -2642,42 +2642,8 @@ on_playlist_card_activated (SpotifyGtkAlbumGrid *grid, const gchar *uri,
     navigate_to_context (self, uri, name && *name ? name : "Playlist", "Playlist");
 }
 
-/* Second step: the first track, for a cover. Adds the finished card. */
-static void
-on_playlist_cover_tracks (GObject *source, GAsyncResult *result, gpointer user_data)
-{
-  PlaylistCard *c = user_data;
-  g_autoptr(GError) err = NULL;
-  g_autoptr(GPtrArray) tracks = spotifygtk_native_session_load_tracks_finish (
-    SPOTIFYGTK_NATIVE_SESSION (source), result, &err);
-  g_autoptr(SpotifyGtkNativeWindow) self = g_weak_ref_get (&c->window);
-  g_autoptr(SpotifyGtkAlbumGrid) grid = g_weak_ref_get (&c->grid);
-
-  /* A reload started while this was in flight owns the grid now; anything from
-   * the previous pass would append duplicates. */
-  if (!self || !grid ||
-      c->generation != self->playlists_generation) {
-    playlist_card_free (c);
-    return;
-  }
-
-  const gchar *cover = NULL;
-  if (tracks && tracks->len > 0) {
-    const SpotifyNativeTrack *t = g_ptr_array_index (tracks, 0);
-    if (t) cover = t->cover_id;
-  }
-
-  g_autofree gchar *cached_name = NULL, *cached_cover = NULL;
-  spotifygtk_catalog_card_get (c->uri, &cached_name, &cached_cover);
-  const gchar *name = c->name ? c->name : cached_name ? cached_name : "Playlist";
-  if (!cover) cover = cached_cover;
-  playlist_card_publish (self, c->uri, name, cover);
-  if (c->name && (c->name_resolved || (tracks && tracks->len > 0)))
-    spotifygtk_catalog_card_put (c->uri, name, cover, c->cache_epoch);
-  playlist_card_free (c);
-}
-
-/* First step: the playlist head, for a name. */
+/* Resolve only the playlist's own metadata. A song's album cover is
+ * not a substitute for a missing playlist image. */
 static void
 on_playlist_card_name (MercuryResponse *response, gpointer user_data)
 {
@@ -2715,15 +2681,7 @@ on_playlist_card_name (MercuryResponse *response, gpointer user_data)
   playlist_card_publish (self, c->uri, c->name ? c->name : "Playlist", cached_cover);
   if (c->name_resolved)
     spotifygtk_catalog_card_put (c->uri, c->name, cached_cover, c->cache_epoch);
-  if (!response || response->status_code < 200 || response->status_code >= 300) {
-    playlist_card_free (c);
-    return;
-  }
-
-  /* One track is enough for a cover, and asking for one keeps this cheap on a
-   * library of many playlists. */
-  spotifygtk_native_session_load_tracks (self->session, c->uri, 1, NULL,
-                                         on_playlist_cover_tracks, c);
+  playlist_card_free (c);
 }
 
 static void playlist_card_pump (SpotifyGtkNativeWindow *self)
@@ -3584,7 +3542,6 @@ pick_factory_setup (GtkListItemFactory *factory, GtkListItem *item, gpointer dat
   spotifygtk_track_row_set_show_album (row, FALSE);
   spotifygtk_track_row_set_show_cover (row, TRUE);
   spotifygtk_track_row_set_cover_hold (row, TRUE);
-  spotifygtk_track_row_set_cover_placeholder (row, "spotifygtk-playlist-symbolic");
   g_signal_connect (row, "map", G_CALLBACK (pick_schedule_artwork), data);
   g_signal_connect (row, "unmap", G_CALLBACK (pick_schedule_artwork), data);
   spotifygtk_track_row_hide_action (row);
@@ -4673,7 +4630,7 @@ on_playlist_owner_read (MercuryResponse *response, gpointer data)
     spotifygtk_track_list_allow_moves (spotifygtk_context_page_get_list (self->context_page),
                                        self->playlist_action_owned);
     spotifygtk_context_page_set_action (self->context_page,
-      self->playlist_action_owned ? "Remove playlist" : "", self->playlist_action_owned, TRUE);
+      NULL, self->playlist_action_owned, TRUE);
   } else if (self && read->account_generation == self->account_generation &&
              g_strcmp0 (read->uri, self->playlist_action_uri) == 0) {
     /* A transient read failure must allow the next navigation to retry. */
@@ -4715,7 +4672,7 @@ context_refresh_action (SpotifyGtkNativeWindow *self, const gchar *uri,
   } else if (signed_in && uri &&
              g_str_has_prefix (uri, "spotify:playlist:")) {
     spotifygtk_context_page_set_action (self->context_page,
-      self->playlist_action_owned ? "Remove playlist" : "", self->playlist_action_owned, TRUE);
+      NULL, self->playlist_action_owned, TRUE);
     spotifygtk_track_list_allow_moves (spotifygtk_context_page_get_list (self->context_page),
                                        self->playlist_action_owned);
     if (!self->playlist_action_uri) {
@@ -4734,7 +4691,7 @@ context_refresh_action (SpotifyGtkNativeWindow *self, const gchar *uri,
     }
   } else if (uri && g_str_has_prefix (uri, "local:playlist:")) {
     spotifygtk_context_page_set_action (self->context_page,
-      "Delete device playlist", TRUE, TRUE);
+      NULL, TRUE, TRUE);
   } else {
     spotifygtk_context_page_set_action (self->context_page, "", FALSE, FALSE);
   }
@@ -4746,11 +4703,23 @@ typedef struct {
   gchar *uri;
   guint generation;
   gboolean device;
-} PlaylistRemoval;
+} PlaylistTarget;
+
+static PlaylistTarget *
+playlist_target_new (SpotifyGtkNativeWindow *self, const gchar *uri)
+{
+  PlaylistTarget *op = g_new0 (PlaylistTarget, 1);
+  g_weak_ref_init (&op->window, self);
+  op->uri = g_strdup (uri);
+  op->generation = self->account_generation;
+  op->device = g_str_has_prefix (uri, "local:playlist:");
+  return op;
+}
 
 static void
-removal_free (PlaylistRemoval *op)
+playlist_target_free (gpointer data)
 {
+  PlaylistTarget *op = data;
   g_weak_ref_clear (&op->window);
   g_free (op->uri);
   g_free (op);
@@ -4759,7 +4728,7 @@ removal_free (PlaylistRemoval *op)
 static void
 on_playlist_removed (gboolean ok, gint32 status, gpointer user_data)
 {
-  PlaylistRemoval *op = user_data;
+  PlaylistTarget *op = user_data;
   g_autoptr(SpotifyGtkNativeWindow) self = g_weak_ref_get (&op->window);
   if (self && self->context_page && self->account_generation == op->generation) {
     if (ok) {
@@ -4779,20 +4748,20 @@ on_playlist_removed (gboolean ok, gint32 status, gpointer user_data)
                    "Check your library before trying again.", NULL);
     }
   }
-  removal_free (op);
+  playlist_target_free (op);
 }
 
 static void
 on_remove_choice (GObject *source, GAsyncResult *result, gpointer data)
 {
-  PlaylistRemoval *op = data;
+  PlaylistTarget *op = data;
   g_autoptr(SpotifyGtkNativeWindow) self = g_weak_ref_get (&op->window);
   const gchar *choice = adw_alert_dialog_choose_finish (ADW_ALERT_DIALOG (source), result);
   if (!self || !self->context_page || self->account_generation != op->generation ||
       g_strcmp0 (choice, "remove") ||
       g_strcmp0 (spotifygtk_track_list_get_playlist_uri (
         spotifygtk_context_page_get_list (self->context_page)), op->uri)) {
-    removal_free (op);
+    playlist_target_free (op);
     return;
   }
   if (op->device) {
@@ -4823,22 +4792,17 @@ confirm_playlist_removal (SpotifyGtkNativeWindow *self, const gchar *uri, gboole
   adw_alert_dialog_set_prefer_wide_layout (alert, TRUE);
 #endif
   adw_alert_dialog_set_heading_use_markup (alert, FALSE);
-  GtkWidget *icon = gtk_image_new_from_icon_name ("spotifygtk-delete-symbolic");
-  gtk_image_set_pixel_size (GTK_IMAGE (icon), 28);
-  gtk_widget_set_size_request (icon, 320, -1);
-  gtk_widget_add_css_class (icon, "error");
-  adw_alert_dialog_set_extra_child (alert, icon);
+  GtkWidget *preview = gtk_box_new (GTK_ORIENTATION_VERTICAL, 0);
+  gtk_widget_set_size_request (preview, 320, -1);
+  gtk_box_append (GTK_BOX (preview), spotifygtk_context_page_playlist_thumbnail (self->context_page));
+  adw_alert_dialog_set_extra_child (alert, preview);
   adw_alert_dialog_add_responses (alert, "cancel", "Cancel",
                                   "remove", device ? "Delete playlist" : "Remove playlist", NULL);
   adw_alert_dialog_set_response_appearance (alert, "remove", ADW_RESPONSE_DESTRUCTIVE);
   adw_alert_dialog_set_default_response (alert, "cancel");
   adw_alert_dialog_set_close_response (alert, "cancel");
-  PlaylistRemoval *op = g_new0 (PlaylistRemoval, 1);
-  g_weak_ref_init (&op->window, self);
-  op->uri = g_strdup (uri);
-  op->generation = self->account_generation;
-  op->device = device;
-  adw_alert_dialog_choose (alert, GTK_WIDGET (self), NULL, on_remove_choice, op);
+  adw_alert_dialog_choose (alert, GTK_WIDGET (self), NULL, on_remove_choice,
+                           playlist_target_new (self, uri));
 }
 
 static void
@@ -4878,6 +4842,63 @@ on_context_action (const gchar *uri, const gchar *kind, gpointer user_data)
       self->playlist_action_owned && self->playlist_action_account == self->account_generation &&
       g_strcmp0 (uri, self->playlist_action_uri) == 0)
     confirm_playlist_removal (self, uri, FALSE);
+}
+
+typedef enum { PLAYLIST_RENAME, PLAYLIST_COVER, PLAYLIST_REMOVE } PlaylistAction;
+
+static gboolean
+can_manage_playlist (SpotifyGtkNativeWindow *self, const gchar *uri)
+{
+  if (!self->context_page || !uri || g_strcmp0 (uri, spotifygtk_track_list_get_playlist_uri (
+        spotifygtk_context_page_get_list (self->context_page)))) return FALSE;
+  return g_str_has_prefix (uri, "local:playlist:") ||
+    (self->playlist_action_owned && self->playlist_action_account == self->account_generation &&
+     !g_strcmp0 (uri, self->playlist_action_uri) &&
+     spotifygtk_native_session_get_state (self->session) == SPOTIFYGTK_SESSION_READY);
+}
+
+static void
+playlist_menu_chosen (GtkButton *button, gpointer action)
+{
+  GtkWidget *entry = GTK_WIDGET (button);
+  PlaylistTarget *target = spotifygtk_context_menu_get_context (entry);
+  if (!target) return;
+  g_autoptr(SpotifyGtkNativeWindow) self = g_weak_ref_get (&target->window);
+  gboolean valid = self && self->account_generation == target->generation &&
+                   can_manage_playlist (self, target->uri);
+  g_autofree gchar *uri = g_strdup (target->uri);
+  gtk_popover_popdown (spotifygtk_context_menu_get_popover (entry));
+  if (!valid) return;
+
+  const gchar *name = spotifygtk_context_page_title (self->context_page);
+  switch (GPOINTER_TO_INT (action)) {
+    case PLAYLIST_RENAME: on_album_rename (NULL, uri, name, NULL, self); break;
+    case PLAYLIST_COVER: on_playlist_artwork_edit (NULL, uri, name, NULL, self); break;
+    case PLAYLIST_REMOVE: on_context_action (uri, "Playlist", self); break;
+  }
+}
+
+static void
+on_header_action (GtkWidget *anchor, const gchar *uri, const gchar *kind, gpointer data)
+{
+  SpotifyGtkNativeWindow *self = data;
+  if (g_str_has_prefix (uri, "spotify:album:")) {
+    on_context_action (uri, kind, self);
+    return;
+  }
+  if (!can_manage_playlist (self, uri)) return;
+  PlaylistTarget *target = playlist_target_new (self, uri);
+  SpotifyGtkContextMenu *menu = spotifygtk_context_menu_new ();
+  spotifygtk_context_menu_add (menu, "Rename playlist…", TRUE, NULL,
+                               G_CALLBACK (playlist_menu_chosen), GINT_TO_POINTER (PLAYLIST_RENAME));
+  spotifygtk_context_menu_add (menu, "Change cover…", TRUE, NULL,
+                               G_CALLBACK (playlist_menu_chosen), GINT_TO_POINTER (PLAYLIST_COVER));
+  spotifygtk_context_menu_add_separator (menu);
+  spotifygtk_context_menu_add (menu, target->device ? "Delete playlist…" : "Remove playlist…",
+                               TRUE, NULL, G_CALLBACK (playlist_menu_chosen),
+                               GINT_TO_POINTER (PLAYLIST_REMOVE));
+  spotifygtk_context_menu_present (menu, anchor, gtk_widget_get_width (anchor) / 2,
+                                   gtk_widget_get_height (anchor), target, playlist_target_free);
 }
 
 static gboolean
@@ -6048,6 +6069,19 @@ playlist_name_dialog_free (PlaylistNameDialog *dialog)
 }
 
 static void
+publish_playlist_name (SpotifyGtkNativeWindow *self, const gchar *uri, const gchar *name)
+{
+  spotifygtk_context_page_update_title (self->context_page, uri, name);
+  for (guint i = 0; i < self->nav_history->len; ++i) {
+    NavEntry *entry = g_ptr_array_index (self->nav_history, i);
+    if (!g_strcmp0 (entry->uri, uri)) {
+      g_free (entry->title);
+      entry->title = g_strdup (name);
+    }
+  }
+}
+
+static void
 on_rename_done (gboolean ok, gint32 status, gpointer user_data)
 {
   PlaylistNameDialog *rename = user_data;
@@ -6066,6 +6100,7 @@ on_rename_done (gboolean ok, gint32 status, gpointer user_data)
   spotifygtk_catalog_card_get (uri, &old_name, &cover);
   spotifygtk_catalog_card_put (uri, name, cover, epoch);
   playlist_card_publish (self, uri, name, cover);
+  publish_playlist_name (self, uri, name);
   /* The rootlist carries no names, so the card's label comes from the
    * playlist itself and only a reload will show the new one. */
   note_local_write (self);
@@ -6089,7 +6124,7 @@ on_playlist_name_chosen (GObject *source, GAsyncResult *result,
   PlaylistNameDialog *dialog = user_data;
   const gchar *choice = adw_alert_dialog_choose_finish (
     ADW_ALERT_DIALOG (source), result);
-  if (g_strcmp0 (choice, "save") == 0) {
+  if (g_strcmp0 (choice, "save") == 0 && dialog->account_generation == dialog->window->account_generation) {
     g_autofree gchar *trimmed = g_strstrip (g_strdup (
       gtk_editable_get_text (dialog->entry)));
     if (!*trimmed || strlen (trimmed) > 256) {
@@ -6106,6 +6141,7 @@ on_playlist_name_chosen (GObject *source, GAsyncResult *result,
     } else if (g_str_has_prefix (dialog->uri, "local:playlist:")) {
       if (spotifygtk_device_playlists_rename (
             dialog->window->device_playlists, dialog->uri, trimmed)) {
+        publish_playlist_name (dialog->window, dialog->uri, trimmed);
         dialog->window->playlists_loaded = FALSE;
         reload_playlists (dialog->window);
       }
@@ -6152,6 +6188,7 @@ show_playlist_name_dialog (SpotifyGtkNativeWindow *self, const gchar *uri,
   on_playlist_name_changed (GTK_EDITABLE (entry), alert);
   PlaylistNameDialog *dialog = g_new0 (PlaylistNameDialog, 1);
   dialog->window = g_object_ref (self);
+  dialog->account_generation = self->account_generation;
   dialog->uri = g_strdup (uri);
   dialog->entry = GTK_EDITABLE (entry);
   adw_alert_dialog_choose (alert, GTK_WIDGET (self), NULL,
@@ -7767,13 +7804,7 @@ navigate_to_context (SpotifyGtkNativeWindow *self, const gchar *uri,
  * and each theme supplies only the palette that defines them — so a rule
  * added or tweaked once takes effect in all three.
  *
- * Named rather than literal because several roles share a hex in one theme
- * but invert in another: the play button and slider knob are near-white on
- * dark chrome but near-black on a light one, so @ctrl_fill cannot just be
- * "#ffffff". The Dark palette reproduces the exact values the design shipped
- * with (the one deliberate exception: the .art-large placeholder glyph moves
- * from #333333 to #3e3e3e, sharing @art_glyph with .art-thumb — an invisible
- * shift on a barely-visible glyph).
+ * Controls and sliders share the same palette across all four themes.
  *
  *   @bg_chrome  window chrome / playback bar (deepest)
  *   @bg_panel   sidebar / now-playing panel
@@ -7963,6 +7994,9 @@ static const gchar *theme_body =
   ".art-large { background-color: @art_bg; border-radius: 12px;"
   "  color: @art_glyph; }"
   ".media-card .art-large { background: transparent; border-radius: 3px; }"
+  ".media-card .art-large.missing-art, image.missing-art, .playlist-thumbnail"
+  "  { background: @missing_bg; color: @missing_fg; }"
+  ".playlist-thumbnail { border-radius: 8px; }"
   /* The artist page's banner. A larger radius than the art tiles because it
    * spans the page rather than sitting in a row of equals, and the same
    * palette entry so it reads as the same family of surface. */
@@ -8047,12 +8081,6 @@ static const gchar *theme_body =
   " { background: transparent; border: none; box-shadow: none; padding: 0; margin: 0; outline: none; }"
 
   /* ── Transport ─────────────────────────────────────────────── */
-  /* min-width/height must match the widget size request, or GTK button
-   * padding wins and the "circular" class renders an oval. */
-  ".play-button { background-color: @ctrl_fill; color: @ctrl_on_fill;"
-  "  min-width: 34px; min-height: 34px; padding: 0; }"
-  ".play-button:hover { background-color: @ctrl_fill_hover; }"
-  ".play-button:disabled { background-color: @trough; color: @fg_dimmer; }"
   ".transport-button { color: @fg_sidebar; min-width: 32px; min-height: 32px; }"
   ".transport-button:hover { color: @fg_strong; }"
   ".toggle-active { color: @accent; }"
@@ -8216,12 +8244,10 @@ static const gchar *theme_body =
   ".pick-row { padding: 7px 10px; border-radius: 6px; }"
   ".pick-row:hover { background-color: @bg_hover; }"
   ".track-unavailable { opacity: 0.42; }"
-  ".destructive-hover:hover { background-color: @destructive; color: #ffffff; }"
   ".context-play { background-color: @fg_strong; color: @bg_content;"
   "  border-radius: 8px; font-weight: 700; padding: 5px 16px; }"
   ".context-play:hover { opacity: 0.85; }"
   ".artist-release-cover { border-radius: 8px; background-color: @bg_hover; }"
-  ".destructive-hover:hover label { color: #ffffff; }"
 
   "scrollbar { background-color: transparent; border: none; }"
   "scrollbar.search-page-scrollbar,"
@@ -8253,6 +8279,7 @@ static const gchar *palette_dark =
   "@define-color knob #ffffff;       @define-color knob_muted #6e6e6e;"
   "@define-color trough #3a3a3a;     @define-color trough_muted #4a4a4a;"
   "@define-color scroll_hover #4e4e4e;@define-color pill_hover #2c2c2c;"
+  "@define-color missing_bg #191919; @define-color missing_fg #888888;"
   "@define-color art_bg #151515;     @define-color art_glyph #3e3e3e;";
 
 /* Crisp white: dark ink on white, same green accent, a deeper blue selection
@@ -8278,6 +8305,7 @@ static const gchar *palette_white =
   "@define-color knob #0a0a0a;       @define-color knob_muted #b4b4b4;"
   "@define-color trough #d2d2d2;     @define-color trough_muted #dedede;"
   "@define-color scroll_hover #b8b8b8;@define-color pill_hover #dcdcdc;"
+  "@define-color missing_bg #eaeaea; @define-color missing_fg #777777;"
   "@define-color art_bg #e6e6e6;     @define-color art_glyph #bcbcbc;";
 
 /* Dark+ uses the same light-center/dark-surround hierarchy as Dark, with a
@@ -8304,6 +8332,7 @@ static const gchar *palette_dark_plus =
   "@define-color knob #f2f2f2;       @define-color knob_muted #606060;"
   "@define-color trough #303030;     @define-color trough_muted #242424;"
   "@define-color scroll_hover #505050;@define-color pill_hover #292929;"
+  "@define-color missing_bg #191919; @define-color missing_fg #888888;"
   "@define-color art_bg #121212;     @define-color art_glyph #444444;";
 
 /* Milk: a warm off-white. Same structure as White, cream-shifted, with warm
@@ -8329,6 +8358,7 @@ static const gchar *palette_milk =
   "@define-color knob #2a241b;       @define-color knob_muted #b3a88f;"
   "@define-color trough #d9ceb8;     @define-color trough_muted #e2d8c4;"
   "@define-color scroll_hover #bcae97;@define-color pill_hover #ded3bd;"
+  "@define-color missing_bg #eaeaea; @define-color missing_fg #777777;"
   "@define-color art_bg #e6ddcc;     @define-color art_glyph #bcae97;";
 
 static const gchar *
@@ -9047,7 +9077,7 @@ spotifygtk_native_window_constructed (GObject *object)
   g_signal_connect (self->playback_bar, "connect-picker-closed",
                     G_CALLBACK (on_connect_picker_closed), self);
   spotifygtk_context_page_set_action_handler (self->context_page,
-                                              on_context_action, self);
+                                              on_header_action, self);
   spotifygtk_artist_page_set_follow_handler (self->artist_page,
                                              on_artist_follow_toggled, self);
   spotifygtk_artist_page_set_release_action (self->artist_page,

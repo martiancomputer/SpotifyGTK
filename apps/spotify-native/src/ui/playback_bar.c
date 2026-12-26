@@ -731,8 +731,9 @@ build_left_column (SpotifyGtkPlaybackBar *self)
   /* Placeholder icon beneath, cover picture over the top -- see the same
    * arrangement in now_playing_panel.c for why GtkPicture rather than
    * GtkImage: only Picture scales the texture to fill the thumbnail. */
-  self->album_art = GTK_IMAGE (gtk_image_new_from_icon_name ("spotifygtk-track-symbolic"));
-  gtk_image_set_pixel_size (self->album_art, ART_SIZE / 2);
+  self->album_art = GTK_IMAGE (gtk_image_new_from_icon_name ("spotifygtk-missing-art-symbolic"));
+  gtk_image_set_pixel_size (self->album_art, 22);
+  gtk_widget_add_css_class (GTK_WIDGET (self->album_art), "missing-art");
   gtk_widget_add_css_class (GTK_WIDGET (self->album_art), "art-thumb");
 
   self->album_pic = GTK_PICTURE (gtk_picture_new ());
@@ -837,16 +838,9 @@ build_centre_column (SpotifyGtkPlaybackBar *self)
     G_CALLBACK (on_prev_clicked), self));
   gtk_box_append (GTK_BOX (transport), GTK_WIDGET (self->prev_btn));
 
-  /* Explicit square request: "circular" only rounds the corners, so without
-   * equal width and height the play button rendered as an oval. */
-  self->play_btn = GTK_BUTTON (gtk_button_new_from_icon_name ("spotifygtk-play-symbolic"));
-  gtk_widget_add_css_class (GTK_WIDGET (self->play_btn), "circular");
-  gtk_widget_add_css_class (GTK_WIDGET (self->play_btn), "play-button");
+  self->play_btn = GTK_BUTTON (make_transport_button (
+    "spotifygtk-play-symbolic", "Play", G_CALLBACK (on_play_clicked), self));
   gtk_widget_set_size_request (GTK_WIDGET (self->play_btn), 34, 34);
-  gtk_widget_set_halign (GTK_WIDGET (self->play_btn), GTK_ALIGN_CENTER);
-  gtk_widget_set_valign (GTK_WIDGET (self->play_btn), GTK_ALIGN_CENTER);
-  gtk_widget_set_tooltip_text (GTK_WIDGET (self->play_btn), "Play");
-  g_signal_connect (self->play_btn, "clicked", G_CALLBACK (on_play_clicked), self);
   gtk_box_append (GTK_BOX (transport), GTK_WIDGET (self->play_btn));
 
   self->next_btn = GTK_BUTTON (make_transport_button (

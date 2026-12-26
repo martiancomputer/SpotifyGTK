@@ -13,18 +13,6 @@
 
 G_BEGIN_DECLS
 
-static inline const gchar *
-spotifygtk_card_placeholder (const gchar *uri)
-{
-  if (uri && (g_str_has_prefix (uri, "spotify:playlist:") ||
-              g_str_has_prefix (uri, "local:playlist:")))
-    return "spotifygtk-playlist-symbolic";
-  if (uri && (g_str_has_prefix (uri, "spotify:artist:") ||
-              g_str_has_prefix (uri, "local:artist:")))
-    return "spotifygtk-artist-symbolic";
-  return "spotifygtk-album-symbolic";
-}
-
 #define SPOTIFYGTK_TYPE_ALBUM_GRID (spotifygtk_album_grid_get_type ())
 G_DECLARE_FINAL_TYPE (SpotifyGtkAlbumGrid, spotifygtk_album_grid,
                       SPOTIFYGTK, ALBUM_GRID, GtkBox)

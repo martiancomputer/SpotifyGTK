@@ -1,3 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24">
-  <path fill="currentColor" d="M21 4h-3v16h3zM4 5.2Q4 3 6 4.3L17 11q1.6 1 0 2L6 19.7q-2 1.3-2-.9Z"/>
+  <!-- Lucide 1.8.0: skip-forward. See THIRD_PARTY_LICENSES. -->
+  <path fill="currentColor" d="M22.3 4L22.3 20C22.3 20.718 21.718 21.3 21 21.3C20.282 21.3 19.7 20.718 19.7 20L19.7 4C19.7 3.282 20.282 2.7 21 2.7C21.718 2.7 22.3 3.282 22.3 4Z"/>
+  <path fill="currentColor" d="M6.029 4.285A2 2 0 0 0 3 6v12a2 2 0 0 0 3.029 1.715l9.997-5.998a2 2 0 0 0 .003-3.432z"/>
 </svg>

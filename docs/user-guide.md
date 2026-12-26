@@ -36,7 +36,8 @@ cached state. Artwork is loaded for visible rows and released when the menu clos
 
 New Playlist opens the creation flow for a Spotify playlist or a device playlist.
 You can choose an image, adjust its crop and zoom, or skip the image step.
-For a playlist you own, Change image opens the artwork editor.
+Open a playlist you own and select **…** for **Rename playlist** or
+**Change cover**. The same options are available on device playlists.
 
 To reorder a playlist you created, drag a song by its title. The line above
 or below the destination song shows where it will land. Hold near the top or
@@ -49,7 +50,8 @@ result is still uncertain, choose **Check playlist** before adding the song
 again. For an order conflict, choose **Refresh playlist** to load the current
 order before moving the song.
 
-The trash button asks for confirmation. Deleting a device playlist keeps
+In the **…** menu, choose **Delete playlist** or **Remove playlist**.
+Check the name and cover before confirming. Deleting a device playlist keeps
 your music files. Removing a Spotify playlist takes it out of your library
 across devices. Other people with its link may still have access.
 

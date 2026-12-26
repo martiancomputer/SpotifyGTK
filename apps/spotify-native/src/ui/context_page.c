@@ -32,8 +32,7 @@ struct _SpotifyGtkContextPage {
   GtkLabel            *kind_label;
   GtkLabel            *title_label;
 
-  /* Save an album, or drop a playlist from the library. One button, because
-   * the page is one page and only ever shows one of the two. */
+  /* Album save action or playlist options, shared by both header layouts. */
   GtkWidget           *action_btn;
   GtkWidget           *title_row;
   guint                align_tick;   /* 0 when none is pending */
@@ -106,6 +105,7 @@ show_hero_preview (SpotifyGtkContextPage *self, GdkTexture *preview)
 static void
 on_hero_clicked (GtkButton *button, SpotifyGtkContextPage *self)
 {
+  if (!self->hero_cover_id || !*self->hero_cover_id) return;
   spotifygtk_artwork_viewer_present (GTK_WIDGET (self), self->hero_cover_id,
                                      gtk_label_get_text (self->expanded_title));
   (void) button;
@@ -468,7 +468,8 @@ spotifygtk_context_page_init (SpotifyGtkContextPage *self)
   gtk_widget_set_size_request (cover_frame, CONTEXT_HERO_COVER_PX,
                               CONTEXT_HERO_COVER_PX);
   self->placeholder = GTK_IMAGE (gtk_image_new ());
-  gtk_image_set_pixel_size (self->placeholder, 80);
+  gtk_image_set_pixel_size (self->placeholder, 40);
+  gtk_widget_add_css_class (GTK_WIDGET (self->placeholder), "missing-art");
   gtk_widget_add_css_class (GTK_WIDGET (self->placeholder), "art-large");
   gtk_overlay_set_child (GTK_OVERLAY (cover_frame), GTK_WIDGET (self->placeholder));
   self->expanded_cover = GTK_PICTURE (gtk_picture_new ());
@@ -638,9 +639,8 @@ static void
 on_action_clicked (GtkButton *button, gpointer user_data)
 {
   SpotifyGtkContextPage *self = user_data;
-  (void) button;
   if (self->action_fn && self->current_uri)
-    self->action_fn (self->current_uri, self->current_kind, self->action_data);
+    self->action_fn (GTK_WIDGET (button), self->current_uri, self->current_kind, self->action_data);
 }
 
 void
@@ -656,20 +656,22 @@ spotifygtk_context_page_set_action_handler (SpotifyGtkContextPage      *self,
 void
 spotifygtk_context_page_set_action (SpotifyGtkContextPage *self,
                                     const gchar *label, gboolean visible,
-                                    gboolean destructive)
+                                    gboolean playlist_menu)
 {
   g_return_if_fail (SPOTIFYGTK_IS_CONTEXT_PAGE (self));
   if (!self->action_btn)
     return;
   GtkWidget *actions[] = { self->action_btn, self->expanded_action_btn };
   for (guint i = 0; i < G_N_ELEMENTS (actions); i++) {
-    if (destructive)
-      gtk_button_set_icon_name (GTK_BUTTON (actions[i]), "spotifygtk-delete-symbolic");
+    const gchar *description = playlist_menu ? "Playlist options" : label;
+    if (playlist_menu)
+      gtk_button_set_icon_name (GTK_BUTTON (actions[i]), "spotifygtk-more-symbolic");
     else
       gtk_button_set_label (GTK_BUTTON (actions[i]), label ? label : "");
-    gtk_widget_set_tooltip_text (actions[i], destructive ? label : NULL);
+    gtk_widget_set_tooltip_text (actions[i], playlist_menu ? description : NULL);
     gtk_accessible_update_property (GTK_ACCESSIBLE (actions[i]),
-                                    GTK_ACCESSIBLE_PROPERTY_LABEL, label ? label : "", -1);
+                                    GTK_ACCESSIBLE_PROPERTY_LABEL, description ? description : "",
+                                    GTK_ACCESSIBLE_PROPERTY_HAS_POPUP, playlist_menu, -1);
   }
   gtk_widget_set_visible (self->action_btn, visible);
   if (!visible && self->align_tick) {
@@ -683,16 +685,6 @@ spotifygtk_context_page_set_action (SpotifyGtkContextPage *self,
       GTK_WIDGET (self), align_action_to_durations, self, NULL);
   }
   gtk_widget_set_visible (self->expanded_action_btn, visible);
-
-  /* Colour on hover only, and only for the one that destroys something. */
-  if (destructive)
-    gtk_widget_add_css_class (self->action_btn, "destructive-hover");
-  else
-    gtk_widget_remove_css_class (self->action_btn, "destructive-hover");
-  if (destructive)
-    gtk_widget_add_css_class (self->expanded_action_btn, "destructive-hover");
-  else
-    gtk_widget_remove_css_class (self->expanded_action_btn, "destructive-hover");
 }
 
 SpotifyGtkContextPage *
@@ -757,9 +749,7 @@ spotifygtk_context_page_load (SpotifyGtkContextPage *self,
   if (!same_context)
     spotifygtk_track_list_clear (self->list);
 
-  gtk_image_set_from_icon_name (self->placeholder,
-      (g_str_has_prefix (uri, "local:playlist:") || g_str_has_prefix (uri, "spotify:playlist:"))
-        ? "spotifygtk-playlist-symbolic" : "spotifygtk-album-symbolic");
+  gtk_image_set_from_icon_name (self->placeholder, "spotifygtk-missing-art-symbolic");
   gtk_label_set_text (self->kind_label, kind ? kind : "");
   gtk_label_set_text (self->title_label, title ? title : "");
   gtk_label_set_text (self->expanded_kind, kind ? kind : "");
@@ -927,6 +917,59 @@ const gchar *
 spotifygtk_context_page_title (SpotifyGtkContextPage *self)
 {
   return gtk_label_get_text (self->title_label);
+}
+
+void
+spotifygtk_context_page_update_title (SpotifyGtkContextPage *self, const gchar *uri,
+                                      const gchar *name)
+{
+  if (g_strcmp0 (uri, self->current_uri)) return;
+  gtk_label_set_text (self->title_label, name);
+  gtk_label_set_text (self->expanded_title, name);
+  gtk_widget_set_tooltip_text (GTK_WIDGET (self->expanded_title), name);
+}
+
+static void
+thumbnail_ready (GdkTexture *texture, gpointer data)
+{
+  if (!texture) return;
+  gtk_picture_set_paintable (GTK_PICTURE (data), GDK_PAINTABLE (texture));
+  gtk_widget_set_visible (GTK_WIDGET (data), TRUE);
+}
+
+static void
+cancel_thumbnail (gpointer data)
+{
+  g_cancellable_cancel (data);
+  g_object_unref (data);
+}
+
+GtkWidget *
+spotifygtk_context_page_playlist_thumbnail (SpotifyGtkContextPage *self)
+{
+  GtkWidget *frame = gtk_overlay_new ();
+  gtk_widget_set_size_request (frame, 80, 80);
+  gtk_widget_set_halign (frame, GTK_ALIGN_CENTER);
+  gtk_widget_set_overflow (frame, GTK_OVERFLOW_HIDDEN);
+  gtk_widget_add_css_class (frame, "playlist-thumbnail");
+  GtkWidget *fallback = gtk_image_new_from_icon_name ("spotifygtk-missing-art-symbolic");
+  gtk_image_set_pixel_size (GTK_IMAGE (fallback), 24);
+  gtk_overlay_set_child (GTK_OVERLAY (frame), fallback);
+
+  /* Reuse the visible cover. Compact headers may have only the image ID. */
+  GdkPaintable *cover = gtk_picture_get_paintable (self->expanded_cover);
+  if (!cover && !self->context_cover_id) return frame;
+  GtkWidget *picture = gtk_picture_new_for_paintable (cover);
+  gtk_picture_set_content_fit (GTK_PICTURE (picture), GTK_CONTENT_FIT_COVER);
+  gtk_widget_set_visible (picture, cover != NULL);
+  gtk_overlay_add_overlay (GTK_OVERLAY (frame), picture);
+  if (!cover) {
+    GCancellable *cancel = g_cancellable_new ();
+    g_object_set_data_full (G_OBJECT (picture), "thumbnail-request", cancel, cancel_thumbnail);
+    spotifygtk_cover_load (self->context_cover_id,
+      80 * gtk_widget_get_scale_factor (GTK_WIDGET (self)), cancel, thumbnail_ready, picture);
+  }
+  return frame;
 }
 
 /* Preserve the current rows and scroll anchor until a fresh read succeeds. */

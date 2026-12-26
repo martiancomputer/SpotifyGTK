@@ -517,8 +517,9 @@ spotifygtk_now_playing_panel_init (SpotifyGtkNowPlayingPanel *self)
    * paintable at a fixed pixel size, centred, which is why the cover
    * previously sat small inside a large square. GtkPicture scales its
    * paintable to the allocation, which is exactly what a cover wants. */
-  self->album_art = GTK_IMAGE (gtk_image_new_from_icon_name ("spotifygtk-track-symbolic"));
-  gtk_image_set_pixel_size (self->album_art, 96);
+  self->album_art = GTK_IMAGE (gtk_image_new_from_icon_name ("spotifygtk-missing-art-symbolic"));
+  gtk_image_set_pixel_size (self->album_art, 40);
+  gtk_widget_add_css_class (GTK_WIDGET (self->album_art), "missing-art");
   gtk_widget_add_css_class (GTK_WIDGET (self->album_art), "art-large");
 
   self->album_pic = GTK_PICTURE (gtk_picture_new ());

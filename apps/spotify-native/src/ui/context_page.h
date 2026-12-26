@@ -39,13 +39,9 @@ void spotifygtk_context_page_clear_spotify_cache (SpotifyGtkContextPage *self);
 /* Load `uri` and render its tracks. `title` is the album/artist name shown
  * large; `kind` is the small label above it ("Album", "Artist"). Re-loading
  * the same URI that is already shown is a no-op. */
-/*
- * The header's one action: saving an album, or dropping a playlist from the
- * library. The page only ever shows one of the two, so it is one button whose
- * label the window sets, and the window owns what the click means -- it is
- * the thing that holds the session and the library state.
- */
-typedef void (*SpotifyGtkContextActionFunc) (const gchar *uri,
+/* The anchor belongs to the active compact or expanded header. */
+typedef void (*SpotifyGtkContextActionFunc) (GtkWidget *anchor,
+                                             const gchar *uri,
                                              const gchar *kind,
                                              gpointer     user_data);
 
@@ -53,13 +49,10 @@ void spotifygtk_context_page_set_action_handler (SpotifyGtkContextPage      *sel
                                                  SpotifyGtkContextActionFunc fn,
                                                  gpointer                    user_data);
 
-/* Label, visibility and weight of that button. `destructive` turns it red on
- * hover -- at rest it stays ordinary, because a page that shouts every time it
- * opens teaches people to ignore it. Hidden when there is no action, so nothing
- * has to be inferred from a stale label. */
+/* Albums use a text button. Editable playlists use the overflow menu. */
 void spotifygtk_context_page_set_action (SpotifyGtkContextPage *self,
                                          const gchar *label, gboolean visible,
-                                         gboolean destructive);
+                                         gboolean playlist_menu);
 
 void spotifygtk_context_page_load (SpotifyGtkContextPage *self,
                                    const gchar           *uri,
@@ -69,6 +62,9 @@ void spotifygtk_context_page_load (SpotifyGtkContextPage *self,
                                    GdkTexture            *preview);
 
 const gchar *spotifygtk_context_page_title (SpotifyGtkContextPage *self);
+void spotifygtk_context_page_update_title (SpotifyGtkContextPage *self, const gchar *uri,
+                                           const gchar *name);
+GtkWidget *spotifygtk_context_page_playlist_thumbnail (SpotifyGtkContextPage *self);
 void spotifygtk_context_page_position_notice (SpotifyGtkContextPage *self, GtkWidget *notice);
 void spotifygtk_context_page_refresh_playlist (SpotifyGtkContextPage *self);
 void spotifygtk_context_page_playlist_changed (SpotifyGtkContextPage *self, const gchar *uri);

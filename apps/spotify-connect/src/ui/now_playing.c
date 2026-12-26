@@ -42,8 +42,10 @@ spotifygtk_now_playing_bar_constructed (GObject *object)
   GtkWidget *left = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 10);
   gtk_widget_set_size_request (left, 280, -1);
 
-  self->album_art = GTK_IMAGE (gtk_image_new_from_icon_name ("spotifygtk-track-symbolic"));
-  gtk_image_set_pixel_size (self->album_art, 48);
+  self->album_art = GTK_IMAGE (gtk_image_new_from_icon_name ("spotifygtk-missing-art-symbolic"));
+  gtk_widget_set_size_request (GTK_WIDGET (self->album_art), 48, 48);
+  gtk_image_set_pixel_size (self->album_art, 20);
+  gtk_widget_add_css_class (GTK_WIDGET (self->album_art), "dim-label");
 
   GtkWidget *info_box = gtk_box_new (GTK_ORIENTATION_VERTICAL, 2);
   self->track_label  = GTK_LABEL (gtk_label_new ("Not Playing"));
@@ -69,8 +71,9 @@ spotifygtk_now_playing_bar_constructed (GObject *object)
   self->play_btn = GTK_BUTTON (gtk_button_new_from_icon_name ("spotifygtk-play-symbolic"));
   self->next_btn = GTK_BUTTON (gtk_button_new_from_icon_name ("spotifygtk-next-symbolic"));
 
-  gtk_widget_add_css_class (GTK_WIDGET (self->play_btn), "circular");
-  gtk_widget_add_css_class (GTK_WIDGET (self->play_btn), "suggested-action");
+  gtk_widget_add_css_class (GTK_WIDGET (self->prev_btn), "flat");
+  gtk_widget_add_css_class (GTK_WIDGET (self->play_btn), "flat");
+  gtk_widget_add_css_class (GTK_WIDGET (self->next_btn), "flat");
 
   gtk_box_append (GTK_BOX (ctrl_row), GTK_WIDGET (self->prev_btn));
   gtk_box_append (GTK_BOX (ctrl_row), GTK_WIDGET (self->play_btn));

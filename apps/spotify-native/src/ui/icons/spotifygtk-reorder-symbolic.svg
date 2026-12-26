@@ -1,8 +1,9 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24">
-  <circle cx="9" cy="5" r="1.6" fill="currentColor"/>
-  <circle cx="15" cy="5" r="1.6" fill="currentColor"/>
-  <circle cx="9" cy="12" r="1.6" fill="currentColor"/>
-  <circle cx="15" cy="12" r="1.6" fill="currentColor"/>
-  <circle cx="9" cy="19" r="1.6" fill="currentColor"/>
-  <circle cx="15" cy="19" r="1.6" fill="currentColor"/>
+  <!-- Lucide 1.8.0: grip-vertical. See THIRD_PARTY_LICENSES. -->
+  <circle cx="9" cy="12" r="2" fill="currentColor"/>
+  <circle cx="9" cy="5" r="2" fill="currentColor"/>
+  <circle cx="9" cy="19" r="2" fill="currentColor"/>
+  <circle cx="15" cy="12" r="2" fill="currentColor"/>
+  <circle cx="15" cy="5" r="2" fill="currentColor"/>
+  <circle cx="15" cy="19" r="2" fill="currentColor"/>
 </svg>

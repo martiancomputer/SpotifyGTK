@@ -37,7 +37,6 @@ struct _SpotifyGtkTrackRow {
 
   GtkBox *root_box;
   GtkImage *album_art;
-  gchar *cover_placeholder;
   GtkLabel *track_num;
   GtkLabel *title_label;
   GtkWidget *type_label;
@@ -102,7 +101,6 @@ spotifygtk_track_row_dispose (GObject *object)
     g_clear_object (&self->cover_cancellable);
   }
   g_clear_pointer (&self->pending_cover_id, g_free);
-  g_clear_pointer (&self->cover_placeholder, g_free);
   if (self->eq_tick_id != 0 && self->eq_area) {
     gtk_widget_remove_tick_callback (GTK_WIDGET (self->eq_area), self->eq_tick_id);
     self->eq_tick_id = 0;
@@ -229,17 +227,11 @@ eq_set_running (SpotifyGtkTrackRow *self, gboolean running)
 static void
 row_show_placeholder (SpotifyGtkTrackRow *self)
 {
-  if (!self->cover_placeholder || self->cover_shown || !self->show_cover) return;
-  gtk_image_set_from_icon_name (self->album_art, self->cover_placeholder);
+  if (self->cover_shown || !self->show_cover || self->row_number > 0) return;
+  gtk_image_set_from_icon_name (self->album_art, "spotifygtk-missing-art-symbolic");
+  gtk_image_set_pixel_size (self->album_art, 18);
+  gtk_widget_add_css_class (GTK_WIDGET (self->album_art), "missing-art");
   gtk_widget_set_visible (GTK_WIDGET (self->album_art), TRUE);
-}
-
-void
-spotifygtk_track_row_set_cover_placeholder (SpotifyGtkTrackRow *self, const gchar *icon)
-{
-  g_return_if_fail (SPOTIFYGTK_IS_TRACK_ROW (self));
-  g_free (self->cover_placeholder); self->cover_placeholder = g_strdup (icon);
-  row_show_placeholder (self);
 }
 
 void
@@ -261,6 +253,8 @@ on_row_cover_loaded (GdkTexture *texture, gpointer user_data)
   if (!texture) { row_show_placeholder (self); return; }
 
   self->cover_shown = TRUE;
+  gtk_widget_remove_css_class (GTK_WIDGET (self->album_art), "missing-art");
+  gtk_image_set_pixel_size (self->album_art, ROW_COVER_PX);
   gtk_image_set_from_paintable (self->album_art, GDK_PAINTABLE (texture));
   gtk_widget_set_visible (GTK_WIDGET (self->album_art), TRUE);
   gtk_widget_set_visible (GTK_WIDGET (self->track_num), FALSE);
@@ -481,7 +475,7 @@ spotifygtk_track_row_init (SpotifyGtkTrackRow *self)
   gtk_widget_set_valign (GTK_WIDGET (self->track_num), GTK_ALIGN_FILL);
   gtk_overlay_set_child (GTK_OVERLAY (cover_slot), GTK_WIDGET (self->track_num));
 
-  self->album_art = GTK_IMAGE (gtk_image_new_from_icon_name ("spotifygtk-track-symbolic"));
+  self->album_art = GTK_IMAGE (gtk_image_new_from_icon_name ("spotifygtk-missing-art-symbolic"));
   gtk_image_set_pixel_size (self->album_art, ROW_COVER_PX);
   gtk_widget_set_halign (GTK_WIDGET (self->album_art), GTK_ALIGN_FILL);
   gtk_widget_set_valign (GTK_WIDGET (self->album_art), GTK_ALIGN_FILL);
@@ -899,10 +893,13 @@ spotifygtk_track_row_set_show_cover (SpotifyGtkTrackRow *self, gboolean show)
   show = !!show;
   if (self->show_cover == show) return;
   self->show_cover = show;
-  if (!show)
+  if (!show) {
     spotifygtk_track_row_release_cover (self);
-  else
+    gtk_widget_set_visible (GTK_WIDGET (self->album_art), FALSE);
+  } else {
+    row_show_placeholder (self);
     spotifygtk_track_row_retry_cover (self);
+  }
 }
 
 void

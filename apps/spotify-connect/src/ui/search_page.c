@@ -42,7 +42,7 @@ build_track_row (JsonObject *track)
   gtk_widget_set_margin_top    (row_box, 6);
   gtk_widget_set_margin_bottom (row_box, 6);
 
-  GtkWidget *icon = gtk_image_new_from_icon_name ("spotifygtk-track-symbolic");
+  GtkWidget *icon = gtk_image_new_from_icon_name ("spotifygtk-missing-art-symbolic");
   gtk_image_set_pixel_size (GTK_IMAGE (icon), 32);
 
   GtkWidget *vbox        = gtk_box_new (GTK_ORIENTATION_VERTICAL, 2);
