@@ -1197,7 +1197,8 @@ refresh_transport_and_queue (SpotifyGtkNativeWindow *self)
                                    : order_pos_of (self, self->context_index);
   gboolean can_prev = self->order && (opos > 0 ||
                       (self->repeat == SPOTIFYGTK_REPEAT_ALL && self->order->len > 0));
-  gboolean can_next = !g_queue_is_empty (self->user_queue) ||
+  SpotifyNativeTrack *prepared = prepared_queue_track (self);
+  gboolean can_next = prepared || !g_queue_is_empty (self->user_queue) ||
                       (self->order && opos >= 0 &&
                        (opos + 1 < (gint) self->order->len ||
                         self->repeat != SPOTIFYGTK_REPEAT_OFF));
@@ -1213,7 +1214,6 @@ refresh_transport_and_queue (SpotifyGtkNativeWindow *self)
    * at `opos`, not after it, but it is still genuinely Up Next from the
    * listener's perspective. Keep it at the head until the sink announces the
    * handover; otherwise the panel appears to skip exactly one song. */
-  SpotifyNativeTrack *prepared = prepared_queue_track (self);
   if (prepared) g_ptr_array_add (up_next, prepared);
 
   for (GList *l = self->user_queue->head; l; l = l->next)
@@ -1407,6 +1407,17 @@ static gboolean control_remote (SpotifyGtkNativeWindow *self, const gchar *endpo
                                 gint64 value, const gchar *track_uri);
 
 static void
+display_track_start (SpotifyGtkNativeWindow *self, const SpotifyNativeTrack *track)
+{
+  g_free (self->current_track_uri);
+  self->current_track_uri = g_strdup (track->uri);
+  self->current_track_duration_ms = track->duration_ms;
+  self->last_position_ms = 0;
+  show_now_playing (self, track);
+  spotifygtk_native_window_set_progress (self, 0, track->duration_ms);
+}
+
+static void
 play_native_track (SpotifyGtkNativeWindow *self, const SpotifyNativeTrack *track,
                    gboolean handover)
 {
@@ -1462,11 +1473,7 @@ play_native_track (SpotifyGtkNativeWindow *self, const SpotifyNativeTrack *track
      * the progress of a track still being heard and move the equaliser to a
      * row that is not sounding yet.
      */
-    g_free (self->current_track_uri);
-    self->current_track_uri = g_strdup (track->uri);
-    self->current_track_duration_ms = track->duration_ms;
-    show_now_playing (self, track);
-    spotifygtk_native_window_set_progress (self, 0, track->duration_ms);
+    display_track_start (self, track);
 
     /* Hold everything the outgoing track still has to say until the sink has
      * actually moved on. Only for a deliberate pick: a handover has no such
@@ -1486,18 +1493,6 @@ play_native_track (SpotifyGtkNativeWindow *self, const SpotifyNativeTrack *track
   prune_display_tracks (self);
 
   GError *error = NULL;
-  /*
-   * Picked by hand, so nothing already decoded is wanted.
-   *
-   * The run producing the sounding track may have exited seconds ago -- the
-   * sink can hold half a minute of it -- in which case the service has no
-   * active task to supersede and the new track would simply queue behind that
-   * backlog. That is the song that "does not play until the current one
-   * elapses". A handover deliberately keeps the tail instead.
-   */
-  if (!handover)
-    spotifygtk_player_service_drop_queued_audio (self->player);
-
   gboolean started = handover
       ? spotifygtk_player_service_prepare_next_uri (self->player, track->uri, &error)
       : spotifygtk_player_service_start_uri (self->player, track->uri, &error);
@@ -7108,6 +7103,14 @@ broadcast_playing_uri (SpotifyGtkNativeWindow *self)
 
 /* === Player state === */
 static void
+on_prepare_next (SpotifyNativePlayerService *player, SpotifyGtkNativeWindow *self)
+{
+  if (!self->remote_mode && self->current_track_uri)
+    advance_next (self, TRUE);
+  (void) player;
+}
+
+static void
 on_player_state_changed (SpotifyNativePlayerService *player,
                          gint state,
                          const gchar *message,
@@ -7118,18 +7121,19 @@ on_player_state_changed (SpotifyNativePlayerService *player,
   if (state == SPOTIFYGTK_PLAYER_PAUSED)
     save_playback_bookmark (self);
 
-  /* A track finishing on its own reaches the window as IDLE (a user switching
-   * tracks never does — the service hands the pending URI straight to the
-   * engine without emitting IDLE). So IDLE with a track loaded means "play
-   * whatever is next". If nothing is next, fall through and clear the UI. */
-  if (state == SPOTIFYGTK_PLAYER_IDLE && self->current_track_uri) {
-    if (advance_next (self, TRUE))   /* the track ended on its own */
-      return;
+  /* A failed handover never produces now-playing-changed. Once the outgoing
+   * audio ends, target Try again at the failed selection from its own start. */
+  if ((state == SPOTIFYGTK_PLAYER_ERROR || state == SPOTIFYGTK_PLAYER_UNAVAILABLE) &&
+      self->awaiting_uri && !self->suppress_outgoing_position && self->display_tracks) {
+    const SpotifyNativeTrack *next = g_hash_table_lookup (self->display_tracks, self->awaiting_uri);
+    if (next)
+      display_track_start (self, next);
   }
 
   /* Nothing is going to arrive to release the latch now, and leaving it set
    * would freeze the progress bar for the rest of the session. */
-  if (state == SPOTIFYGTK_PLAYER_IDLE || state == SPOTIFYGTK_PLAYER_ERROR)
+  if (state == SPOTIFYGTK_PLAYER_IDLE || state == SPOTIFYGTK_PLAYER_ERROR ||
+      state == SPOTIFYGTK_PLAYER_UNAVAILABLE)
     g_clear_pointer (&self->awaiting_uri, g_free);
 
   gboolean is_playing = (state == SPOTIFYGTK_PLAYER_PLAYING);
@@ -7176,6 +7180,7 @@ on_player_state_changed (SpotifyNativePlayerService *player,
    * down the queue the way finishing the track would have.
    */
   if (state == SPOTIFYGTK_PLAYER_UNAVAILABLE) {
+    uri = self->current_track_uri;
     g_message ("player: %s unavailable, skipping to the next track",
                uri ? uri : "(no uri)");
     if (uri && g_str_has_prefix (uri, "spotify:track:")) {
@@ -9009,6 +9014,8 @@ spotifygtk_native_window_constructed (GObject *object)
 
   g_signal_connect (self->player, "state-changed",
                     G_CALLBACK (on_player_state_changed), self);
+  g_signal_connect (self->player, "prepare-next",
+                    G_CALLBACK (on_prepare_next), self);
   g_signal_connect (self->player, "now-playing-changed",
                     G_CALLBACK (on_now_playing_changed), self);
   g_signal_connect (self->player, "position-changed",

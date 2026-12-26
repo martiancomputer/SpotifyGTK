@@ -177,12 +177,19 @@ fixture_current (SpotifyAudioSink *sink)
   (void)sink;
   return fixture_seq;
 }
+static guint64 fixture_drained;
+static guint fixture_remaining;
 static gboolean
 fixture_done (SpotifyAudioSink *sink, guint64 seq)
 {
   (void)sink;
-  (void)seq;
-  return FALSE;
+  return seq <= fixture_drained;
+}
+static gboolean
+fixture_due (SpotifyAudioSink *sink, guint64 seq, guint lead)
+{
+  (void)sink;
+  return seq == fixture_seq && fixture_remaining <= lead;
 }
 static void
 fixture_abandon (SpotifyAudioSink *sink)
@@ -194,12 +201,14 @@ fixture_abandon (SpotifyAudioSink *sink)
 #define spotifygtk_audio_sink_get fixture_sink
 #define spotifygtk_audio_sink_current_seq fixture_current
 #define spotifygtk_audio_sink_track_done fixture_done
+#define spotifygtk_audio_sink_handover_due fixture_due
 #define spotifygtk_audio_sink_abandon_queued fixture_abandon
 #include "../src/player_service.c"
 #undef spotifygtk_native_engine_run
 #undef spotifygtk_audio_sink_get
 #undef spotifygtk_audio_sink_current_seq
 #undef spotifygtk_audio_sink_track_done
+#undef spotifygtk_audio_sink_handover_due
 #undef spotifygtk_audio_sink_abandon_queued
 
 static void
@@ -285,23 +294,32 @@ test_late_storage_reply (void)
 }
 
 static void
-test_rapid_selection (void)
+simulate_skips (guint choices, gint64 step)
 {
   PlaybackBackoff policy = { 0 };
   gint64 start = 10 * G_TIME_SPAN_SECOND;
   guint sent = 0;
-  /* Twenty selections 300 ms apart. A new choice replaces a waiting one. */
-  for (guint i = 0; i < 20; i++) {
-    gint64 now = start + i * 300000;
+  for (guint i = 0; i < choices; i++) {
+    gint64 now = start + i * step;
+    playback_selection_changed (&policy, now);
     gint64 at = MAX (now, playback_request_deadline (&policy));
     if (i < 2) g_assert_cmpint (at, ==, now);
-    if (i != 19 && at >= now + 300000) continue;
+    if (i + 1 < choices && at >= now + step) continue;
     playback_request_sent (&policy, at);
     sent++;
-    if (i == 19) g_assert_cmpint (at - now, <, G_TIME_SPAN_SECOND);
+    if (i + 1 == choices) g_assert_cmpint (at - now, <, G_TIME_SPAN_SECOND);
   }
-  g_assert_cmpuint (sent, ==, 8);
-  g_assert_cmpint (playback_request_deadline (&policy), <, start + 9 * G_TIME_SPAN_SECOND);
+  g_assert_cmpuint (sent, ==, 3);
+  gint64 normal = start + choices * step + 3 * G_TIME_SPAN_SECOND;
+  playback_selection_changed (&policy, normal);
+  g_assert_cmpint (playback_request_deadline (&policy), <=, normal);
+}
+
+static void
+test_rapid_selection (void)
+{
+  simulate_skips (20, 300000);
+  simulate_skips (10, 600000);
 }
 
 static void
@@ -314,8 +332,14 @@ test_refusal_backoff (void)
   PlaybackBackoff *policy = playback_backoff (session);
   g_assert_cmpint (policy->until_us, ==, 0);
   g_autoptr(GError) error = g_error_new_literal (SPOTIFYGTK_AUDIO_KEY_ERROR, 2, "fixture");
+  const guint8 refusal[] = { 0, 0, 0, 1, 0, 2 };
+  const guint8 other[] = { 0, 0, 0, 1, 0, 1 };
+  on_aes_key_error (session, AP_CMD_AES_KEY_ERROR, refusal, 4, NULL);
+  on_aes_key_error (session, AP_CMD_AES_KEY_ERROR, other, sizeof other, NULL);
+  g_assert_cmpint (policy->until_us, ==, 0);
   for (guint i = 0; i < 4; ++i) {
     gint64 before = g_get_monotonic_time ();
+    on_aes_key_error (session, AP_CMD_AES_KEY_ERROR, refusal, sizeof refusal, NULL);
     g_test_expect_message (NULL, G_LOG_LEVEL_WARNING, "*audio key request failed*");
     on_audio_key_result (NULL, error, state.run_id);
     g_test_assert_expected_messages ();
@@ -337,8 +361,40 @@ test_refusal_backoff (void)
   g_assert_cmpuint (playback_backoff (session)->delay_s, ==, 12);
   const guint8 fixture[AUDIO_KEY_LEN] = { 0 };
   on_audio_key_result (fixture, NULL, state.run_id);
+  g_assert_cmpuint (policy->delay_s, ==, 12); /* pending at the time of a late refusal */
+  policy->until_us = g_get_monotonic_time () - 1;
+  on_audio_key_result (fixture, NULL, state.run_id);
   g_assert_cmpint (policy->until_us, ==, 0);
   g_assert_cmpuint (policy->delay_s, ==, 0);
+  recovery_clear (&state);
+}
+
+static void
+test_late_refusal (void)
+{
+  LiveTestState state;
+  recovery_setup (&state);
+  g_autoptr(SpotifyApSession) session = spotifygtk_ap_session_new ();
+  state.session = session;
+  state.audio_key_client = spotifygtk_audio_key_client_new (session);
+  PlaybackBackoff *policy = playback_backoff (session);
+  policy->refill_us = g_get_monotonic_time () + 2 * G_TIME_SPAN_SECOND;
+  schedule_audio_request (&state);
+  gint64 original = g_source_get_ready_time (state.key_wait_source);
+  const guint8 stale[] = { 0, 0, 0, 19, 0, 2 };
+  g_test_expect_message (NULL, G_LOG_LEVEL_WARNING, "*pending=no, code=2)*");
+  on_aes_key_error (session, AP_CMD_AES_KEY_ERROR, stale, sizeof stale, state.run_id);
+  g_test_assert_expected_messages ();
+  g_assert_cmpint (policy->until_us, >, original);
+  /* Dispatch the original timer early. It must check the updated deadline. */
+  g_source_set_ready_time (state.key_wait_source, 0);
+  g_assert_true (g_main_context_iteration (NULL, FALSE));
+  g_assert_cmpint (g_source_get_ready_time (state.key_wait_source), ==, policy->until_us);
+  g_assert_null (state.key_timeout_source);
+  g_assert_cmpuint (storage_calls, ==, 0);
+  g_source_destroy (state.key_wait_source);
+  g_clear_pointer (&state.key_wait_source, g_source_unref);
+  g_clear_object (&state.audio_key_client);
   recovery_clear (&state);
 }
 
@@ -582,6 +638,111 @@ count_now_playing (SpotifyNativePlayerService *self, const gchar *uri, gpointer 
   (*(guint *)data)++;
   (void)self;
   (void)uri;
+}
+
+static void
+finish_fixture (SpotifyNativePlayerService *player, guint64 seq, const gchar *uri)
+{
+  g_assert_null (player->task);
+  g_free (player->track_uri);
+  player->track_uri = g_strdup (uri);
+  player->control = spotifygtk_native_engine_control_new ();
+  player->cancellable = g_cancellable_new ();
+  spotifygtk_native_engine_control_set_sink_seq (player->control, seq);
+  InflightTrack *entry = g_new0 (InflightTrack, 1);
+  entry->control = spotifygtk_native_engine_control_ref (player->control);
+  entry->cancellable = g_object_ref (player->cancellable);
+  entry->uri = g_strdup (uri);
+  g_ptr_array_add (player->inflight, entry);
+  g_autoptr(GTask) result = g_task_new (player, player->cancellable, NULL, NULL);
+  player->task = g_object_ref (result);
+  if (seq) {
+    g_task_return_boolean (result, TRUE);
+  } else {
+    engine_progress (SPOTIFYGTK_ENGINE_KEY_REFUSED, "fixture refusal", player);
+    g_task_return_new_error (result, G_IO_ERROR, G_IO_ERROR_FAILED, "fixture refusal");
+  }
+  on_engine_finished (G_OBJECT (player), G_ASYNC_RESULT (result), g_object_ref (player));
+}
+
+static void
+count_preparations (SpotifyNativePlayerService *player, guint *count)
+{
+  (*count)++;
+  (void) player;
+}
+
+static void
+test_bounded_handover (gconstpointer data)
+{
+  guint mode = GPOINTER_TO_UINT (data);
+  g_autoptr(SpotifyNativePlayerService) player = spotifygtk_player_service_new ();
+  guint preparations = 0, changes = 0;
+  g_signal_connect (player, "prepare-next", G_CALLBACK (count_preparations), &preparations);
+  g_signal_connect (player, "now-playing-changed", G_CALLBACK (count_now_playing), &changes);
+  player->state = SPOTIFYGTK_PLAYER_PLAYING;
+  player->audio_options.buffer_seconds = 60;
+  player->audio_options.crossfade_seconds = 4;
+  fixture_seq = 71;
+  fixture_remaining = 60;
+  finish_fixture (player, 71, "spotify:track:first");
+  g_assert_true (spotifygtk_player_service_is_active (player));
+  g_assert_cmpuint (changes, ==, 1);
+  fixture_remaining = 10;
+  poll_position (player);
+  spotifygtk_player_service_pause (player);
+  fixture_remaining = 9;
+  poll_position (player);
+  g_assert_cmpuint (preparations, ==, 0);
+  spotifygtk_player_service_resume (player);
+  poll_position (player);
+  g_assert_cmpuint (preparations, ==, 1);
+
+  /* A complete second song can fit inside a single track's PCM budget. */
+  gboolean prepared = mode == 0 || mode == 3;
+  finish_fixture (player, prepared ? 72 : 0, "spotify:track:second");
+  fixture_remaining = 1;
+  for (guint i = 0; i < 40; ++i)
+    poll_position (player);
+  g_assert_cmpuint (preparations, ==, 1);
+  g_assert_cmpuint (changes, ==, 1);
+  g_assert_cmpint (player->state, ==, SPOTIFYGTK_PLAYER_PLAYING);
+  g_assert_false (spotifygtk_player_service_key_refused (player));
+  g_assert_null (player->task);
+  if (mode == 2)
+    spotifygtk_player_service_stop (player);
+  if (mode == 3) {
+    InflightTrack *old = track_for_seq (player, 71);
+    InflightTrack *next = track_for_seq (player, 72);
+    spotifygtk_player_service_pause (player);
+    g_assert_true (spotifygtk_player_service_start_uri (player, next->uri, NULL));
+    g_assert_true (g_cancellable_is_cancelled (old->cancellable));
+    g_assert_false (g_cancellable_is_cancelled (next->cancellable));
+    g_assert_false (spotifygtk_native_engine_control_is_paused (next->control));
+    g_assert_null (player->task);
+  }
+
+  fixture_drained = 71;
+  fixture_seq = prepared ? 72 : 0;
+  fixture_remaining = 32;
+  poll_position (player);
+  g_assert_cmpuint (preparations, ==, 1);
+  if (prepared) {
+    g_assert_cmpuint (changes, ==, 2);
+    fixture_remaining = 9;
+    poll_position (player);
+    poll_position (player);
+    g_assert_cmpuint (preparations, ==, 2);
+    g_assert_cmpint (player->state, ==, SPOTIFYGTK_PLAYER_PLAYING);
+    fixture_drained = 72;
+    fixture_seq = 0;
+    poll_position (player);
+    g_assert_cmpuint (preparations, ==, 2);
+  }
+  g_assert_cmpint (player->state, ==, mode == 1 ? SPOTIFYGTK_PLAYER_ERROR : SPOTIFYGTK_PLAYER_IDLE);
+  g_assert_cmpint (spotifygtk_player_service_key_refused (player), ==, mode == 1);
+  g_assert_false (spotifygtk_player_service_is_active (player));
+  fixture_drained = 0;
 }
 
 static void
@@ -1072,7 +1233,12 @@ main (int argc, char *argv[])
   g_test_add_func ("/playback/start-at-bookmark", test_player_start_at);
   g_test_add_func ("/playback/recovery/stale-startup", test_late_storage_reply);
   g_test_add_func ("/playback/recovery/refusal-backoff", test_refusal_backoff);
+  g_test_add_func ("/playback/recovery/late-refusal", test_late_refusal);
   g_test_add_func ("/playback/rapid-selection", test_rapid_selection);
+  g_test_add_data_func ("/playback/handover/bounded", GUINT_TO_POINTER (0), test_bounded_handover);
+  g_test_add_data_func ("/playback/handover/declined", GUINT_TO_POINTER (1), test_bounded_handover);
+  g_test_add_data_func ("/playback/handover/stop", GUINT_TO_POINTER (2), test_bounded_handover);
+  g_test_add_data_func ("/playback/handover/next", GUINT_TO_POINTER (3), test_bounded_handover);
   g_test_add_data_func ("/playback/seek-lands-on-requested-pcm", GINT_TO_POINTER (1723),
                         test_seek_lands_on_requested_pcm);
   g_test_add_data_func ("/playback/seek-within-first-page", GINT_TO_POINTER (123),

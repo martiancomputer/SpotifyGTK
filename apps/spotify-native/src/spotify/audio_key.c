@@ -91,6 +91,12 @@ spotifygtk_audio_key_handle_response (SpotifyAudioKeyClient *self,
   g_hash_table_remove (self->pending_data, &seq);
 }
 
+gint
+spotifygtk_audio_key_error_code (const guint8 *payload, gsize len)
+{
+  return len >= 6 ? ((gint) payload[4] << 8) | (gint) payload[5] : -1;
+}
+
 void
 spotifygtk_audio_key_handle_error (SpotifyAudioKeyClient *self,
                                    const guint8 *payload, gsize len)
@@ -109,9 +115,7 @@ spotifygtk_audio_key_handle_error (SpotifyAudioKeyClient *self,
    * question is *which* refusal this is: an account not entitled to a format
    * looks identical to a track unavailable in the market unless the code is
    * carried through. Absent on a short packet, hence the sentinel. */
-  gint key_error = -1;
-  if (len >= 6)
-    key_error = ((gint) payload[4] << 8) | (gint) payload[5];
+  gint key_error = spotifygtk_audio_key_error_code (payload, len);
 
   AudioKeyCallback cb   = g_hash_table_lookup (self->pending, &seq);
   gpointer         data = g_hash_table_lookup (self->pending_data, &seq);

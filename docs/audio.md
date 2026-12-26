@@ -27,6 +27,18 @@ The read-ahead profiles cap decoded audio per track at 5, 30, or 60 seconds.
 These limits describe the app's read-ahead queue. Backend and hardware latency
 are separate. Shorter queues use less memory and tolerate less network delay.
 
+SpotifyGTK prepares one upcoming song when the playing song has about five
+seconds left plus the configured crossfade. Pressing Next during preparation
+reuses that work. During rapid skips the player briefly waits for the latest
+selection before sending another playback request. Time spent looking up the
+track counts toward this wait.
+
+If Spotify declines a background request, the current song can finish.
+**Try again** then targets the song that failed. An explicit refusal is never
+retried automatically. Response code 2 gives no reason or retry interval.
+SpotifyGTK waits 3, 6, then up to 12 seconds after successive refusals on the
+same connection, including late replies to cancelled requests.
+
 ## Output
 
 System default uses the available backend selection order. Linux builds probe

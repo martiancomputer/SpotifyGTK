@@ -794,6 +794,22 @@ spotifygtk_audio_sink_queued_frames (SpotifyAudioSink *self, guint64 seq)
   return n;
 }
 
+gboolean
+spotifygtk_audio_sink_handover_due (SpotifyAudioSink *self, guint64 seq,
+                                   guint lead_seconds)
+{
+  g_mutex_lock (&self->lock);
+  SinkTrack *head = g_queue_peek_head (self->tracks);
+  gboolean due = FALSE;
+  if (head && head->seq == seq && head->started && head->ended && !head->cancelled) {
+    /* Queued frames are in source units, even when the device resamples. */
+    PcmFrame *frame = g_queue_peek_head (head->frames);
+    due = !frame || head->queued <= (guint64) frame->sample_rate * lead_seconds;
+  }
+  g_mutex_unlock (&self->lock);
+  return due;
+}
+
 guint64
 spotifygtk_audio_sink_current_seq (SpotifyAudioSink *self)
 {

@@ -3853,6 +3853,26 @@ test_pause_cancels_old_play_intent (void)
 }
 
 static void
+test_failed_handover (void)
+{
+  SpotifyGtkNativeWindow *window = spotifygtk_native_window_new (NULL);
+  SpotifyNativeTrack next = { .uri = "local:track:next", .name = "Next song",
+    .artists = "Second artist", .album = "Second album", .duration_ms = 32000 };
+  remember_display_track (window, &next);
+  window->current_track_uri = g_strdup ("local:track:previous");
+  window->last_position_ms = 73000;
+  window->awaiting_uri = g_strdup (next.uri);
+  g_test_expect_message (NULL, G_LOG_LEVEL_WARNING, "*Player error*");
+  on_player_state_changed (window->player, SPOTIFYGTK_PLAYER_ERROR, "fixture", window);
+  g_test_assert_expected_messages ();
+  g_assert_null (window->awaiting_uri);
+  g_assert_cmpstr (window->current_track_uri, ==, next.uri);
+  g_assert_cmpint (window->last_position_ms, ==, 0);
+  g_assert_cmpint (window->current_track_duration_ms, ==, next.duration_ms);
+  gtk_window_destroy (GTK_WINDOW (window));
+}
+
+static void
 test_connect_return (void)
 {
   SpotifyGtkNativeWindow *window = spotifygtk_native_window_new (NULL);
@@ -4337,6 +4357,7 @@ main (int argc, char **argv)
                    metadata_navigation_benchmark);
   g_test_add_func ("/ui/playback/restore-bookmark", test_restore_playback_bookmark);
   g_test_add_func ("/ui/playback/connect-return", test_connect_return);
+  g_test_add_func ("/ui/playback/failed-handover", test_failed_handover);
   g_test_add_func ("/ui/playback/pause-cancels-old-intent", test_pause_cancels_old_play_intent);
   g_test_add_func ("/ui/presentation/fractional-coverage", test_fractional_presentation_coverage);
   g_test_add_func ("/ui/presentation/zoom-breakpoints", test_zoom_breakpoints);

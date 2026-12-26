@@ -45,14 +45,6 @@ const gchar *spotifygtk_player_service_get_audible_position (
 gboolean spotifygtk_player_service_key_refused (SpotifyNativePlayerService *self);
 void     spotifygtk_player_service_stop  (SpotifyNativePlayerService *self);
 
-/*
- * Throw away audio already decoded for tracks that are on their way out.
- *
- * Call before starting a track the listener picked directly. A gapless
- * handover must not: the queued tail of the outgoing track is the thing that
- * makes it gapless.
- */
-void     spotifygtk_player_service_drop_queued_audio (SpotifyNativePlayerService *self);
 void     spotifygtk_player_service_pause (SpotifyNativePlayerService *self);
 void     spotifygtk_player_service_resume (SpotifyNativePlayerService *self);
 gboolean spotifygtk_player_service_is_paused (SpotifyNativePlayerService *self);
@@ -79,6 +71,7 @@ gboolean spotifygtk_player_service_is_active (SpotifyNativePlayerService *self);
 SpotifyNativePlayerState spotifygtk_player_service_get_state (SpotifyNativePlayerService *self);
 
 /* Signals:
+ * - prepare-next () asks for one successor near the audible end of a track
  * - state-changed (SpotifyNativePlayerState state, const gchar *message)
  * - position-changed (gint64 position_ms)
  *

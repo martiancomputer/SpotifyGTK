@@ -795,6 +795,7 @@ typedef struct {
   GSource            *key_timeout_source;
   GSource            *key_wait_source;
   gpointer            run_id;
+  gint64              selected_us;
   gboolean            initial_requested;
   /* Read-ahead retries spent on the current position. Reset on every chunk
    * that lands, so this bounds consecutive failures rather than the track. */
@@ -849,6 +850,7 @@ static GSList *engine_active_states = NULL;
 static void
 register_active_run (LiveTestState *state)
 {
+  state->selected_us = g_get_monotonic_time ();
   g_mutex_lock (&engine_active_states_lock);
   if (++next_run_id == 0) ++next_run_id;
   state->run_id = GSIZE_TO_POINTER (next_run_id);
@@ -1875,16 +1877,6 @@ on_aes_key (SpotifyApSession *session, ApCommandId cmd, const guint8 *payload, g
 }
 
 static void
-on_aes_key_error (SpotifyApSession *session, ApCommandId cmd, const guint8 *payload, gsize len, gpointer user_data)
-{
-  LiveTestState *state = network_run (user_data);
-  if (!state)
-    return;   /* the run that asked for this has already finished */
-  g_warning ("[live-test] received AP_CMD_AES_KEY_ERROR (%" G_GSIZE_FORMAT " bytes); dispatching to audio-key client", len);
-  spotifygtk_audio_key_handle_error (state->audio_key_client, payload, len);
-}
-
-static void
 on_cdn_seek_probe_result (GBytes *decrypted_chunk, goffset offset, GError *error, gpointer user_data)
 {
   LiveTestState *state = user_data;
@@ -2177,6 +2169,9 @@ typedef struct {
   guint delay_s;
   gint64 until_us;
   gint64 refill_us;
+  gint64 last_selection_us;
+  gint64 last_interval_us;
+  gint64 settle_us;
 } PlaybackBackoff;
 
 /* A two-request burst allows normal play and an immediate correction.
@@ -2185,7 +2180,24 @@ typedef struct {
 static gint64
 playback_request_deadline (const PlaybackBackoff *policy)
 {
-  return MAX (policy->until_us, policy->refill_us - G_TIME_SPAN_SECOND);
+  return MAX (policy->settle_us, MAX (policy->until_us, policy->refill_us - G_TIME_SPAN_SECOND));
+}
+
+/* Once two consecutive skips arrive faster than the refill interval, give
+ * the listener one more skip interval to settle. Replacements cancel the
+ * waiting run, so a long burst doesn't send a stream of unwanted requests.
+ * Ordinary starts and the first correction have no added wait. */
+static void
+playback_selection_changed (PlaybackBackoff *policy, gint64 now)
+{
+  gint64 interval = policy->last_selection_us ? now - policy->last_selection_us : G_TIME_SPAN_SECOND;
+  policy->settle_us = 0;
+  if (interval < G_TIME_SPAN_SECOND && policy->last_interval_us < G_TIME_SPAN_SECOND) {
+    gint64 cadence = MAX (interval, policy->last_interval_us);
+    policy->settle_us = now + MIN (G_TIME_SPAN_SECOND, cadence + 100 * G_TIME_SPAN_MILLISECOND);
+  }
+  policy->last_selection_us = now;
+  policy->last_interval_us = interval;
 }
 
 static void
@@ -2206,6 +2218,22 @@ playback_backoff (SpotifyApSession *session)
 }
 
 static void
+on_aes_key_error (SpotifyApSession *session, ApCommandId cmd, const guint8 *payload, gsize len, gpointer user_data)
+{
+  /* Requests belong to a run, but a refusal can outlive that run on the
+   * shared connection. Only the matching request may fail the live track. */
+  if (spotifygtk_audio_key_error_code (payload, len) == 2) {
+    PlaybackBackoff *policy = playback_backoff (session);
+    policy->delay_s = policy->delay_s ? MIN (12u, 2 * policy->delay_s) : 3u;
+    policy->until_us = g_get_monotonic_time () + policy->delay_s * G_TIME_SPAN_SECOND;
+  }
+  LiveTestState *state = network_run (user_data);
+  if (state && state->session == session)
+    spotifygtk_audio_key_handle_error (state->audio_key_client, payload, len);
+  (void) cmd;
+}
+
+static void
 on_audio_key_result (const guint8 key[AUDIO_KEY_LEN], GError *error, gpointer user_data)
 {
   LiveTestState *state = network_run (user_data);
@@ -2216,8 +2244,10 @@ on_audio_key_result (const guint8 key[AUDIO_KEY_LEN], GError *error, gpointer us
 
   if (key) {
     PlaybackBackoff *policy = playback_backoff (state->session);
-    policy->until_us = 0;
-    policy->delay_s = 0;
+    if (policy->until_us <= g_get_monotonic_time ()) {
+      policy->until_us = 0;
+      policy->delay_s = 0;
+    }
     g_message ("[live-test] AUDIO KEY SUCCEEDED -- got 16-byte AES key.");
     memcpy (state->audio_key, key, AUDIO_KEY_LEN);
     state->audio_key_ready = TRUE;
@@ -2225,11 +2255,6 @@ on_audio_key_result (const guint8 key[AUDIO_KEY_LEN], GError *error, gpointer us
     return; /* Wait for the URL, or for the CDN chunk */
   } else {
     if (error && error->domain == SPOTIFYGTK_AUDIO_KEY_ERROR) {
-      if (error->code == 2) {
-        PlaybackBackoff *policy = playback_backoff (state->session);
-        policy->delay_s = policy->delay_s ? MIN (12u, 2 * policy->delay_s) : 3u;
-        policy->until_us = g_get_monotonic_time () + policy->delay_s * G_TIME_SPAN_SECOND;
-      }
       report_progress (state, SPOTIFYGTK_ENGINE_KEY_REFUSED,
                        "Spotify declined playback. Wait a moment and try again.");
     }
@@ -2252,7 +2277,21 @@ send_audio_request (gpointer run_id)
   LiveTestState *state = network_run (run_id);
   if (!state) return G_SOURCE_REMOVE;
   g_clear_pointer (&state->key_wait_source, g_source_unref);
-  playback_request_sent (playback_backoff (state->session), g_get_monotonic_time ());
+  PlaybackBackoff *policy = playback_backoff (state->session);
+  gint64 now = g_get_monotonic_time ();
+  gint64 deadline = playback_request_deadline (policy);
+  if (deadline > now) {
+    /* A late response can extend the deadline while this source waits. */
+    report_progress (state, SPOTIFYGTK_ENGINE_BUFFERING,
+                     policy->until_us > now ? "Waiting briefly after Spotify declined playback."
+                                            : "Preparing the latest selection.");
+    state->key_wait_source = g_timeout_source_new (0);
+    g_source_set_ready_time (state->key_wait_source, deadline);
+    g_source_set_callback (state->key_wait_source, send_audio_request, run_id, NULL);
+    g_source_attach (state->key_wait_source, state->context);
+    return G_SOURCE_REMOVE;
+  }
+  playback_request_sent (policy, now);
   g_message ("[live-test] Requesting audio key for the track...");
   spotifygtk_audio_key_request (state->audio_key_client, state->track_gid, 16,
                                 state->file_id, 20, on_audio_key_result, state->run_id);
@@ -2275,22 +2314,10 @@ send_audio_request (gpointer run_id)
 static void
 schedule_audio_request (LiveTestState *state)
 {
-  PlaybackBackoff *policy = playback_backoff (state->session);
-  gint64 deadline = playback_request_deadline (policy);
-  gint64 now = g_get_monotonic_time ();
-  if (deadline <= now) {
-    send_audio_request (state->run_id);
-    return;
-  }
-  report_progress (state, SPOTIFYGTK_ENGINE_BUFFERING,
-                   policy->until_us > now ? "Waiting briefly after Spotify declined playback."
-                                          : "Preparing the latest selection.");
-  /* Keep processing stop, skip and network events. Only the latest live
-   * selection may send when the shared backoff ends. */
-  state->key_wait_source = g_timeout_source_new (0);
-  g_source_set_ready_time (state->key_wait_source, deadline);
-  g_source_set_callback (state->key_wait_source, send_audio_request, state->run_id, NULL);
-  g_source_attach (state->key_wait_source, state->context);
+  /* Count metadata lookup time toward the settling interval. Network
+   * jitter must not determine whether two selections were rapid skips. */
+  playback_selection_changed (playback_backoff (state->session), state->selected_us);
+  send_audio_request (state->run_id);
 }
 
 static void

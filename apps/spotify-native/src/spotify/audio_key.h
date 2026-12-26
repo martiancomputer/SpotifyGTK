@@ -37,6 +37,8 @@ void spotifygtk_audio_key_request (SpotifyAudioKeyClient *self,
 void spotifygtk_audio_key_handle_response (SpotifyAudioKeyClient *self,
                                       const guint8 *payload, gsize len);
 
+/* A late error can still inform the session's request pacing. */
+gint spotifygtk_audio_key_error_code (const guint8 *payload, gsize len);
 void spotifygtk_audio_key_handle_error (SpotifyAudioKeyClient *self,
                                    const guint8 *payload, gsize len);
 

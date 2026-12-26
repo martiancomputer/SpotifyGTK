@@ -41,6 +41,9 @@ struct _SpotifyNativePlayerService {
    */
   GPtrArray *inflight;       /* InflightTrack* */
   guint64    audible_seq;    /* sink slot currently sounding */
+  guint64    draining_seq;   /* most recent successful decoder EOF */
+  gboolean   handover_requested;
+  SpotifyNativePlayerState deferred_failure;
 
   /* A seek that has to wait for a run to exist before it can be applied; see
    * spotifygtk_player_service_seek(). Paired with its URI so a seek meant for
@@ -77,17 +80,30 @@ typedef struct {
 
 G_DEFINE_FINAL_TYPE (SpotifyNativePlayerService, spotifygtk_player_service, G_TYPE_OBJECT)
 
-enum { STATE_CHANGED, POSITION_CHANGED, NOW_PLAYING_CHANGED, N_SIGNALS };
+enum { STATE_CHANGED, POSITION_CHANGED, NOW_PLAYING_CHANGED, PREPARE_NEXT, N_SIGNALS };
 static guint signals[N_SIGNALS];
 
 #define POSITION_POLL_MS 250
+/* Leave a startup buffer before the first crossfade frame, independent of
+ * whether the user allows 5, 30 or 60 seconds of decoded audio per track. */
+#define HANDOVER_LEAD_SECONDS 5
+static void emit_state (SpotifyNativePlayerService *self, SpotifyNativePlayerState state,
+                        const gchar *message);
 static gboolean start_uri_internal (SpotifyNativePlayerService *self,
                                      const gchar *uri, gboolean keep_pause,
                                      gboolean continuation, GError **error);
 
-/* Poll the engine control for the current position and announce it. Runs on
- * the service's main context while a track is active; stops when the control
- * goes away. */
+static InflightTrack *
+track_for_seq (SpotifyNativePlayerService *self, guint64 seq)
+{
+  for (guint i = 0; seq && i < self->inflight->len; i++) {
+    InflightTrack *track = self->inflight->pdata[i];
+    if (spotifygtk_native_engine_control_get_sink_seq (track->control) == seq)
+      return track;
+  }
+  return NULL;
+}
+
 /*
  * The control of the track being heard, or the one starting if none is.
  *
@@ -105,15 +121,12 @@ static SpotifyNativeEngineControl *
 active_control (SpotifyNativePlayerService *self)
 {
   guint64 seq = spotifygtk_audio_sink_current_seq (spotifygtk_audio_sink_get ());
-  if (seq != 0) {
-    for (guint i = 0; i < self->inflight->len; i++) {
-      InflightTrack *t = g_ptr_array_index (self->inflight, i);
-      if (spotifygtk_native_engine_control_get_sink_seq (t->control) == seq)
-        return t->control;
-    }
-  }
-  /* Nothing sounding yet: the track just started is the one a command means. */
-  return self->control;
+  /* A short song can finish decoding before its first frame reaches the
+   * device. Keep its pause control reachable even after the worker exits. */
+  if (!seq && !self->control)
+    seq = self->draining_seq;
+  InflightTrack *track = track_for_seq (self, seq);
+  return track ? track->control : self->control;
 }
 
 /*
@@ -138,15 +151,20 @@ active_control (SpotifyNativePlayerService *self)
 static void
 abandon_queued_audio (SpotifyNativePlayerService *self)
 {
+  self->draining_seq = 0;
+  self->handover_requested = FALSE;
+  self->deferred_failure = SPOTIFYGTK_PLAYER_IDLE;
   /* Retire the current queue generation before a replacement can append its
    * slot. Cancelling the individual tokens alone is observed asynchronously
    * by the writer; a tail seek could append its replacement in that window
    * and have its first PCM rejected while abandoned slots were still being
    * reconciled. */
   spotifygtk_audio_sink_abandon_queued (spotifygtk_audio_sink_get ());
+  if (self->cancellable)
+    g_cancellable_cancel (self->cancellable);
   for (guint i = 0; i < self->inflight->len; i++) {
     InflightTrack *t = g_ptr_array_index (self->inflight, i);
-    if (t->cancellable)
+    if (t->cancellable && t->cancellable != self->cancellable)
       g_cancellable_cancel (t->cancellable);
   }
 }
@@ -175,20 +193,11 @@ sync_audible_track (SpotifyNativePlayerService *self)
       g_ptr_array_remove_index (self->inflight, i - 1);
   }
 
-  InflightTrack *audible = NULL;
   /* Sequence zero means that the sink is between tracks or has not received
    * PCM yet. Every newly-created control also starts with sequence zero, so
    * attempting a lookup here would falsely announce whichever preparing run
    * happened to appear first as audible. */
-  if (seq != 0) {
-    for (guint i = 0; i < self->inflight->len; i++) {
-      InflightTrack *t = g_ptr_array_index (self->inflight, i);
-      if (spotifygtk_native_engine_control_get_sink_seq (t->control) == seq) {
-        audible = t;
-        break;
-      }
-    }
-  }
+  InflightTrack *audible = track_for_seq (self, seq);
 
   if (seq != self->audible_seq && audible) {
     self->audible_seq = seq;
@@ -199,6 +208,37 @@ sync_audible_track (SpotifyNativePlayerService *self)
   }
 
   return audible ? audible->control : NULL;
+}
+
+/* A short successor can finish decoding before its predecessor has played
+ * even one more second. Only the sink head can ask for another successor.
+ * Reuse the position tick so a paused or superseded slot cannot advance. */
+static void
+check_handover (SpotifyNativePlayerService *self)
+{
+  if (!self->draining_seq || self->task || self->paused_requested)
+    return;
+  SpotifyAudioSink *sink = spotifygtk_audio_sink_get ();
+  gboolean drained = spotifygtk_audio_sink_track_done (sink, self->draining_seq);
+  if (!self->handover_requested &&
+      (drained || spotifygtk_audio_sink_handover_due (
+          sink, self->draining_seq, HANDOVER_LEAD_SECONDS + self->audio_options.crossfade_seconds))) {
+    self->handover_requested = TRUE;
+    g_signal_emit (self, signals[PREPARE_NEXT], 0);
+  }
+  if (!drained || self->task || !self->draining_seq)
+    return;
+
+  self->draining_seq = 0;
+  self->handover_requested = FALSE;
+  SpotifyNativePlayerState state = self->deferred_failure;
+  self->deferred_failure = SPOTIFYGTK_PLAYER_IDLE;
+  if (state == SPOTIFYGTK_PLAYER_ERROR)
+    emit_state (self, state, self->key_refused ? "Spotify declined playback." : "Playback failed.");
+  else if (state == SPOTIFYGTK_PLAYER_UNAVAILABLE)
+    emit_state (self, state, "This track is not available.");
+  else
+    emit_state (self, SPOTIFYGTK_PLAYER_IDLE, "Playback completed.");
 }
 
 static gboolean
@@ -226,16 +266,15 @@ poll_position (gpointer user_data)
     if (spotifygtk_audio_sink_current_seq (spotifygtk_audio_sink_get ()) == 0)
       from = self->control;
   }
-  if (!from) {
-    if (self->inflight->len == 0 && !self->control) {
-      self->position_timer_id = 0;
-      return G_SOURCE_REMOVE;
-    }
-    return G_SOURCE_CONTINUE;
+  if (from) {
+    gint64 position_ms = spotifygtk_native_engine_control_get_position_ms (from);
+    g_signal_emit (self, signals[POSITION_CHANGED], 0, position_ms);
   }
-
-  gint64 position_ms = spotifygtk_native_engine_control_get_position_ms (from);
-  g_signal_emit (self, signals[POSITION_CHANGED], 0, position_ms);
+  check_handover (self);
+  if (self->inflight->len == 0 && !self->control && !self->draining_seq) {
+    self->position_timer_id = 0;
+    return G_SOURCE_REMOVE;
+  }
   return G_SOURCE_CONTINUE;
 }
 
@@ -295,6 +334,10 @@ engine_progress (SpotifyNativeEngineStage stage, const gchar *message,
     self->key_refused = TRUE;
     return;
   }
+  if (stage == SPOTIFYGTK_ENGINE_UNAVAILABLE) {
+    self->unavailable = TRUE;
+    return;
+  }
   ProgressEvent *event = g_new0 (ProgressEvent, 1);
   event->control = spotifygtk_native_engine_control_ref (self->control);
   event->service = g_object_ref (self);
@@ -308,14 +351,6 @@ engine_progress (SpotifyNativeEngineStage stage, const gchar *message,
       break;
     case SPOTIFYGTK_ENGINE_PLAYING:
       event->state = SPOTIFYGTK_PLAYER_PLAYING;
-      break;
-    case SPOTIFYGTK_ENGINE_UNAVAILABLE:
-      /* Noted for the finish handler, which decides between retrying and
-       * moving on. The state itself stays IDLE: this is not an error in the
-       * player, and painting it as one flashes a broken-looking bar before
-       * the next track starts. */
-      self->unavailable = TRUE;
-      event->state = SPOTIFYGTK_PLAYER_IDLE;
       break;
     case SPOTIFYGTK_ENGINE_IDLE:
     default:
@@ -403,29 +438,7 @@ on_engine_finished (GObject *source, GAsyncResult *result, gpointer user_data)
    * Once only, and tracked by URI, so a track that genuinely cannot play
    * fails twice and stops rather than looping.
    */
-  /*
-   * A track the server has no file for cannot be retried into existence, and
-   * the retry below is specifically for a dropped AP link. Retrying doubled
-   * the dead air before playback simply stopped.
-   */
-  if (!ok && self->unavailable) {
-    g_message ("player-service: %s is unavailable; not retrying",
-               self->track_uri ? self->track_uri : "(no uri)");
-    self->unavailable = FALSE;
-    emit_state (self, SPOTIFYGTK_PLAYER_UNAVAILABLE, "This track is not available.");
-    g_object_unref (self);
-    (void) source;
-    return;
-  }
-
-  if (!ok && !cancelled && self->key_refused) {
-    emit_state (self, SPOTIFYGTK_PLAYER_ERROR,
-                "Spotify declined playback. Wait a moment and try again.");
-    g_object_unref (self);
-    return;
-  }
-
-  if (!ok && !cancelled && self->track_uri &&
+  if (!ok && !cancelled && !self->unavailable && !self->key_refused && self->track_uri &&
       !g_str_has_prefix (self->track_uri, "local:track:") &&
       g_strcmp0 (self->retry_uri, self->track_uri) != 0) {
     g_autofree gchar *again = g_strdup (self->track_uri);
@@ -456,18 +469,32 @@ on_engine_finished (GObject *source, GAsyncResult *result, gpointer user_data)
                retry_err ? retry_err->message : "unknown error");
   }
 
-  /* Cleared on success so the next failure of this track gets its own retry. */
-  if (ok)
+  if (cancelled) {
+    emit_state (self, SPOTIFYGTK_PLAYER_IDLE, "Playback stopped.");
+  } else if (ok) {
     g_clear_pointer (&self->retry_uri, g_free);
-
-  /*
-   * Do not stop the position timer here. This run is finished producing, but
-   * the sink may still have several seconds of its audio to play, and the
-   * timer is what announces the handover and keeps position moving until it
-   * really is done. poll_position retires itself once nothing is in flight.
-   */
-  emit_state (self, ok ? SPOTIFYGTK_PLAYER_IDLE : SPOTIFYGTK_PLAYER_ERROR,
-              ok ? "Playback completed." : error->message);
+    self->draining_seq = finished_seq;
+    self->handover_requested = FALSE;
+    if (finished_seq) {
+      sync_audible_track (self);
+      check_handover (self);
+    } else {
+      emit_state (self, SPOTIFYGTK_PLAYER_IDLE, "Playback completed.");
+    }
+  } else {
+    SpotifyNativePlayerState failure = self->unavailable
+      ? SPOTIFYGTK_PLAYER_UNAVAILABLE : SPOTIFYGTK_PLAYER_ERROR;
+    if (self->draining_seq && self->handover_requested && !finished_seq) {
+      /* The rejected successor has no audio. Let the current track finish
+       * before announcing that failure. Do not retry an explicit refusal. */
+      self->deferred_failure = failure;
+      check_handover (self);
+    } else {
+      self->draining_seq = 0;
+      emit_state (self, failure, self->unavailable ? "This track is not available." :
+                  self->key_refused ? "Spotify declined playback." : error->message);
+    }
+  }
   g_object_unref (self);
   (void) source;
 }
@@ -503,10 +530,9 @@ start_uri_internal (SpotifyNativePlayerService *self,
      * on from. Without this the new one waits behind it. */
     abandon_queued_audio (self);
 
-    /* Resume first: a paused worker is blocked on the pause condition and
-     * would never observe the cancellation. */
+    /* Wake a paused worker so it can observe its cancellation. */
     spotifygtk_native_engine_control_resume (self->control);
-    spotifygtk_player_service_stop (self);
+    emit_state (self, SPOTIFYGTK_PLAYER_STOPPING, "Switching tracks.");
     return TRUE;
   }
 
@@ -585,14 +611,36 @@ spotifygtk_player_service_get_audible_position (SpotifyNativePlayerService *self
 {
   if (!self->inflight->len) return NULL;
   guint64 seq = spotifygtk_audio_sink_current_seq (spotifygtk_audio_sink_get ());
-  for (guint i = 0; seq && i < self->inflight->len; i++) {
-    InflightTrack *track = g_ptr_array_index (self->inflight, i);
-    if (spotifygtk_native_engine_control_get_sink_seq (track->control) == seq) {
-      *position_ms = spotifygtk_native_engine_control_get_position_ms (track->control);
-      return track->uri;
-    }
+  InflightTrack *track = track_for_seq (self, seq);
+  if (!track) return NULL;
+  *position_ms = spotifygtk_native_engine_control_get_position_ms (track->control);
+  return track->uri;
+}
+
+/* Next during a handover can use the very request already in progress,
+ * even if that track has finished decoding. Retire only the outgoing slot. */
+static gboolean
+use_prepared_track (SpotifyNativePlayerService *self, const gchar *uri)
+{
+  if (!uri || !self->draining_seq || self->pending_uri || self->inflight->len < 2 ||
+      self->deferred_failure != SPOTIFYGTK_PLAYER_IDLE || g_strcmp0 (uri, self->track_uri))
+    return FALSE;
+
+  guint64 seq = spotifygtk_audio_sink_current_seq (spotifygtk_audio_sink_get ());
+  InflightTrack *outgoing = track_for_seq (self, seq);
+  InflightTrack *next = self->inflight->pdata[self->inflight->len - 1];
+  if (!outgoing || outgoing == next || next->continuation ||
+      g_cancellable_is_cancelled (next->cancellable))
+    return FALSE;
+
+  if (self->draining_seq == seq) {
+    self->draining_seq = 0;
+    self->handover_requested = FALSE;
   }
-  return NULL;
+  g_cancellable_cancel (outgoing->cancellable);
+  if (self->paused_requested)
+    spotifygtk_player_service_resume (self);
+  return TRUE;
 }
 
 gboolean
@@ -602,6 +650,10 @@ spotifygtk_player_service_start_uri_at (SpotifyNativePlayerService *self,
 {
   g_return_val_if_fail (SPOTIFYGTK_IS_PLAYER_SERVICE (self), FALSE);
   g_clear_pointer (&self->pending_seek_uri, g_free);
+  if (position_ms == 0 && use_prepared_track (self, track_uri))
+    return TRUE;
+  if (!self->task && (self->draining_seq || self->inflight->len))
+    abandon_queued_audio (self);
   self->pending_seek_uri = position_ms > 0 ? g_strdup (track_uri) : NULL;
   self->pending_seek_ms = MAX (position_ms, 0);
   if (start_uri_internal (self, track_uri, FALSE, FALSE, error))
@@ -623,6 +675,7 @@ spotifygtk_player_service_prepare_next_uri (SpotifyNativePlayerService *self,
                                             const gchar *track_uri, GError **error)
 {
   g_return_val_if_fail (SPOTIFYGTK_IS_PLAYER_SERVICE (self), FALSE);
+  self->deferred_failure = SPOTIFYGTK_PLAYER_IDLE;
   /* A queue edit can replace the next producer while the current slot
    * is still playing. Stop just the prepared track. start_uri_internal's
    * ordinary switch path would flush the listener's current song too. */
@@ -633,6 +686,17 @@ spotifygtk_player_service_prepare_next_uri (SpotifyNativePlayerService *self,
     g_cancellable_cancel (self->cancellable);
     spotifygtk_native_engine_control_resume (self->control);
     return TRUE;
+  }
+  /* A short prepared track can already be fully decoded when reordered. */
+  if (!self->task && self->draining_seq) {
+    guint64 audible = spotifygtk_audio_sink_current_seq (spotifygtk_audio_sink_get ());
+    if (audible && audible != self->draining_seq) {
+      InflightTrack *prepared = track_for_seq (self, self->draining_seq);
+      if (prepared)
+        g_cancellable_cancel (prepared->cancellable);
+      self->draining_seq = audible;
+      self->handover_requested = TRUE;
+    }
   }
   return start_uri_internal (self, track_uri, TRUE, FALSE, error);
 }
@@ -646,22 +710,18 @@ spotifygtk_player_service_set_local_path_resolver (
 }
 
 void
-spotifygtk_player_service_drop_queued_audio (SpotifyNativePlayerService *self)
-{
-  g_return_if_fail (SPOTIFYGTK_IS_PLAYER_SERVICE (self));
-  abandon_queued_audio (self);
-}
-
-void
 spotifygtk_player_service_stop (SpotifyNativePlayerService *self)
 {
   g_return_if_fail (SPOTIFYGTK_IS_PLAYER_SERVICE (self));
+  g_clear_pointer (&self->pending_uri, g_free);
+  if (self->task || self->draining_seq)
+    abandon_queued_audio (self);
   if (self->task) {
     emit_state (self, SPOTIFYGTK_PLAYER_STOPPING,
                 "Stop requested; finishing the current engine operation…");
     spotifygtk_native_engine_control_resume (self->control);
-    if (self->cancellable)
-      g_cancellable_cancel (self->cancellable);
+  } else if (self->state != SPOTIFYGTK_PLAYER_IDLE) {
+    emit_state (self, SPOTIFYGTK_PLAYER_IDLE, "Playback stopped.");
   }
 }
 
@@ -809,7 +869,7 @@ gboolean
 spotifygtk_player_service_is_active (SpotifyNativePlayerService *self)
 {
   g_return_val_if_fail (SPOTIFYGTK_IS_PLAYER_SERVICE (self), FALSE);
-  return self->task != NULL;
+  return self->task != NULL || self->draining_seq != 0;
 }
 
 gboolean
@@ -851,6 +911,9 @@ spotifygtk_player_service_class_init (SpotifyNativePlayerServiceClass *klass)
 {
   GObjectClass *object_class = G_OBJECT_CLASS (klass);
   object_class->dispose = spotifygtk_player_service_dispose;
+  signals[PREPARE_NEXT] = g_signal_new ("prepare-next", G_TYPE_FROM_CLASS (klass),
+                                        G_SIGNAL_RUN_LAST, 0, NULL, NULL, NULL,
+                                        G_TYPE_NONE, 0);
   signals[STATE_CHANGED] = g_signal_new ("state-changed", G_TYPE_FROM_CLASS (klass),
                                          G_SIGNAL_RUN_LAST, 0, NULL, NULL, NULL,
                                          G_TYPE_NONE, 2, G_TYPE_INT, G_TYPE_STRING);

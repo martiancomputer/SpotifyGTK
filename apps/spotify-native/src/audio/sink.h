@@ -104,6 +104,10 @@ void spotifygtk_audio_sink_set_position (SpotifyAudioSink *self, guint64 seq,
  * time is left, which frames-decoded is not. */
 guint64 spotifygtk_audio_sink_queued_frames (SpotifyAudioSink *self, guint64 seq);
 
+/* Only the playing slot can open the preparation window for its successor. */
+gboolean spotifygtk_audio_sink_handover_due (SpotifyAudioSink *self, guint64 seq,
+                                             guint lead_seconds);
+
 /*
  * The track the writer is currently sounding, or 0 for none.
  *

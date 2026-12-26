@@ -90,11 +90,36 @@ disabled (void)
   g_assert_cmpint (pcm[0], ==, 123);
   g_assert_cmpint (pcm[1], ==, -456);
 }
+static void
+handover_window (void)
+{
+  SpotifyAudioSink sink = { .tracks = g_queue_new (), .device_rate = 96000 };
+  SinkTrack current = { .frames = g_queue_new (), .seq = 71, .started = TRUE, .ended = TRUE };
+  SinkTrack next = { .frames = g_queue_new (), .seq = 72, .started = TRUE, .ended = TRUE };
+  PcmFrame frame = { .sample_rate = 44100 };
+  g_queue_push_tail (sink.tracks, &current);
+  g_queue_push_tail (sink.tracks, &next);
+  g_queue_push_tail (current.frames, &frame);
+  current.queued = 44100 * 9 + 1;
+  g_assert_false (spotifygtk_audio_sink_handover_due (&sink, 71, 9));
+  current.queued--;
+  g_assert_true (spotifygtk_audio_sink_handover_due (&sink, 71, 9));
+  /* A crossfaded successor may have started, but it still isn't the head. */
+  g_assert_false (spotifygtk_audio_sink_handover_due (&sink, 72, 9));
+  current.cancelled = TRUE;
+  g_assert_false (spotifygtk_audio_sink_handover_due (&sink, 71, 9));
+  g_queue_free (current.frames);
+  g_queue_free (next.frames);
+  g_queue_free (sink.tracks);
+  g_mutex_clear (&sink.lock);
+}
+
 int
 main (int argc, char **argv)
 {
   g_test_init (&argc, &argv, NULL);
   g_test_add_func ("/crossfade/overlap", overlap);
   g_test_add_func ("/crossfade/disabled", disabled);
+  g_test_add_func ("/crossfade/handover-window", handover_window);
   return g_test_run ();
 }
