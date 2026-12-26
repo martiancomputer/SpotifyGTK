@@ -79,10 +79,22 @@ test_focus_visibility (void)
   g_assert_cmpfloat (spotifygtk_presentation_focus_delta (10, 80, 0), ==, 0);
 }
 
+static void
+test_compositor_frame (void)
+{
+  g_assert_true (spotifygtk_presentation_uses_compositor_frame ("Hyprland"));
+  g_assert_true (spotifygtk_presentation_uses_compositor_frame ("custom:hyprland"));
+  g_assert_false (spotifygtk_presentation_uses_compositor_frame ("GNOME"));
+  g_assert_false (spotifygtk_presentation_uses_compositor_frame ("KDE"));
+  g_assert_false (spotifygtk_presentation_uses_compositor_frame ("not-hyprland"));
+  g_assert_false (spotifygtk_presentation_uses_compositor_frame (NULL));
+}
+
 int
 main (int argc, char **argv)
 {
   g_test_init (&argc, &argv, NULL);
+  g_test_add_func ("/presentation/frame", test_compositor_frame);
   g_test_add_func ("/presentation/ranges", test_ranges);
   g_test_add_func ("/presentation/geometry", test_geometry);
   g_test_add_func ("/presentation/logical-allocation", test_logical_allocation);

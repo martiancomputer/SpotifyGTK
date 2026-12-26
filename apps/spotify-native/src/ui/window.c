@@ -20,6 +20,9 @@
  */
 
 #include "window.h"
+#ifdef GDK_WINDOWING_WAYLAND
+#include <gdk/wayland/gdkwayland.h>
+#endif
 #include "notice.h"
 #include "../audio/output.h"
 #include "../audio/sink.h"
@@ -8937,6 +8940,15 @@ spotifygtk_native_window_constructed (GObject *object)
 
   gtk_window_set_title (GTK_WINDOW (self), "SpotifyGTK");
   gtk_window_set_default_size (GTK_WINDOW (self), 1800, 900);
+#ifdef GDK_WINDOWING_WAYLAND
+  /* Hyprland can report tiled edges for a floating, unmaximized window.
+   * Its clip then starts at the buffer origin rather than GTK's inset
+   * window geometry. Avoid the outer shadow before the first configure.
+   * Our own GtkWindowHandle and GtkHeaderBar remain inside the surface. */
+  if (GDK_IS_WAYLAND_DISPLAY (gtk_widget_get_display (GTK_WIDGET (self))) &&
+      spotifygtk_presentation_uses_compositor_frame (g_getenv ("XDG_CURRENT_DESKTOP")))
+    gtk_window_set_decorated (GTK_WINDOW (self), FALSE);
+#endif
 #ifdef G_OS_WIN32
   gtk_widget_add_css_class (GTK_WIDGET (self), "native-shell-frame");
   g_signal_connect (self, "realize", G_CALLBACK (on_native_window_realize), NULL);

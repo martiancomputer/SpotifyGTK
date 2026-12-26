@@ -3,6 +3,17 @@
 #include <glib.h>
 #include <math.h>
 
+/* XDG_CURRENT_DESKTOP can list multiple desktop identifiers. */
+static inline gboolean
+spotifygtk_presentation_uses_compositor_frame (const gchar *desktop)
+{
+  if (!desktop) return FALSE;
+  g_auto(GStrv) names = g_strsplit (desktop, ":", -1);
+  for (guint i = 0; names[i]; ++i)
+    if (!g_ascii_strcasecmp (names[i], "Hyprland")) return TRUE;
+  return FALSE;
+}
+
 /* Pure validation/geometry policy; independent of GTK and displays. */
 static inline gboolean
 spotifygtk_presentation_valid_fps (guint fps)

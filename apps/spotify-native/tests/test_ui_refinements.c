@@ -3304,6 +3304,37 @@ test_fractional_presentation_coverage (void)
 }
 
 static void
+test_startup_frame (void)
+{
+  SpotifyGtkNativeWindow *s = spotifygtk_native_window_new (NULL);
+  GtkWidget *window = GTK_WIDGET (s);
+  gboolean compositor_frame = FALSE;
+#ifdef GDK_WINDOWING_WAYLAND
+  compositor_frame = GDK_IS_WAYLAND_DISPLAY (gtk_widget_get_display (window)) &&
+    spotifygtk_presentation_uses_compositor_frame (g_getenv ("XDG_CURRENT_DESKTOP"));
+#endif
+  /* The setting must be in place before the first Wayland configure. */
+  g_assert_cmpint (gtk_window_get_decorated (GTK_WINDOW (s)), ==, !compositor_frame);
+  gtk_window_present (GTK_WINDOW (s));
+  settle ();
+  GtkWidget *close = find_class (s->header_handle, "close");
+  g_assert_nonnull (close);
+  g_assert_true (gtk_widget_get_mapped (close));
+  graphene_rect_t r = bounds (close, window);
+  g_assert_cmpfloat (r.origin.x + r.size.width, <=, gtk_widget_get_width (window));
+  if (compositor_frame) {
+    GdkSurface *surface = gtk_native_get_surface (GTK_NATIVE (s));
+    double x, y;
+    gtk_native_get_surface_transform (GTK_NATIVE (s), &x, &y);
+    g_assert_cmpfloat (x, ==, 0);
+    g_assert_cmpfloat (y, ==, 0);
+    g_assert_cmpint (gdk_surface_get_width (surface), ==, gtk_widget_get_width (window));
+    g_assert_cmpint (gdk_surface_get_height (surface), ==, gtk_widget_get_height (window));
+  }
+  gtk_window_destroy (GTK_WINDOW (s));
+}
+
+static void
 test_narrow_panes (void)
 {
   SpotifyGtkNativeWindow *s = spotifygtk_native_window_new (NULL);
@@ -3905,6 +3936,7 @@ main (int argc, char **argv)
   g_test_add_func ("/ui/now-playing/queue-replacement", test_queue_replacement);
   g_test_add_func ("/ui/now-playing/queue-move", test_queue_move);
   g_test_add_func ("/ui/presentation/narrow-panes", test_narrow_panes);
+  g_test_add_func ("/ui/presentation/startup-frame", test_startup_frame);
   g_test_add_data_func ("/ui/reorder/light", GINT_TO_POINTER (880), test_playlist_drag);
   g_test_add_data_func ("/ui/reorder/dark", GINT_TO_POINTER (1300), test_playlist_drag);
   g_test_add_func ("/ui/tracks/duplicate-position", test_duplicate_track_position);
