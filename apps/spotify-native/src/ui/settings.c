@@ -14,6 +14,7 @@ struct _SpotifyGtkSettings {
   GObject parent_instance;
 
   SpotifyGtkTheme      theme;
+  SpotifyGtkAccent     accent;
   SpotifyGtkMediaMode  media_mode;
   SpotifyGtkSampleRate sample_rate;
   SpotifyGtkSampleFormat sample_format;
@@ -139,6 +140,8 @@ load (SpotifyGtkSettings *self)
   if (!g_key_file_load_from_file (kf, self->path, G_KEY_FILE_NONE, NULL))
     return;
 
+  gint accent = g_key_file_get_integer (kf, SETTINGS_GROUP, "accent", NULL);
+  self->accent = accent == SPOTIFYGTK_ACCENT_ORANGE ? SPOTIFYGTK_ACCENT_ORANGE : SPOTIFYGTK_ACCENT_BLUE;
   self->theme = (SpotifyGtkTheme)
     g_key_file_get_integer (kf, SETTINGS_GROUP, "theme", NULL);
   self->media_mode = (SpotifyGtkMediaMode)
@@ -325,6 +328,7 @@ save (SpotifyGtkSettings *self)
   g_autoptr(GKeyFile) kf = g_key_file_new ();
 
   g_key_file_set_integer (kf, SETTINGS_GROUP, "theme", self->theme);
+  g_key_file_set_integer (kf, SETTINGS_GROUP, "accent", self->accent);
   g_key_file_set_integer (kf, SETTINGS_GROUP, "media-mode", self->media_mode);
   g_key_file_set_integer (kf, SETTINGS_GROUP, "sample-rate", self->sample_rate);
   g_key_file_set_integer (kf, SETTINGS_GROUP, "sample-format", self->sample_format);
@@ -570,6 +574,7 @@ spotifygtk_settings_remove_local_directory (SpotifyGtkSettings *self,
     g_signal_emit (self, signals[CHANGED], 0);                                \
   }
 
+DEFINE_SETTING (accent, SpotifyGtkAccent, accent, SPOTIFYGTK_ACCENT_ORANGE)
 DEFINE_SETTING (theme,       SpotifyGtkTheme,      theme,       SPOTIFYGTK_THEME_DARK_PLUS)
 DEFINE_SETTING (media_mode,  SpotifyGtkMediaMode,  media_mode,  SPOTIFYGTK_MEDIA_NONE)
 DEFINE_SETTING (sample_rate, SpotifyGtkSampleRate, sample_rate, SPOTIFYGTK_SAMPLE_RATE_384000)

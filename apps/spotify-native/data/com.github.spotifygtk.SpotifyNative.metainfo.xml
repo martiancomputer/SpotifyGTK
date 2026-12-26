@@ -35,6 +35,12 @@
   <content_rating type="oars-1.1"/>
 
   <releases>
+    <release version="2.0.0" date="2026-12-26">
+      <description>
+        <p>Choose an app-wide Blue or Orange accent while playback indicators
+        remain green. Accent preferences apply immediately and persist across restarts.</p>
+      </description>
+    </release>
     <release version="1.1.10" date="2026-12-26">
       <description>
         <p>Expanded Search with artist and playlist results, refreshed Sleeve artwork,

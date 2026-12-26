@@ -28,6 +28,8 @@ test_online_lyrics_opt_in (void)
 
   g_autoptr(SpotifyGtkSettings) first =
     g_object_new (SPOTIFYGTK_TYPE_SETTINGS, NULL);
+  g_assert_cmpint (spotifygtk_settings_get_accent (first), ==, SPOTIFYGTK_ACCENT_BLUE);
+  spotifygtk_settings_set_accent (first, SPOTIFYGTK_ACCENT_ORANGE);
   g_assert_true (spotifygtk_settings_get_compact_mode (first));
   g_assert_true (spotifygtk_settings_get_show_playlists_separately (first));
   g_assert_true (spotifygtk_settings_get_page_crossfade (first));
@@ -83,6 +85,10 @@ test_online_lyrics_opt_in (void)
 
   g_autoptr(SpotifyGtkSettings) second =
     g_object_new (SPOTIFYGTK_TYPE_SETTINGS, NULL);
+  g_assert_cmpint (spotifygtk_settings_get_accent (second), ==, SPOTIFYGTK_ACCENT_ORANGE);
+  spotifygtk_settings_set_accent (second, 99);
+  g_assert_cmpint (spotifygtk_settings_get_accent (second), ==, SPOTIFYGTK_ACCENT_ORANGE);
+  spotifygtk_settings_set_accent (second, SPOTIFYGTK_ACCENT_BLUE);
   g_assert_cmpuint (spotifygtk_settings_get_volume (second), ==, 37);
   g_assert_cmpstr (spotifygtk_settings_get_shortcut (second, SPOTIFYGTK_SHORTCUT_SCALE_UP), ==, "<Control>F2");
   g_assert_cmpstr (spotifygtk_settings_get_shortcut (second, SPOTIFYGTK_SHORTCUT_SEARCH), ==, "<Control>F3");
@@ -121,6 +127,7 @@ test_online_lyrics_opt_in (void)
   spotifygtk_settings_set_resampler_mode (second, SPOTIFYGTK_RESAMPLER_POLYPHASE);
   g_autoptr(SpotifyGtkSettings) third =
     g_object_new (SPOTIFYGTK_TYPE_SETTINGS, NULL);
+  g_assert_cmpint (spotifygtk_settings_get_accent (third), ==, SPOTIFYGTK_ACCENT_BLUE);
   g_assert_cmpuint (spotifygtk_settings_get_volume (third), ==, 0);
   g_assert_cmpstr (spotifygtk_settings_get_shortcut (third, SPOTIFYGTK_SHORTCUT_SCALE_UP), ==, "<Control>plus");
   g_assert_cmpuint (spotifygtk_settings_get_frame_rate (third), ==, 0);

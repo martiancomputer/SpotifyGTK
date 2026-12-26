@@ -8646,11 +8646,13 @@ apply_theme (SpotifyGtkTheme theme)
 {
   static GtkCssProvider *provider = NULL;
   static gint applied_theme = -1;
+  static gint applied_accent = -1;
+  SpotifyGtkAccent accent = spotifygtk_settings_get_accent (spotifygtk_settings_get_default ());
   /* The settings singleton emits one generic "changed" signal. A scroll or
    * audio setting must not reload the display-wide provider: that dirties
    * every CSS node and can turn the next animated scroll into a full-tree
    * style-validation pass. */
-  if (provider && applied_theme == (gint) theme)
+  if (provider && applied_theme == (gint) theme && applied_accent == (gint) accent)
     return;
 
   /* Resolve app-owned symbols consistently across desktop icon themes. */
@@ -8665,9 +8667,19 @@ apply_theme (SpotifyGtkTheme theme)
                                                 GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
   }
 
-  g_autofree gchar *css = g_strconcat (palette_for (theme), theme_body, NULL);
+  gboolean dark = theme == SPOTIFYGTK_THEME_DARK || theme == SPOTIFYGTK_THEME_DARK_PLUS;
+  const gchar *color = accent == SPOTIFYGTK_ACCENT_ORANGE
+    ? (dark ? "#ff9e64" : "#a94000")
+    : (dark ? "#60a5fa" : "#2f6fed");
+  g_autofree gchar *accent_css = g_strdup_printf (
+    "@define-color accent_bg_color %s; @define-color accent_color %s;"
+    "@define-color accent_fg_color %s; @define-color selection %s;"
+    ".accent { color: %s; } .playback-indicator { color: #1db954; }",
+    color, color, dark ? "#000000" : "#ffffff", color, color);
+  g_autofree gchar *css = g_strconcat (palette_for (theme), theme_body, accent_css, NULL);
   gtk_css_provider_load_from_string (provider, css);
   applied_theme = (gint) theme;
+  applied_accent = (gint) accent;
   if (g_getenv ("SPOTIFY_SCROLL_STATS"))
     g_message ("style-profile: display theme provider reloaded theme=%d",
                (gint) theme);

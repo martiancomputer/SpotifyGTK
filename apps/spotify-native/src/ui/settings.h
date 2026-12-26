@@ -28,6 +28,11 @@ typedef enum {
   SPOTIFYGTK_THEME_DARK_PLUS,
 } SpotifyGtkTheme;
 
+typedef enum {
+  SPOTIFYGTK_ACCENT_BLUE,
+  SPOTIFYGTK_ACCENT_ORANGE,
+} SpotifyGtkAccent;
+
 /*
  * Persisted values 0 and 1 predate the third mode, so their numeric order is
  * intentionally preserved. PLAYBACK_ONLY keeps art solely in the Now Playing
@@ -91,6 +96,8 @@ SpotifyGtkMediaMode spotifygtk_settings_get_media_mode (SpotifyGtkSettings *self
 void                spotifygtk_settings_set_media_mode (SpotifyGtkSettings *self,
                                                         SpotifyGtkMediaMode mode);
 
+SpotifyGtkAccent spotifygtk_settings_get_accent (SpotifyGtkSettings *self);
+void spotifygtk_settings_set_accent (SpotifyGtkSettings *self, SpotifyGtkAccent value);
 SpotifyGtkTheme spotifygtk_settings_get_theme (SpotifyGtkSettings *self);
 void            spotifygtk_settings_set_theme (SpotifyGtkSettings *self,
                                                SpotifyGtkTheme theme);

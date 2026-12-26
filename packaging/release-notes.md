@@ -1,4 +1,8 @@
-# SpotifyGTK 1.1.10
+# SpotifyGTK 2.0.0
+
+Choose Blue or Orange in Settings → Interface → Accent color. The choice
+applies across the app and is saved between launches. Now Playing indicators
+remain green.
 
 This release brings the white Sleeve app icon, broader Search results, improved
 playlist editing, and fixes across playback, artwork, and window layout.
@@ -38,13 +42,13 @@ its bundled browser-launch helper.
 
 ## Downloads
 
-- `spotifygtk-1.1.10-release-linux-debian-x86-64.deb` includes the pinned GTK
+- `spotifygtk-2.0.0-release-linux-debian-x86-64.deb` includes the pinned GTK
   runtime. Other system libraries are supplied by the distribution.
-- `spotifygtk-1.1.10-release-linux-arch-x86-64.appimage` bundles the pinned GTK
+- `spotifygtk-2.0.0-release-linux-arch-x86-64.appimage` bundles the pinned GTK
   runtime.
-- `spotifygtk-1.1.10-release-windows-x86-64.msix` is signed with the SpotifyGTK
+- `spotifygtk-2.0.0-release-windows-x86-64.msix` is signed with the SpotifyGTK
   publisher certificate.
-- `spotifygtk-1.1.10-release-windows-x86-64.cer` is the public certificate needed
+- `spotifygtk-2.0.0-release-windows-x86-64.cer` is the public certificate needed
   for MSIX installation. Follow the Windows installation guide.
 
 Spotify streaming requires a Premium account. Spotify's explicit playback

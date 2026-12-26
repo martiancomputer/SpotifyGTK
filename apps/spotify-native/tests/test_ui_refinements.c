@@ -215,6 +215,42 @@ test_liked_sort_alignment (void)
 }
 
 static void
+test_accent_palette (void)
+{
+  SpotifyGtkSettings *settings = spotifygtk_settings_get_default ();
+  SpotifyGtkAccent original = spotifygtk_settings_get_accent (settings);
+  GtkWidget *window = gtk_window_new ();
+  GtkWidget *box = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 12);
+  GtkWidget *title = gtk_label_new ("Playing song");
+  gtk_widget_add_css_class (title, "accent");
+  GtkWidget *indicator = spotifygtk_playback_indicator_new ();
+  gtk_widget_set_visible (indicator, TRUE);
+  gtk_box_append (GTK_BOX (box), title);
+  gtk_box_append (GTK_BOX (box), indicator);
+  gtk_window_set_child (GTK_WINDOW (window), box);
+  gtk_window_present (GTK_WINDOW (window));
+  for (guint theme = 0; theme <= SPOTIFYGTK_THEME_DARK_PLUS; theme++) {
+    for (guint color = 0; color <= SPOTIFYGTK_ACCENT_ORANGE; color++) {
+      spotifygtk_settings_set_accent (settings, color);
+      apply_theme (theme);
+      settle ();
+      GdkRGBA actual, expected, green;
+      gboolean dark = theme == SPOTIFYGTK_THEME_DARK || theme == SPOTIFYGTK_THEME_DARK_PLUS;
+      gdk_rgba_parse (&expected, color == SPOTIFYGTK_ACCENT_ORANGE ?
+                       (dark ? "#ff9e64" : "#a94000") : (dark ? "#60a5fa" : "#2f6fed"));
+      gtk_widget_get_color (title, &actual);
+      g_assert_true (gdk_rgba_equal (&actual, &expected));
+      gtk_widget_get_color (indicator, &actual);
+      gdk_rgba_parse (&green, "#1db954");
+      g_assert_true (gdk_rgba_equal (&actual, &green));
+    }
+  }
+  spotifygtk_settings_set_accent (settings, original);
+  apply_theme (SPOTIFYGTK_THEME_DARK_PLUS);
+  gtk_window_destroy (GTK_WINDOW (window));
+}
+
+static void
 test_mixed_search (void)
 {
   const gchar *json =
@@ -4462,6 +4498,7 @@ main (int argc, char **argv)
   g_test_add_func ("/ui/library/local-empty-and-create", test_library_local_empty_and_create_position);
   g_test_add_func ("/ui/search/shelf-replacement",
                    test_search_shelf_replacement);
+  g_test_add_func ("/ui/appearance/accent", test_accent_palette);
   g_test_add_func ("/ui/search/mixed", test_mixed_search);
   g_test_add_func ("/ui/search/shelf-clearance", test_search_shelf_clearance);
   g_test_add_func ("/ui/search/result-geometry", test_search_result_geometry);

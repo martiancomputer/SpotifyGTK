@@ -430,6 +430,20 @@ build_dropdown (const gchar * const *options, guint selected, gboolean enabled)
 /* === Handlers === */
 
 static void
+on_accent_changed (GtkDropDown *dropdown, GParamSpec *pspec, gpointer data)
+{
+  SpotifyGtkSettingsPage *self = data;
+  spotifygtk_settings_set_accent (self->settings, gtk_drop_down_get_selected (dropdown));
+  (void) pspec;
+}
+
+static void
+sync_accent (SpotifyGtkSettings *settings, GtkDropDown *dropdown)
+{
+  gtk_drop_down_set_selected (dropdown, spotifygtk_settings_get_accent (settings));
+}
+
+static void
 on_media_mode_changed (GtkDropDown *dropdown, GParamSpec *pspec, gpointer user_data)
 {
   SpotifyGtkSettingsPage *self = user_data;
@@ -1261,6 +1275,12 @@ spotifygtk_settings_page_init (SpotifyGtkSettingsPage *self)
   /* Canonical order on every platform and theme: appearance first, other
    * interface controls next, and the compact keybind manager last. */
   gtk_box_append (GTK_BOX (interface_group), build_theme_selector (self));
+  static const gchar * const accents[] = { "Blue", "Orange", NULL };
+  GtkWidget *accent = build_dropdown (accents, spotifygtk_settings_get_accent (self->settings), TRUE);
+  gtk_box_append (GTK_BOX (interface_group),
+    build_row ("Accent color", "Applies throughout the app. Playback indicators stay green.", accent));
+  g_signal_connect (accent, "notify::selected", G_CALLBACK (on_accent_changed), self);
+  g_signal_connect_object (self->settings, "changed", G_CALLBACK (sync_accent), accent, 0);
   build_presentation_settings (self, interface_group);
   g_signal_connect_object (self->settings, "changed", G_CALLBACK (sync_interface_scale), self, 0);
 
