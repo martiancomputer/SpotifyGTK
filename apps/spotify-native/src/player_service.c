@@ -623,6 +623,17 @@ spotifygtk_player_service_prepare_next_uri (SpotifyNativePlayerService *self,
                                             const gchar *track_uri, GError **error)
 {
   g_return_val_if_fail (SPOTIFYGTK_IS_PLAYER_SERVICE (self), FALSE);
+  /* A queue edit can replace the next producer while the current slot
+   * is still playing. Stop just the prepared track. start_uri_internal's
+   * ordinary switch path would flush the listener's current song too. */
+  if (self->task && self->control && active_control (self) != self->control) {
+    g_free (self->pending_uri);
+    self->pending_uri = g_strdup (track_uri);
+    self->pending_continuation = FALSE;
+    g_cancellable_cancel (self->cancellable);
+    spotifygtk_native_engine_control_resume (self->control);
+    return TRUE;
+  }
   return start_uri_internal (self, track_uri, TRUE, FALSE, error);
 }
 

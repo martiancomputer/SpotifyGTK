@@ -31,7 +31,13 @@ struct _SpotifyGtkNowPlayingPanel {
   GtkLabel *artist_label;
   SpotifyNativeTrack *navigation_track;
   GtkLabel *queue_heading;    /* "Next Up"; hidden when the queue is empty */
-  GtkListBox *queue_list;
+  GtkListView *queue_list;
+  GListStore *queue_rows;
+  guint drag_from, drop_at;
+  GtkWidget *drop_hint;
+  double drag_x, drag_y;
+  guint drag_tick;
+  gint64 drag_frame;
   GtkStack   *content_stack;
   GtkLabel   *lyrics_status;
   GtkButton  *lyrics_retry;
@@ -120,7 +126,9 @@ lyrics_request_current (LyricsRequest *request,
 
 G_DEFINE_FINAL_TYPE (SpotifyGtkNowPlayingPanel, spotifygtk_now_playing_panel, GTK_TYPE_BOX)
 
-enum { COLLAPSE_REQUESTED, CONTEXT_REQUESTED, N_SIGNALS };
+enum { COLLAPSE_REQUESTED, CONTEXT_REQUESTED, QUEUE_MOVE, N_SIGNALS };
+static GtkWidget *build_queue_list (SpotifyGtkNowPlayingPanel *self);
+static void queue_drag_clear (SpotifyGtkNowPlayingPanel *self);
 static guint signals[N_SIGNALS];
 static void on_lyrics_setting_changed (SpotifyGtkSettings *settings,
                                        gpointer user_data);
@@ -149,6 +157,8 @@ static void
 spotifygtk_now_playing_panel_dispose (GObject *object)
 {
   SpotifyGtkNowPlayingPanel *self = SPOTIFYGTK_NOW_PLAYING_PANEL (object);
+  if (self->queue_rows) queue_drag_clear (self);
+  g_clear_object (&self->queue_rows);
   if (self->cover_request) g_cancellable_cancel (self->cover_request);
   g_clear_object (&self->cover_request);
   g_clear_pointer (&self->requested_cover, g_free);
@@ -184,6 +194,8 @@ spotifygtk_now_playing_panel_class_init (SpotifyGtkNowPlayingPanelClass *klass)
   GObjectClass *object_class = G_OBJECT_CLASS (klass);
   object_class->dispose = spotifygtk_now_playing_panel_dispose;
 
+  signals[QUEUE_MOVE] = g_signal_new ("queue-move", G_TYPE_FROM_CLASS (klass),
+    G_SIGNAL_RUN_LAST, 0, NULL, NULL, NULL, G_TYPE_NONE, 2, G_TYPE_UINT, G_TYPE_UINT);
   signals[COLLAPSE_REQUESTED] = g_signal_new ("collapse-requested",
     G_TYPE_FROM_CLASS (klass), G_SIGNAL_RUN_LAST, 0, NULL, NULL, NULL,
     G_TYPE_NONE, 0);
@@ -610,11 +622,7 @@ spotifygtk_now_playing_panel_init (SpotifyGtkNowPlayingPanel *self)
                                   GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
   gtk_scrolled_window_set_overlay_scrolling (GTK_SCROLLED_WINDOW (queue_scroller), FALSE);
 
-  self->queue_list = GTK_LIST_BOX (gtk_list_box_new ());
-  gtk_list_box_set_selection_mode (self->queue_list, GTK_SELECTION_NONE);
-  gtk_widget_set_margin_top (GTK_WIDGET (self->queue_list), 8);
-  gtk_scrolled_window_set_child (GTK_SCROLLED_WINDOW (queue_scroller),
-                                 GTK_WIDGET (self->queue_list));
+  gtk_scrolled_window_set_child (GTK_SCROLLED_WINDOW (queue_scroller), build_queue_list (self));
   gtk_box_append (GTK_BOX (queue_box), queue_scroller);
   gtk_stack_add_titled (self->content_stack, queue_box, "queue", "Queue");
 
@@ -1269,100 +1277,225 @@ spotifygtk_now_playing_panel_set_progress (SpotifyGtkNowPlayingPanel *self,
   (void) duration_ms;
 }
 
-void
-spotifygtk_now_playing_panel_set_queue (SpotifyGtkNowPlayingPanel *self, JsonArray *tracks)
+static void
+queue_setup (GtkSignalListItemFactory *factory, GtkListItem *item, gpointer data)
 {
-  g_return_if_fail (SPOTIFYGTK_IS_NOW_PLAYING_PANEL (self));
-
-  /* Clear existing */
-  GtkWidget *child;
-  while ((child = gtk_widget_get_first_child (GTK_WIDGET (self->queue_list))))
-    gtk_list_box_remove (self->queue_list, child);
-
-  if (!tracks) return;
-
-  for (guint i = 0; i < json_array_get_length (tracks); i++) {
-    JsonObject *track = json_array_get_object_element (tracks, i);
-    const gchar *name = json_object_get_string_member_with_default (track, "name", "");
-
-    GtkWidget *row = gtk_list_box_row_new ();
-    gtk_widget_add_css_class (row, "list-row");
-
-    GtkWidget *box = gtk_box_new (GTK_ORIENTATION_VERTICAL, 2);
-    gtk_widget_set_margin_start (box, 12);
-    gtk_widget_set_margin_end (box, 12);
-    gtk_widget_set_margin_top (box, 12);
-    gtk_widget_set_margin_bottom (box, 12);
-
-    GtkWidget *label = gtk_label_new (name);
-    gtk_widget_add_css_class (label, "normal-text");
-    gtk_label_set_xalign (GTK_LABEL (label), 0.0);
+  GtkWidget *box = gtk_box_new (GTK_ORIENTATION_VERTICAL, 2);
+  gtk_widget_add_css_class (box, "queue-row");
+  gtk_widget_add_css_class (box, "list-row");
+  for (int i = 0; i < 2; i++) {
+    GtkWidget *label = gtk_label_new (NULL);
+    gtk_widget_add_css_class (label, i ? "dim-text" : "normal-text");
+    gtk_label_set_xalign (GTK_LABEL (label), 0);
     gtk_label_set_ellipsize (GTK_LABEL (label), PANGO_ELLIPSIZE_END);
     gtk_box_append (GTK_BOX (box), label);
-
-    gtk_list_box_row_set_child (GTK_LIST_BOX_ROW (row), box);
-    gtk_list_box_append (self->queue_list, row);
   }
+  g_object_set_data (G_OBJECT (box), "queue-item", item);
+  gtk_list_item_set_activatable (item, FALSE);
+  gtk_list_item_set_child (item, box);
+  (void) factory; (void) data;
+}
+
+static void
+queue_bind (GtkSignalListItemFactory *factory, GtkListItem *item, gpointer data)
+{
+  GtkStringObject *song = gtk_list_item_get_item (item);
+  GtkWidget *box = gtk_list_item_get_child (item);
+  const gchar *artist = g_object_get_data (G_OBJECT (song), "artist");
+  gtk_label_set_text (GTK_LABEL (gtk_widget_get_first_child (box)), gtk_string_object_get_string (song));
+  GtkWidget *subtitle = gtk_widget_get_last_child (box);
+  gtk_label_set_text (GTK_LABEL (subtitle), artist ? artist : "");
+  gtk_widget_set_visible (subtitle, artist && *artist);
+  (void) factory; (void) data;
+}
+
+static void
+queue_hint_clear (SpotifyGtkNowPlayingPanel *self)
+{
+  if (self->drop_hint) {
+    gtk_widget_remove_css_class (self->drop_hint, "insert-above");
+    gtk_widget_remove_css_class (self->drop_hint, "insert-below");
+    g_clear_object (&self->drop_hint);
+  }
+  self->drop_at = GTK_INVALID_LIST_POSITION;
+}
+
+static void
+queue_drag_clear (SpotifyGtkNowPlayingPanel *self)
+{
+  queue_hint_clear (self);
+  self->drag_from = GTK_INVALID_LIST_POSITION;
+  if (self->drag_tick) {
+    gtk_widget_remove_tick_callback (GTK_WIDGET (self->queue_list), self->drag_tick);
+    self->drag_tick = 0;
+    gtk_widget_set_cursor (GTK_WIDGET (self->queue_list), NULL);
+  }
+  self->drag_frame = 0;
+}
+
+/* Position, not URI, identifies an occurrence. Resolve it against mapped
+ * rows each time the viewport moves, including under a stationary pointer. */
+static GtkListItem *
+queue_pick (GtkWidget *view, double x, double y)
+{
+  GtkWidget *hit = gtk_widget_pick (view, x, y, GTK_PICK_DEFAULT);
+  for (; hit && hit != view; hit = gtk_widget_get_parent (hit)) {
+    GtkListItem *item = g_object_get_data (G_OBJECT (hit), "queue-item");
+    if (item) return item;
+  }
+  return NULL;
+}
+
+static void
+queue_hint (SpotifyGtkNowPlayingPanel *self)
+{
+  GtkWidget *view = GTK_WIDGET (self->queue_list);
+  GtkListItem *item = queue_pick (view, self->drag_x, self->drag_y);
+  graphene_rect_t bounds;
+  if (!item || !gtk_widget_compute_bounds (gtk_list_item_get_child (item), view, &bounds)) {
+    queue_hint_clear (self);
+    return;
+  }
+  guint pos = gtk_list_item_get_position (item);
+  gboolean below = self->drag_y >= bounds.origin.y + bounds.size.height / 2;
+  guint at = pos + below;
+  /* Both halves of a gap draw the same edge, as on the playlist page. */
+  if (below) {
+    GtkListItem *next = queue_pick (view, self->drag_x, bounds.origin.y + bounds.size.height + 1);
+    if (next && gtk_list_item_get_position (next) == at) {
+      item = next;
+      below = FALSE;
+    }
+  }
+  GtkWidget *row = gtk_list_item_get_child (item);
+  const gchar *style = below ? "insert-below" : "insert-above";
+  if (self->drop_hint == row && self->drop_at == at && gtk_widget_has_css_class (row, style))
+    return;
+  queue_hint_clear (self);
+  self->drop_at = at;
+  self->drop_hint = g_object_ref (row);
+  gtk_widget_add_css_class (row, style);
+}
+
+static gboolean
+queue_edge_scroll (GtkWidget *view, GdkFrameClock *clock, gpointer data)
+{
+  SpotifyGtkNowPlayingPanel *self = data;
+  GtkAdjustment *adj = gtk_scrollable_get_vadjustment (GTK_SCROLLABLE (view));
+  if (spotifygtk_drag_scroll_edge (view, clock, adj, self->drag_y, &self->drag_frame))
+    queue_hint (self);
+  return G_SOURCE_CONTINUE;
+}
+
+static void
+queue_drag_begin (GtkGestureDrag *gesture, double x, double y, SpotifyGtkNowPlayingPanel *self)
+{
+  queue_drag_clear (self);
+  GtkListItem *item = queue_pick (GTK_WIDGET (self->queue_list), x, y);
+  if (!item || g_list_model_get_n_items (G_LIST_MODEL (self->queue_rows)) < 2) {
+    gtk_gesture_set_state (GTK_GESTURE (gesture), GTK_EVENT_SEQUENCE_DENIED);
+    return;
+  }
+  self->drag_from = gtk_list_item_get_position (item);
+}
+
+static void
+queue_drag_update (GtkGestureDrag *gesture, double dx, double dy, SpotifyGtkNowPlayingPanel *self)
+{
+  GtkWidget *view = GTK_WIDGET (self->queue_list);
+  double x, y;
+  if (self->drag_from == GTK_INVALID_LIST_POSITION ||
+      !gtk_gesture_drag_get_start_point (gesture, &x, &y)) return;
+  if (!self->drag_tick) {
+    if (!gtk_drag_check_threshold (view, 0, 0, dx, dy) ||
+        !gtk_gesture_set_state (GTK_GESTURE (gesture), GTK_EVENT_SEQUENCE_CLAIMED)) return;
+    self->drag_tick = gtk_widget_add_tick_callback (view, queue_edge_scroll, self, NULL);
+    gtk_widget_set_cursor_from_name (view, "grabbing");
+  }
+  self->drag_x = x + dx;
+  self->drag_y = y + dy;
+  queue_hint (self);
+}
+
+static void
+queue_drag_end (GtkGestureDrag *gesture, double dx, double dy, SpotifyGtkNowPlayingPanel *self)
+{
+  if (self->drag_tick) queue_drag_update (gesture, dx, dy, self);
+  guint from = self->drag_from, to = self->drop_at;
+  queue_drag_clear (self);
+  if (from == GTK_INVALID_LIST_POSITION || to == GTK_INVALID_LIST_POSITION) return;
+  if (to > from) to--;
+  if (from != to) g_signal_emit (self, signals[QUEUE_MOVE], 0, from, to);
+}
+
+static GtkWidget *
+build_queue_list (SpotifyGtkNowPlayingPanel *self)
+{
+  self->queue_rows = g_list_store_new (GTK_TYPE_STRING_OBJECT);
+  GtkNoSelection *selection = gtk_no_selection_new (G_LIST_MODEL (g_object_ref (self->queue_rows)));
+  GtkListItemFactory *factory = gtk_signal_list_item_factory_new ();
+  g_signal_connect (factory, "setup", G_CALLBACK (queue_setup), NULL);
+  g_signal_connect (factory, "bind", G_CALLBACK (queue_bind), NULL);
+  GtkWidget *view = gtk_list_view_new (GTK_SELECTION_MODEL (selection), factory);
+  self->queue_list = GTK_LIST_VIEW (view);
+  gtk_widget_add_css_class (view, "queue-list");
+  gtk_widget_set_margin_top (view, 8);
+  GtkGesture *drag = gtk_gesture_drag_new ();
+  gtk_event_controller_set_propagation_phase (GTK_EVENT_CONTROLLER (drag), GTK_PHASE_CAPTURE);
+  g_signal_connect_object (drag, "drag-begin", G_CALLBACK (queue_drag_begin), self, 0);
+  g_signal_connect_object (drag, "drag-update", G_CALLBACK (queue_drag_update), self, 0);
+  g_signal_connect_object (drag, "drag-end", G_CALLBACK (queue_drag_end), self, 0);
+  g_signal_connect_object (drag, "cancel", G_CALLBACK (queue_drag_clear), self, G_CONNECT_SWAPPED);
+  g_signal_connect_object (view, "unmap", G_CALLBACK (queue_drag_clear), self, G_CONNECT_SWAPPED);
+  gtk_widget_add_controller (view, GTK_EVENT_CONTROLLER (drag));
+  queue_drag_clear (self);
+  return view;
+}
+
+static gboolean
+queue_matches (GListStore *rows, guint pos, const SpotifyNativeTrack *track)
+{
+  g_autoptr(GtkStringObject) row = g_list_model_get_item (G_LIST_MODEL (rows), pos);
+  return !g_strcmp0 (gtk_string_object_get_string (row), track->name ? track->name : "Unknown track") &&
+         !g_strcmp0 (g_object_get_data (G_OBJECT (row), "artist"), track->artists);
 }
 
 void
-spotifygtk_now_playing_panel_set_native_queue (SpotifyGtkNowPlayingPanel *self,
-                                               GPtrArray *tracks)
+spotifygtk_now_playing_panel_set_native_queue (SpotifyGtkNowPlayingPanel *self, GPtrArray *tracks)
 {
   g_return_if_fail (SPOTIFYGTK_IS_NOW_PLAYING_PANEL (self));
-
-  GtkWidget *child = gtk_widget_get_first_child (GTK_WIDGET (self->queue_list));
+  queue_drag_clear (self);
+  guint old = g_list_model_get_n_items (G_LIST_MODEL (self->queue_rows));
   guint n = tracks ? tracks->len : 0;
   gtk_widget_set_visible (GTK_WIDGET (self->queue_heading), n > 0);
+  /* Keep the shared prefix and suffix (usual append or automatic advance).
+   * Only visible rows get widgets. Never retain the caller's track pointers. */
+  guint start = 0, tail = 0;
+  while (start < MIN (old, n) && queue_matches (self->queue_rows, start, tracks->pdata[start])) start++;
+  while (tail < MIN (old, n) - start &&
+         queue_matches (self->queue_rows, old - tail - 1, tracks->pdata[n - tail - 1])) tail++;
+  if (start + tail == n && n == old) return;
+  g_autoptr(GPtrArray) slots = g_ptr_array_new_with_free_func (g_object_unref);
+  for (guint i = start; i < n - tail; i++) {
+    const SpotifyNativeTrack *t = tracks->pdata[i];
+    GtkStringObject *slot = gtk_string_object_new (t->name ? t->name : "Unknown track");
+    g_object_set_data_full (G_OBJECT (slot), "artist", g_strdup (t->artists), g_free);
+    g_ptr_array_add (slots, slot);
+  }
+  g_list_store_splice (self->queue_rows, start, old - start - tail, slots->pdata, slots->len);
+}
 
-  /* Rows created by the legacy JSON setter have a different layout. */
-  if (child && !g_object_get_data (G_OBJECT (child), "queue-title")) {
-    gtk_list_box_remove_all (self->queue_list);
-    child = NULL;
+void
+spotifygtk_now_playing_panel_set_queue (SpotifyGtkNowPlayingPanel *self, JsonArray *tracks)
+{
+  g_autoptr(GPtrArray) rows = g_ptr_array_new_with_free_func (g_free);
+  for (guint i = 0; tracks && i < json_array_get_length (tracks); i++) {
+    JsonObject *obj = json_array_get_object_element (tracks, i);
+    SpotifyNativeTrack *track = g_new0 (SpotifyNativeTrack, 1);
+    track->name = (gchar *) json_object_get_string_member_with_default (obj, "name", "");
+    g_ptr_array_add (rows, track);
   }
-  /* The queue is a bounded list of non-interactive labels. Keep the slots
-   * across track changes and only create or destroy rows when its size changes. */
-  for (guint i = 0; i < n; i++) {
-    const SpotifyNativeTrack *track = tracks->pdata[i];
-    if (!track) continue;
-    GtkWidget *name, *artist;
-    if (child) {
-      name = g_object_get_data (G_OBJECT (child), "queue-title");
-      artist = g_object_get_data (G_OBJECT (child), "queue-artist");
-      child = gtk_widget_get_next_sibling (child);
-    } else {
-      GtkWidget *row = gtk_list_box_row_new ();
-      gtk_widget_add_css_class (row, "list-row");
-      gtk_list_box_row_set_activatable (GTK_LIST_BOX_ROW (row), FALSE);
-      GtkWidget *box = gtk_box_new (GTK_ORIENTATION_VERTICAL, 2);
-      gtk_widget_set_margin_start (box, 12);
-      gtk_widget_set_margin_end (box, 12);
-      gtk_widget_set_margin_top (box, 8);
-      gtk_widget_set_margin_bottom (box, 8);
-      name = gtk_label_new (NULL);
-      artist = gtk_label_new (NULL);
-      gtk_widget_add_css_class (name, "normal-text");
-      gtk_widget_add_css_class (artist, "dim-text");
-      gtk_label_set_xalign (GTK_LABEL (name), 0.0);
-      gtk_label_set_xalign (GTK_LABEL (artist), 0.0);
-      gtk_label_set_ellipsize (GTK_LABEL (name), PANGO_ELLIPSIZE_END);
-      gtk_label_set_ellipsize (GTK_LABEL (artist), PANGO_ELLIPSIZE_END);
-      gtk_box_append (GTK_BOX (box), name);
-      gtk_box_append (GTK_BOX (box), artist);
-      gtk_list_box_row_set_child (GTK_LIST_BOX_ROW (row), box);
-      g_object_set_data (G_OBJECT (row), "queue-title", name);
-      g_object_set_data (G_OBJECT (row), "queue-artist", artist);
-      gtk_list_box_append (self->queue_list, row);
-    }
-    gtk_label_set_text (GTK_LABEL (name), track->name ? track->name : "Unknown track");
-    gtk_label_set_text (GTK_LABEL (artist), track->artists ? track->artists : "");
-    gtk_widget_set_visible (artist, track->artists && *track->artists);
-  }
-  while (child) {
-    GtkWidget *next = gtk_widget_get_next_sibling (child);
-    gtk_list_box_remove (self->queue_list, child);
-    child = next;
-  }
+  spotifygtk_now_playing_panel_set_native_queue (self, rows);
 }
 
 static void

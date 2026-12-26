@@ -21,6 +21,17 @@ Other albums and artists containing the song remain unmarked. Pausing freezes
 the bars; changing the source or stopping playback updates them across Home,
 Search, and Library.
 
+## Next Up
+
+Right-click a playlist or album and choose **Add to Queue** to append its
+songs in order, including repeated tracks. This adds them to SpotifyGTK’s
+local queue without starting playback. Open **Queue** and drag a row to
+move it. The line marks its new position. Hold near the top or bottom to
+scroll. Reordering Next Up leaves the source playlist unchanged.
+
+At narrow window sizes the sidebar and Now Playing share the available
+space. Opening one hides the other. The menu and queue buttons reopen them.
+
 ## Library and playlists
 
 Use Library to browse saved albums, EPs, singles, playlists, local files, and

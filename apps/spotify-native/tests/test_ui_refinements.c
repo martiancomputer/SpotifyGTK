@@ -1713,24 +1713,35 @@ static void
 test_queue_replacement (void)
 {
   g_autoptr(SpotifyGtkNowPlayingPanel) panel = g_object_ref_sink (spotifygtk_now_playing_panel_new ());
+  GtkWidget *window = gtk_window_new ();
+  gtk_window_set_default_size (GTK_WINDOW (window), 340, 850);
+  gtk_window_set_child (GTK_WINDOW (window), GTK_WIDGET (panel));
+  spotifygtk_now_playing_panel_show_view (panel, FALSE);
+  gtk_window_present (GTK_WINDOW (window));
   SpotifyNativeTrack a = { .name = "First song", .artists = "First artist" };
   SpotifyNativeTrack b = { .name = "Next song" };
   g_autoptr(GPtrArray) queue = g_ptr_array_new ();
   g_ptr_array_add (queue, &a);
   g_ptr_array_add (queue, &b);
   spotifygtk_now_playing_panel_set_native_queue (panel, queue);
-  GtkWidget *title = find_label (GTK_WIDGET (panel), a.name);
+  settle ();
+  g_assert_nonnull (find_label (GTK_WIDGET (panel), a.name));
+  /* The remaining model item keeps its own row when the head is removed. */
+  GtkWidget *title = find_label (GTK_WIDGET (panel), b.name);
   g_assert_nonnull (title);
   g_ptr_array_remove_index (queue, 0);
   spotifygtk_now_playing_panel_set_native_queue (panel, queue);
+  settle ();
   g_assert_true (title == find_label (GTK_WIDGET (panel), b.name));
   g_assert_null (find_label (GTK_WIDGET (panel), a.artists));
   g_ptr_array_insert (queue, 0, &a);
   spotifygtk_now_playing_panel_set_native_queue (panel, queue);
+  settle ();
   g_assert_true (gtk_widget_get_visible (find_label (GTK_WIDGET (panel), a.artists)));
   spotifygtk_now_playing_panel_set_native_queue (panel, NULL);
   g_assert_null (find_label (GTK_WIDGET (panel), b.name));
   g_assert_false (gtk_widget_get_visible (find_label (GTK_WIDGET (panel), "Next Up")));
+  gtk_window_destroy (GTK_WINDOW (window));
 }
 
 static void
@@ -1876,9 +1887,9 @@ select_playlist_option (SpotifyGtkNativeWindow *window, const gchar *choice)
   settle ();
   GtkWidget *popup = find_type (button, GTK_TYPE_POPOVER);
   g_assert_nonnull (popup);
-  g_assert_nonnull (button_for (popup, "Rename playlist…"));
-  g_assert_nonnull (button_for (popup, "Change cover…"));
-  g_assert_nonnull (button_for (popup, "Delete playlist…"));
+  g_assert_nonnull (button_for (popup, "Rename playlist"));
+  g_assert_nonnull (button_for (popup, "Change cover"));
+  g_assert_nonnull (button_for (popup, "Delete playlist"));
   save_preview (popup, "playlist-options.png");
   g_signal_emit_by_name (button_for (popup, choice), "clicked");
   settle ();
@@ -1963,7 +1974,7 @@ test_notices (void)
   }
   g_signal_emit_by_name (window->order_notice->action, "clicked");
   g_assert_false (gtk_widget_get_visible (window->order_notice->box));
-  select_playlist_option (window, "Delete playlist…");
+  select_playlist_option (window, "Delete playlist");
   AdwAlertDialog *alert = ADW_ALERT_DIALOG (adw_application_window_get_visible_dialog (
     ADW_APPLICATION_WINDOW (window)));
   g_assert_nonnull (alert);
@@ -1995,7 +2006,7 @@ test_notices (void)
   g_assert_false (gtk_widget_get_visible (window->playback_notice->box));
   spotifygtk_settings_set_compact_mode (settings, TRUE);
   settle ();
-  select_playlist_option (window, "Rename playlist…");
+  select_playlist_option (window, "Rename playlist");
   alert = ADW_ALERT_DIALOG (adw_application_window_get_visible_dialog (ADW_APPLICATION_WINDOW (window)));
   GtkWidget *name = adw_alert_dialog_get_extra_child (alert);
   g_assert_cmpstr (gtk_editable_get_text (GTK_EDITABLE (name)), ==, "Dusk Signal");
@@ -2003,7 +2014,7 @@ test_notices (void)
   g_signal_emit_by_name (button_for (GTK_WIDGET (alert), "Rename"), "clicked");
   settle ();
   g_assert_cmpstr (spotifygtk_context_page_title (window->context_page), ==, "Updated title");
-  select_playlist_option (window, "Change cover…");
+  select_playlist_option (window, "Change cover");
   AdwDialog *editor = adw_application_window_get_visible_dialog (ADW_APPLICATION_WINDOW (window));
   g_assert_true (SPOTIFYGTK_IS_PLAYLIST_CREATE_DIALOG (editor));
   adw_dialog_close (editor);
@@ -2015,7 +2026,7 @@ test_notices (void)
   g_autoptr(GdkTexture) cover = gdk_memory_texture_new (1, 1, GDK_MEMORY_R8G8B8A8, pixel, 4);
   spotifygtk_context_page_load (window->context_page, uri, "Updated title", "Playlist", NULL, cover);
   settle ();
-  select_playlist_option (window, "Delete playlist…");
+  select_playlist_option (window, "Delete playlist");
   alert = ADW_ALERT_DIALOG (adw_application_window_get_visible_dialog (ADW_APPLICATION_WINDOW (window)));
   g_assert_nonnull (strstr (adw_alert_dialog_get_heading (alert), "Updated title"));
   GtkWidget *thumb = find_type (adw_alert_dialog_get_extra_child (alert), GTK_TYPE_PICTURE);
@@ -2547,6 +2558,95 @@ move_to_widget (GtkWidget *widget, const gchar *action, const gchar *button)
   gint status;
   g_assert_true (g_spawn_command_line_sync (command, NULL, NULL, &status, NULL));
   g_assert_cmpint (status, ==, 0);
+}
+
+static void
+test_queue_move (void)
+{
+  SpotifyGtkNativeWindow *window = spotifygtk_native_window_new (NULL);
+  gtk_widget_set_visible (window->login_gate, FALSE);
+  gtk_window_set_default_size (GTK_WINDOW (window), 1280, 900);
+  gtk_window_set_title (GTK_WINDOW (window), "SpotifyGTK playlist submenu fixture");
+  spotifygtk_now_playing_panel_show_view (window->now_playing_panel, FALSE);
+  GtkWidget *panel = GTK_WIDGET (window->now_playing_panel);
+  g_autofree gchar *uri = spotifygtk_device_playlists_create (window->device_playlists, "Queue test");
+  SpotifyNativeTrack a = { .uri = "local:track:repeat", .name = "First copy", .artists = "Artist A" };
+  SpotifyNativeTrack b = { .uri = "spotify:track:middle", .name = "Middle song", .artists = "Artist B" };
+  SpotifyNativeTrack c = { .uri = "local:track:repeat", .name = "Second copy", .artists = "Artist C" };
+  g_assert_true (spotifygtk_device_playlists_add (window->device_playlists, uri, &a));
+  g_assert_true (spotifygtk_device_playlists_add (window->device_playlists, uri, &b));
+  g_assert_true (spotifygtk_device_playlists_add (window->device_playlists, uri, &c));
+  window->current_track_uri = g_strdup ("local:track:playing");
+  window->last_position_ms = 43210;
+  g_signal_emit_by_name (window->playlists_grid, "album-add-to-queue", uri);
+  g_assert_cmpuint (window->user_queue->length, ==, 3);
+  g_assert_cmpstr (((SpotifyNativeTrack *)g_queue_peek_tail (window->user_queue))->name, ==, c.name);
+  gtk_window_present (GTK_WINDOW (window));
+  settle ();
+  GtkWidget *view = find_class (panel, "queue-list");
+  g_assert_nonnull (view);
+  GtkWidget *src = find_label (view, c.name);
+  GtkWidget *dst = find_label (view, a.name);
+  g_assert_nonnull (src);
+  g_assert_nonnull (dst);
+  if (g_getenv ("SPOTIFYGTK_TEST_REAL_POINTER")) {
+    move_to_widget (src, "mousedown", "1");
+    settle ();
+    move_to_widget (src, "mousemove_relative --", "18 -12");
+    settle ();
+    move_to_widget (dst, "mousemove_relative --", "0 -4");
+    settle ();
+    g_assert_nonnull (find_class (view, "insert-above"));
+    save_preview (GTK_WIDGET (window), "drag-next-up.png");
+    g_assert_true (g_spawn_command_line_sync ("xdotool mouseup 1", NULL, NULL, NULL, NULL));
+    settle ();
+  } else g_signal_emit_by_name (panel, "queue-move", 2u, 0u);
+  g_assert_cmpstr (((SpotifyNativeTrack *)g_queue_peek_head (window->user_queue))->name, ==, c.name);
+  g_assert_null (find_class (view, "insert-above"));
+  g_signal_emit_by_name (panel, "queue-move", 0u, 2u);
+  g_assert_cmpstr (((SpotifyNativeTrack *)g_queue_peek_head (window->user_queue))->name, ==, a.name);
+  g_autoptr(GPtrArray) source = spotifygtk_device_playlists_tracks (window->device_playlists, uri, NULL);
+  g_assert_cmpstr (((SpotifyNativeTrack *)source->pdata[0])->name, ==, a.name);
+
+  window->play_context = g_ptr_array_new_with_free_func ((GDestroyNotify)spotifygtk_native_track_free);
+  for (int i = 0; i < 3; i++) {
+    SpotifyNativeTrack song = { .uri = "spotify:track:context", .name = i == 0 ? "Playing" : i == 1 ? "One" : "Two" };
+    g_ptr_array_add (window->play_context, spotifygtk_native_track_copy (&song));
+  }
+  window->context_index = 0;
+  window->shuffle = FALSE;
+  rebuild_order (window, 0);
+  refresh_transport_and_queue (window);
+  g_signal_emit_by_name (panel, "queue-move", 4u, 3u);
+  g_assert_cmpuint (g_array_index (window->order, guint, 1), ==, 2);
+  g_signal_emit_by_name (panel, "queue-move", 3u, 0u);
+  g_assert_cmpstr (((SpotifyNativeTrack *)g_queue_peek_head (window->user_queue))->name, ==, "Two");
+  g_assert_cmpuint (g_array_index (window->order, guint, 1), ==, 1);
+  g_assert_cmpuint (window->play_context->len, ==, 3);
+  g_assert_cmpstr (window->current_track_uri, ==, "local:track:playing");
+  g_assert_cmpint (window->last_position_ms, ==, 43210);
+  /* Complete a long Spotify read after another add. No display cap or
+   * playlist-page limit should truncate the queue or change click order. */
+  QueueAddition *add = g_new0 (QueueAddition, 1);
+  add->uri = g_strdup ("spotify:playlist:fixture");
+  g_queue_push_tail (&window->queue_additions, add);
+  window->queue_read = g_cancellable_new ();
+  on_list_add_to_queue (NULL, &c, window);
+  g_autoptr(GTask) task = g_task_new (window->session, window->queue_read, NULL, NULL);
+  GPtrArray *tracks = g_ptr_array_new_with_free_func ((GDestroyNotify)spotifygtk_native_track_free);
+  for (int i = 0; i < 501; i++) g_ptr_array_add (tracks, spotifygtk_native_track_copy (&b));
+  g_task_return_pointer (task, tracks, (GDestroyNotify)g_ptr_array_unref);
+  GWeakRef *owner = g_new0 (GWeakRef, 1);
+  g_weak_ref_init (owner, window);
+  queue_tracks_loaded (G_OBJECT (window->session), G_ASYNC_RESULT (task), owner);
+  g_assert_cmpuint (window->user_queue->length, ==, 506);
+  g_assert_cmpstr (((SpotifyNativeTrack *)g_queue_peek_tail (window->user_queue))->name, ==, c.name);
+  g_assert_cmpuint (g_list_model_get_n_items (G_LIST_MODEL (
+    gtk_list_view_get_model (GTK_LIST_VIEW (view)))), ==, 507);
+  settle ();
+  g_signal_emit_by_name (panel, "queue-move", 505u, 0u);
+  g_assert_cmpstr (((SpotifyNativeTrack *)g_queue_peek_head (window->user_queue))->name, ==, c.name);
+  gtk_window_destroy (GTK_WINDOW (window));
 }
 
 static void
@@ -3204,6 +3304,35 @@ test_fractional_presentation_coverage (void)
 }
 
 static void
+test_narrow_panes (void)
+{
+  SpotifyGtkNativeWindow *s = spotifygtk_native_window_new (NULL);
+  GtkWidget *window = GTK_WIDGET (s);
+  gtk_widget_set_visible (s->login_gate, FALSE);
+  gtk_window_set_default_size (GTK_WINDOW (window), 858, 890);
+  navigate_to_page (s, "home");
+  gtk_window_present (GTK_WINDOW (window));
+  settle ();
+  for (guint i = 0; i < 2; i++) {
+    on_sidebar_collapse_toggled (NULL, s);
+    settle ();
+    g_assert_true (gtk_widget_get_mapped (GTK_WIDGET (s->sidebar)));
+    g_assert_false (gtk_widget_get_mapped (GTK_WIDGET (s->now_playing_panel)));
+    on_queue_clicked (NULL, s);
+    settle ();
+    g_assert_false (gtk_widget_get_mapped (GTK_WIDGET (s->sidebar)));
+    g_assert_true (gtk_widget_get_mapped (GTK_WIDGET (s->now_playing_panel)));
+    g_assert_cmpint (gtk_widget_get_width (s->presentation_base), ==, gtk_widget_get_width (window));
+    graphene_rect_t panel = bounds (GTK_WIDGET (s->now_playing_panel), window);
+    g_assert_cmpfloat_with_epsilon (panel.origin.x + panel.size.width, gtk_widget_get_width (window), 1);
+    save_preview (window, "narrow-queue.png");
+    gtk_window_set_default_size (GTK_WINDOW (window), 784, 890);
+    settle ();
+  }
+  gtk_window_destroy (GTK_WINDOW (window));
+}
+
+static void
 test_zoom_breakpoints (void)
 {
   const struct { guint scale; gint width; } cases[] = {
@@ -3774,6 +3903,8 @@ main (int argc, char **argv)
   g_test_add_func ("/ui/playback/saved-order", test_saved_playback_order);
   g_test_add_func ("/ui/liked/playback-snapshot", test_liked_playback_snapshot);
   g_test_add_func ("/ui/now-playing/queue-replacement", test_queue_replacement);
+  g_test_add_func ("/ui/now-playing/queue-move", test_queue_move);
+  g_test_add_func ("/ui/presentation/narrow-panes", test_narrow_panes);
   g_test_add_data_func ("/ui/reorder/light", GINT_TO_POINTER (880), test_playlist_drag);
   g_test_add_data_func ("/ui/reorder/dark", GINT_TO_POINTER (1300), test_playlist_drag);
   g_test_add_func ("/ui/tracks/duplicate-position", test_duplicate_track_position);

@@ -1060,11 +1060,11 @@ spotifygtk_album_grid_present_context_menu (SpotifyGtkAlbumGrid      *self,
   /* Only a playlist has a name of the user's own to change; an album's is the
    * release's. This grid shows both. */
   if (g_str_has_prefix (uri, "spotify:playlist:"))
-    spotifygtk_context_menu_add (menu, "Rename…", TRUE, NULL,
+    spotifygtk_context_menu_add (menu, "Rename playlist", TRUE, NULL,
                                  G_CALLBACK (on_album_menu_rename), NULL);
 
   if (g_str_has_prefix (uri, "spotify:playlist:") || g_str_has_prefix (uri, "local:playlist:"))
-    spotifygtk_context_menu_add (menu, "Change image…", TRUE, NULL, G_CALLBACK (on_playlist_menu_artwork), NULL);
+    spotifygtk_context_menu_add (menu, "Change cover", TRUE, NULL, G_CALLBACK (on_playlist_menu_artwork), NULL);
 
   spotifygtk_context_menu_add (menu, pinned ? "Unpin from sidebar"
                                             : "Pin to sidebar",

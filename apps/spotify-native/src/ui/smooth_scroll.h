@@ -68,4 +68,8 @@ void spotifygtk_smooth_scroll_set_intent_observer (GtkScrolledWindow *scroller,
                                                     SpotifyGtkScrollIntentFunc observer,
                                                     GObject *owner);
 
+/* Time-based edge scrolling while reordering either list. */
+gboolean spotifygtk_drag_scroll_edge (GtkWidget *view, GdkFrameClock *clock,
+                                     GtkAdjustment *adj, double y, gint64 *last_frame);
+
 G_END_DECLS

@@ -819,3 +819,22 @@ spotifygtk_smooth_scroll_set_intent_observer (GtkScrolledWindow *scroller,
   ss->intent_observer = observer;
   g_weak_ref_set (&ss->intent_owner, owner);
 }
+
+gboolean
+spotifygtk_drag_scroll_edge (GtkWidget *view, GdkFrameClock *clock, GtkAdjustment *adj,
+                             double y, gint64 *last_frame)
+{
+  /* Preserve the 60 Hz edge speed on faster displays. Dragging is direct
+   * input, so it stops immediately when the user releases the row. */
+  gint64 now = gdk_frame_clock_get_frame_time (clock);
+  double seconds = *last_frame
+    ? CLAMP ((now - *last_frame) / 1000000.0, 0, 0.05) : 1.0 / 60;
+  *last_frame = now;
+  double height = gtk_widget_get_height (view);
+  double step = y < 36 ? y - 36 : y > height - 36 ? y - height + 36 : 0;
+  if (adj && step && y >= 0 && y < height) {
+    gtk_adjustment_set_value (adj, gtk_adjustment_get_value (adj) + step * 24 * seconds);
+    return TRUE;
+  }
+  return FALSE;
+}

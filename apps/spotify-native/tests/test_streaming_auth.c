@@ -931,6 +931,22 @@ test_paused_automatic_next (void)
   g_assert_true (player->paused_requested);
   g_assert_true (spotifygtk_native_engine_control_is_paused (tail->control));
   g_assert_true (spotifygtk_native_engine_control_is_paused (player->control));
+  /* Reordering a prepared successor should leave the audible tail alone. */
+  guint previous_abandons = abandon_calls;
+  g_autoptr(GCancellable) replaced = g_object_ref (player->cancellable);
+  g_assert_true (spotifygtk_player_service_prepare_next_uri (player, "spotify:track:moved", &error));
+  g_assert_no_error (error);
+  g_assert_true (g_cancellable_is_cancelled (replaced));
+  while (g_atomic_int_get (&engine_calls) < 2) {
+    g_assert_cmpint (g_get_monotonic_time (), <, deadline);
+    while (g_main_context_iteration (NULL, FALSE));
+    g_usleep (1000);
+  }
+  g_assert_cmpstr (player->track_uri, ==, "spotify:track:moved");
+  g_assert_cmpuint (abandon_calls, ==, previous_abandons);
+  g_assert_true (active_control (player) == tail->control);
+  g_assert_true (spotifygtk_native_engine_control_is_paused (tail->control));
+  g_assert_true (spotifygtk_native_engine_control_is_paused (player->control));
   spotifygtk_player_service_resume (player);
   g_assert_false (spotifygtk_native_engine_control_is_paused (tail->control));
   g_assert_false (spotifygtk_native_engine_control_is_paused (player->control));

@@ -52,7 +52,8 @@ void spotifygtk_now_playing_panel_set_queue (SpotifyGtkNowPlayingPanel *self,
 
 /* Render the "Next Up" list from native tracks (the window's play-context
  * tail plus any user-queued tracks). Pass NULL or an empty array to clear it.
- * The list is display-only; playback is driven from the main track lists. */
+ * Reordering emits queue-move (from, to) for the owner to apply to playback.
+ * The view only stores display strings, not borrowed playback tracks. */
 void spotifygtk_now_playing_panel_set_native_queue (SpotifyGtkNowPlayingPanel *self,
                                                     GPtrArray *tracks);
 

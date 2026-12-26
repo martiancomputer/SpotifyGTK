@@ -276,7 +276,6 @@ struct _SpotifyGtkNativeWindow {
   gchar   *pending_pause_uri;
   gboolean pending_paused;
   gint64 current_track_duration_ms;   /* for the progress bar; engine reports position only */
-  gboolean queue_expanded;
 
   /* Playback ordering. `play_context` is the ordered list the current track
    * came from (a snapshot of whichever page was activated); `context_index`
@@ -287,6 +286,8 @@ struct _SpotifyGtkNativeWindow {
   GPtrArray *play_context;      /* SpotifyNativeTrack*, free func set; may be NULL */
   gint       context_index;     /* -1 when there is no context */
   GQueue    *user_queue;        /* SpotifyNativeTrack*, freed manually */
+  GQueue queue_additions;        /* serialize card reads with later explicit adds */
+  GCancellable *queue_read;
 
   /*
    * The order the context is played in, as positions into play_context.
@@ -1169,6 +1170,14 @@ smart_queue_fetch (SpotifyGtkNativeWindow *self)
                        on_smart_station_loaded, load);
 }
 
+static SpotifyNativeTrack *
+prepared_queue_track (SpotifyGtkNativeWindow *self)
+{
+  if (!self->awaiting_uri || !self->display_tracks || self->suppress_outgoing_position ||
+      !g_strcmp0 (self->awaiting_uri, self->current_track_uri)) return NULL;
+  return g_hash_table_lookup (self->display_tracks, self->awaiting_uri);
+}
+
 /* Rebuild the "up next" list the panel shows, and update Prev/Next
  * sensitivity, from the current queue and context. Called whenever either
  * changes. The panel list borrows the track pointers, so it must be rebuilt
@@ -1192,13 +1201,7 @@ refresh_transport_and_queue (SpotifyGtkNativeWindow *self)
   mpris_emit_player_changed (self, "CanGoPrevious");
   mpris_emit_player_changed (self, "CanGoNext");
 
-  /* Up next = user-queued tracks first, then the tail of the context, capped
-   * to a small window. The Now Playing queue is a plain GtkListBox (one
-   * widget per row, not virtualised), and playing track 1 of a 500-track
-   * context used to dump ~499 rows into it — each fetching a cover — which
-   * stuttered or froze the moment a track started. A queue nobody scrolls
-   * past a few dozen entries has no need to show the whole tail. */
-  #define UP_NEXT_MAX 40
+  /* The panel virtualizes rows. Keep the full order available for dragging. */
   GPtrArray *up_next = g_ptr_array_new ();   /* borrowed pointers, no free func */
 
   /* A natural handover advances the scheduling cursor while the outgoing
@@ -1206,21 +1209,16 @@ refresh_transport_and_queue (SpotifyGtkNativeWindow *self)
    * at `opos`, not after it, but it is still genuinely Up Next from the
    * listener's perspective. Keep it at the head until the sink announces the
    * handover; otherwise the panel appears to skip exactly one song. */
-  if (self->awaiting_uri && self->display_tracks &&
-      g_strcmp0 (self->awaiting_uri, self->current_track_uri) != 0) {
-    SpotifyNativeTrack *awaiting =
-      g_hash_table_lookup (self->display_tracks, self->awaiting_uri);
-    if (awaiting)
-      g_ptr_array_add (up_next, awaiting);
-  }
+  SpotifyNativeTrack *prepared = prepared_queue_track (self);
+  if (prepared) g_ptr_array_add (up_next, prepared);
 
-  for (GList *l = self->user_queue->head; l && up_next->len < UP_NEXT_MAX; l = l->next)
+  for (GList *l = self->user_queue->head; l; l = l->next)
     g_ptr_array_add (up_next, l->data);
   if (self->play_context && self->order && opos >= 0) {
     /* Walks the play order, so Up Next shows what shuffle will actually
      * play rather than whatever happens to sit below in the listing. */
     for (guint i = (guint) opos + 1;
-         i < self->order->len && up_next->len < UP_NEXT_MAX; i++)
+         i < self->order->len; i++)
       g_ptr_array_add (up_next,
         g_ptr_array_index (self->play_context,
                            g_array_index (self->order, guint, i)));
@@ -1694,6 +1692,67 @@ advance_next (SpotifyGtkNativeWindow *self, gboolean handover)
   }
 
   return FALSE;
+}
+
+/* Next Up has three parts: a possible prepared successor, explicit
+ * additions, then the remaining play order. Only the order is mutable,
+ * never the album, playlist, or its underlying track array. */
+static void
+on_queue_move (SpotifyGtkNowPlayingPanel *panel, guint from, guint to,
+               SpotifyGtkNativeWindow *self)
+{
+  if (self->remote_mode || from == to) return;
+  SpotifyNativeTrack *prepared = prepared_queue_track (self);
+  guint manual = self->user_queue->length + (prepared != NULL);
+  gint pos = self->order_pos >= 0 ? self->order_pos : order_pos_of (self, self->context_index);
+  guint first = (guint) (pos + 1);
+  guint remaining = self->order && self->play_context && pos >= 0 && first < self->order->len
+    ? self->order->len - first : 0;
+  if (from >= manual + remaining || to >= manual + remaining) return;
+
+  if (MIN (from, to) >= manual) {
+    guint source = first + from - manual;
+    guint target = first + to - manual;
+    guint index = g_array_index (self->order, guint, source);
+    g_array_remove_index (self->order, source);
+    g_array_insert_val (self->order, target, index);
+    refresh_transport_and_queue (self);
+    return;
+  }
+
+  gboolean replace_next = prepared && MIN (from, to) == 0;
+  if (replace_next) {
+    /* The handover may have completed between the last progress event and
+     * the drop. Never cancel a slot that has already become audible. */
+    gint64 position;
+    const gchar *audible = spotifygtk_player_service_get_audible_position (self->player, &position);
+    if (!audible || g_strcmp0 (audible, self->current_track_uri)) return;
+    g_queue_push_head (self->user_queue, spotifygtk_native_track_copy (prepared));
+    g_clear_pointer (&self->awaiting_uri, g_free);
+  }
+  /* Pulling a song forward only promotes that song. Pushing an explicit
+   * entry back promotes the intervening prefix so it stays ahead of it. */
+  if (MAX (from, to) >= manual) {
+    gboolean forward = from >= manual;
+    guint offset = forward ? first + from - manual : first;
+    guint count = forward ? 1 : to - manual + 1;
+    for (guint i = 0; i < count; i++) {
+      guint index = g_array_index (self->order, guint, offset + i);
+      g_queue_push_tail (self->user_queue,
+                         spotifygtk_native_track_copy (self->play_context->pdata[index]));
+    }
+    g_array_remove_range (self->order, offset, count);
+    if (forward) from = manual;
+  }
+  if (prepared && !replace_next) {
+    from--;
+    to--;
+  }
+  GList *link = g_queue_pop_nth_link (self->user_queue, from);
+  g_queue_push_nth_link (self->user_queue, to, link);
+  if (!replace_next || !advance_next (self, TRUE))
+    refresh_transport_and_queue (self);
+  (void) panel;
 }
 
 static gboolean
@@ -4084,17 +4143,142 @@ on_list_add_to_playlist (SpotifyGtkTrackList *list, SpotifyNativeTrack *track,
   (void) list;
 }
 
+typedef struct {
+  gchar *uri;
+  GPtrArray *tracks;
+} QueueAddition;
+
+static void
+queue_addition_free (gpointer data)
+{
+  QueueAddition *add = data;
+  g_free (add->uri);
+  g_clear_pointer (&add->tracks, g_ptr_array_unref);
+  g_free (add);
+}
+
+static void
+cancel_queue_reads (SpotifyGtkNativeWindow *self)
+{
+  if (self->queue_read) g_cancellable_cancel (self->queue_read);
+  g_clear_object (&self->queue_read);
+  g_queue_clear_full (&self->queue_additions, queue_addition_free);
+}
+
+static void drain_queue_additions (SpotifyGtkNativeWindow *self);
+
+static void
+queue_tracks_loaded (GObject *source, GAsyncResult *result, gpointer data)
+{
+  GWeakRef *owner = data;
+  g_autoptr(SpotifyGtkNativeWindow) self = g_weak_ref_get (owner);
+  g_weak_ref_clear (owner);
+  g_free (owner);
+  g_autoptr(GError) error = NULL;
+  g_autoptr(GPtrArray) tracks = spotifygtk_native_session_load_tracks_finish (
+    SPOTIFYGTK_NATIVE_SESSION (source), result, &error);
+  if (!self || !self->queue_read ||
+      g_task_get_cancellable (G_TASK (result)) != self->queue_read) return;
+  g_clear_object (&self->queue_read);
+  QueueAddition *add = g_queue_peek_head (&self->queue_additions);
+  if (tracks) {
+    add->tracks = g_str_has_prefix (add->uri, "spotify:playlist:")
+      ? spotifygtk_device_playlists_tracks (self->device_playlists, add->uri, tracks)
+      : g_steal_pointer (&tracks);
+  } else {
+    queue_addition_free (g_queue_pop_head (&self->queue_additions));
+    notice_show (self->feedback, NOTICE_ERROR, NULL, "Couldn’t load songs for the queue",
+                 "Check the connection and try again.", NULL);
+  }
+  drain_queue_additions (self);
+}
+
+/* Submit each album or playlist as one operation. Later additions must not
+ * overtake a slower Spotify read, even when the next item is a local song. */
+static void
+drain_queue_additions (SpotifyGtkNativeWindow *self)
+{
+  if (self->queue_read) return;
+  guint count = 0;
+  while (!g_queue_is_empty (&self->queue_additions)) {
+    QueueAddition *add = g_queue_peek_head (&self->queue_additions);
+    if (!add->tracks) {
+      GWeakRef *owner = g_new0 (GWeakRef, 1);
+      g_weak_ref_init (owner, self);
+      self->queue_read = g_cancellable_new ();
+      spotifygtk_native_session_load_tracks (self->session, add->uri,
+          SPOTIFYGTK_SESSION_MAX_TRACKS, self->queue_read, queue_tracks_loaded, owner);
+      break;
+    }
+    g_queue_pop_head (&self->queue_additions);
+    guint before = count;
+    for (guint i = 0; i < add->tracks->len; i++) {
+      SpotifyNativeTrack *track = add->tracks->pdata[i];
+      if (!track || !track->uri || !(g_str_has_prefix (track->uri, "local:track:") ||
+                                    g_str_has_prefix (track->uri, "spotify:track:"))) continue;
+      g_queue_push_tail (self->user_queue, track);
+      add->tracks->pdata[i] = NULL; /* transfer ownership to the playback queue */
+      count++;
+    }
+    if (before == count)
+      notice_show (self->feedback, NOTICE_INFO, NULL, "No songs to queue",
+                   "This selection has no playable tracks.", NULL);
+    queue_addition_free (add);
+  }
+  if (count) {
+    refresh_transport_and_queue (self);
+    g_autofree gchar *message = g_strdup_printf (count == 1 ? "%u song added to queue"
+                                                           : "%u songs added to queue", count);
+    notice_show (self->feedback, NOTICE_SUCCESS, NULL, message,
+                 self->remote_mode ? "Queued for playback on this device." : NULL, NULL);
+  }
+}
+
 static void
 on_list_add_to_queue (SpotifyGtkTrackList *list, gpointer track_ptr, gpointer user_data)
 {
-  SpotifyGtkNativeWindow   *self  = user_data;
+  SpotifyGtkNativeWindow *self = user_data;
   const SpotifyNativeTrack *track = track_ptr;
-  if (!track || !track->uri)
-    return;
-
-  g_queue_push_tail (self->user_queue, spotifygtk_native_track_copy (track));
-  refresh_transport_and_queue (self);
+  if (!track || !track->uri) return;
+  QueueAddition *add = g_new0 (QueueAddition, 1);
+  add->tracks = g_ptr_array_new_with_free_func ((GDestroyNotify) spotifygtk_native_track_free);
+  g_ptr_array_add (add->tracks, spotifygtk_native_track_copy (track));
+  g_queue_push_tail (&self->queue_additions, add);
+  drain_queue_additions (self);
   (void) list;
+}
+
+static void
+on_card_add_to_queue (SpotifyGtkAlbumGrid *grid, const gchar *uri, SpotifyGtkNativeWindow *self)
+{
+  if (!uri) return;
+  QueueAddition *add = g_new0 (QueueAddition, 1);
+  if (g_str_has_prefix (uri, "local:playlist:")) {
+    add->tracks = spotifygtk_device_playlists_tracks (self->device_playlists, uri, NULL);
+  } else if (g_str_has_prefix (uri, "local:album:")) {
+    SpotifyGtkLocalSnapshot *snapshot = spotifygtk_local_catalog_ref_snapshot ();
+    const SpotifyGtkLocalAlbum *album = spotifygtk_local_snapshot_find_album (snapshot, uri);
+    add->tracks = g_ptr_array_new_with_free_func ((GDestroyNotify) spotifygtk_native_track_free);
+    for (guint i = 0; album && i < album->tracks->len; i++) {
+      SpotifyGtkLocalTrack *track = album->tracks->pdata[i];
+      g_ptr_array_add (add->tracks, spotifygtk_native_track_copy (track->display));
+    }
+    spotifygtk_local_snapshot_unref (snapshot);
+  } else if (g_str_has_prefix (uri, "spotify:")) {
+    if (spotifygtk_native_session_get_state (self->session) != SPOTIFYGTK_SESSION_READY) {
+      g_free (add);
+      show_sign_in_banner (self, "Sign in to queue songs from Spotify.");
+      return;
+    }
+    add->uri = g_strdup (uri);
+    notice_show (self->feedback, NOTICE_INFO, NULL, "Loading songs for the queue…", NULL, NULL);
+  } else {
+    g_free (add);
+    return;
+  }
+  g_queue_push_tail (&self->queue_additions, add);
+  drain_queue_additions (self);
+  (void) grid;
 }
 
 static void
@@ -4329,6 +4513,7 @@ wire_album_grid_common (SpotifyGtkNativeWindow *self, SpotifyGtkAlbumGrid *grid)
   if (!g_ptr_array_find (self->card_grids, grid, NULL)) {
     g_ptr_array_add (self->card_grids, grid);
     g_object_weak_ref (G_OBJECT (grid), on_wired_grid_gone, self);
+    g_signal_connect_object (grid, "album-add-to-queue", G_CALLBACK (on_card_add_to_queue), self, 0);
   }
   spotifygtk_album_grid_set_playback_contexts (grid, self->card_playback_contexts,
                                                self->card_playing);
@@ -4889,12 +5074,12 @@ on_header_action (GtkWidget *anchor, const gchar *uri, const gchar *kind, gpoint
   if (!can_manage_playlist (self, uri)) return;
   PlaylistTarget *target = playlist_target_new (self, uri);
   SpotifyGtkContextMenu *menu = spotifygtk_context_menu_new ();
-  spotifygtk_context_menu_add (menu, "Rename playlist…", TRUE, NULL,
+  spotifygtk_context_menu_add (menu, "Rename playlist", TRUE, NULL,
                                G_CALLBACK (playlist_menu_chosen), GINT_TO_POINTER (PLAYLIST_RENAME));
-  spotifygtk_context_menu_add (menu, "Change cover…", TRUE, NULL,
+  spotifygtk_context_menu_add (menu, "Change cover", TRUE, NULL,
                                G_CALLBACK (playlist_menu_chosen), GINT_TO_POINTER (PLAYLIST_COVER));
   spotifygtk_context_menu_add_separator (menu);
-  spotifygtk_context_menu_add (menu, target->device ? "Delete playlist…" : "Remove playlist…",
+  spotifygtk_context_menu_add (menu, target->device ? "Delete playlist" : "Remove playlist",
                                TRUE, NULL, G_CALLBACK (playlist_menu_chosen),
                                GINT_TO_POINTER (PLAYLIST_REMOVE));
   spotifygtk_context_menu_present (menu, anchor, gtk_widget_get_width (anchor) / 2,
@@ -5083,7 +5268,8 @@ static void
 on_queue_clicked (SpotifyGtkPlaybackBar *bar, gpointer user_data)
 {
   SpotifyGtkNativeWindow *self = user_data;
-  spotifygtk_native_window_set_queue_expanded (self, !self->queue_expanded);
+  spotifygtk_native_window_set_queue_expanded (
+    self, !gtk_widget_get_visible (GTK_WIDGET (self->now_playing_panel)));
   (void) bar;
 }
 
@@ -5403,6 +5589,15 @@ on_connect_playback_changed (SpotifyNativeSession *session, gpointer data)
     self->remote_progress_id = g_timeout_add (500, update_remote_progress, self);
 }
 
+/* Breakpoint setters run on crossings only. A pane reopened manually must
+ * respect the same width budget until the next crossing, including zoom. */
+#define TWO_PANE_BREAKPOINT 1150
+static gboolean
+single_side_pane (SpotifyGtkNativeWindow *self)
+{
+  return gtk_widget_get_width (GTK_WIDGET (self)) <= TWO_PANE_BREAKPOINT * self->breakpoint_scale;
+}
+
 /* Reachable from two places on purpose: the sidebar's own Collapse action,
  * and the header's menu button. The Collapse action disappears with the
  * sidebar, so without an entry point outside it a collapsed sidebar could
@@ -5412,6 +5607,8 @@ on_sidebar_collapse_toggled (gpointer source, gpointer user_data)
 {
   SpotifyGtkNativeWindow *self = user_data;
   gboolean visible = gtk_widget_get_visible (GTK_WIDGET (self->sidebar));
+  if (!visible && single_side_pane (self))
+    gtk_widget_set_visible (GTK_WIDGET (self->now_playing_panel), FALSE);
   gtk_widget_set_visible (GTK_WIDGET (self->sidebar), !visible);
   (void) source;
 }
@@ -5541,6 +5738,19 @@ on_next_clicked (SpotifyGtkPlaybackBar *bar, gpointer user_data)
 {
   SpotifyGtkNativeWindow *self = user_data;
   if (control_remote (self, "skip_next", -1, NULL)) return;
+  /* The scheduler already advanced its cursor for the buffered successor.
+   * A manual Next during that overlap must not skip the first visible row. */
+  SpotifyNativeTrack *prepared = prepared_queue_track (self);
+  if (prepared) {
+    gint64 position;
+    const gchar *audible = spotifygtk_player_service_get_audible_position (self->player, &position);
+    if (audible && !g_strcmp0 (audible, self->current_track_uri)) {
+      SpotifyNativeTrack *copy = spotifygtk_native_track_copy (prepared);
+      play_native_track (self, copy, FALSE);
+      spotifygtk_native_track_free (copy);
+      return;
+    }
+  }
   advance_next (self, FALSE);
   (void) bar;
 }
@@ -5643,7 +5853,7 @@ dispatch_shortcut (SpotifyGtkNativeWindow *self, SpotifyGtkShortcut action)
     case SPOTIFYGTK_SHORTCUT_QUEUE:
     case SPOTIFYGTK_SHORTCUT_LYRICS: {
       gboolean lyrics = action == SPOTIFYGTK_SHORTCUT_LYRICS;
-      gboolean hide = self->queue_expanded &&
+      gboolean hide = gtk_widget_get_visible (GTK_WIDGET (self->now_playing_panel)) &&
         spotifygtk_now_playing_panel_is_lyrics (self->now_playing_panel) == lyrics;
       spotifygtk_native_window_set_queue_expanded (self, !hide);
       if (!hide) spotifygtk_now_playing_panel_show_view (self->now_playing_panel, lyrics);
@@ -7277,6 +7487,7 @@ on_logout_choice (GObject *source, GAsyncResult *result, gpointer user_data)
     spotifygtk_player_service_stop (self->player);
 
   spotifygtk_collection_sync_set_account (self->collection_sync, NULL);
+  cancel_queue_reads (self);
   native_auth_log_out (self->auth);
   clear_remote_playback_ui (self);
   cancel_connect_request (self);
@@ -7899,8 +8110,11 @@ static const gchar *theme_body =
   "    padding: 0; margin: 0; outline: none; }"
   ".search-tracks listview.track-listview > row"
   "  { background: transparent; box-shadow: none; outline: none; }"
-  ".search-track-surface.insert-above { box-shadow: inset 0 2px @selection; }"
-  ".search-track-surface.insert-below { box-shadow: inset 0 -2px @selection; }"
+  "listview.queue-list, listview.queue-list > row { background: transparent; padding: 0; margin: 0; }"
+  ".queue-row { padding: 8px 12px; }"
+  ".queue-row.insert-above, .queue-row.insert-below { border-radius: 0; }"
+  ".queue-row.insert-above, .search-track-surface.insert-above { box-shadow: inset 0 2px @selection; }"
+  ".queue-row.insert-below, .search-track-surface.insert-below { box-shadow: inset 0 -2px @selection; }"
   ".search-tracks listview.track-listview > row > .search-track-surface:hover"
   "  { background-color: @bg_hover_row; }"
   ".search-tracks listview.track-listview > row:selected > .search-track-surface"
@@ -8542,7 +8756,7 @@ on_presentation_scale_changed (SpotifyGtkSettings *settings, SpotifyGtkNativeWin
      * every zoom, before their combined minimum overflows the native window. */
     g_autoptr(AdwBreakpointCondition) sidebar_condition =
       adw_breakpoint_condition_new_length (ADW_BREAKPOINT_CONDITION_MAX_WIDTH,
-                                           1150 * scale, ADW_LENGTH_UNIT_PX);
+                                           TWO_PANE_BREAKPOINT * scale, ADW_LENGTH_UNIT_PX);
     g_autoptr(AdwBreakpointCondition) panel_condition =
       adw_breakpoint_condition_new_length (ADW_BREAKPOINT_CONDITION_MAX_WIDTH,
                                            1050 * scale, ADW_LENGTH_UNIT_PX);
@@ -9007,6 +9221,8 @@ spotifygtk_native_window_constructed (GObject *object)
 
   /* Now Playing panel (300px) */
   self->now_playing_panel = spotifygtk_now_playing_panel_new ();
+  g_signal_connect_object (self->now_playing_panel, "queue-move",
+                           G_CALLBACK (on_queue_move), self, 0);
   g_signal_connect (self->now_playing_panel, "context-requested",
                     G_CALLBACK (on_panel_context_requested), self);
   g_signal_connect_swapped (self->now_playing_panel, "collapse-requested",
@@ -9151,7 +9367,6 @@ spotifygtk_native_window_constructed (GObject *object)
   on_presentation_scale_changed (settings, self);
   mpris_start (self);
 
-  self->queue_expanded = TRUE;
 
   /* Sign in only if there is something to sign in with. Starting the session
    * without a token would send it down the AP path just to fail, so the gate
@@ -9309,6 +9524,7 @@ spotifygtk_native_window_dispose (GObject *object)
   if (self->auth)
     native_auth_cancel (self->auth);
   g_clear_object (&self->auth);
+  cancel_queue_reads (self);
   if (self->user_queue) {
     g_queue_free_full (self->user_queue, (GDestroyNotify) spotifygtk_native_track_free);
     self->user_queue = NULL;
@@ -9459,9 +9675,7 @@ spotifygtk_native_window_set_queue_expanded (SpotifyGtkNativeWindow *self,
 {
   g_return_if_fail (SPOTIFYGTK_IS_NATIVE_WINDOW (self));
 
-  if (self->queue_expanded == expanded)
-    return;
-
-  self->queue_expanded = expanded;
+  if (expanded && single_side_pane (self))
+    gtk_widget_set_visible (GTK_WIDGET (self->sidebar), FALSE);
   gtk_widget_set_visible (GTK_WIDGET (self->now_playing_panel), expanded);
 }

@@ -1251,18 +1251,8 @@ static gboolean
 drag_scroll (GtkWidget *view, GdkFrameClock *clock, gpointer data)
 {
   SpotifyGtkTrackList *self = data;
-  /* Preserve the 60 Hz edge speed on faster displays. Dragging is direct
-   * input, so it stops immediately when the user releases the row. */
-  gint64 now = gdk_frame_clock_get_frame_time (clock);
-  double seconds = self->drag_frame_us
-    ? CLAMP ((now - self->drag_frame_us) / 1000000.0, 0, 0.05) : 1.0 / 60;
-  self->drag_frame_us = now;
-  double y = self->drag_y, height = gtk_widget_get_height (view);
-  double step = y < 36 ? y - 36 : y > height - 36 ? y - height + 36 : 0;
-  if (self->vadj && step && y >= 0 && y < height) {
-    gtk_adjustment_set_value (self->vadj, gtk_adjustment_get_value (self->vadj) + step * 24 * seconds);
+  if (spotifygtk_drag_scroll_edge (view, clock, self->vadj, self->drag_y, &self->drag_frame_us))
     drag_boundary (self);
-  }
   return G_SOURCE_CONTINUE;
 }
 
