@@ -87,8 +87,8 @@ feed_new (const gchar *greeting)
   return f;
 }
 
-static gchar *
-cover_from_sources (JsonArray *sources)
+gchar *
+spotifygtk_card_cover_from_sources (JsonArray *sources)
 {
   const gchar *best = NULL;
   gint64 width = -1;
@@ -213,7 +213,7 @@ parse_card (JsonObject *o, const gchar *fallback_uri)
   if (!*name || strlen (name) > 512) { g_free (subtitle); return NULL; }
   SpotifyHomeCard *c = g_new0 (SpotifyHomeCard, 1);
   c->uri = g_strdup (uri); c->title = g_strdup (name);
-  c->subtitle = subtitle ?: g_strdup (""); c->cover = cover_from_sources (sources);
+  c->subtitle = subtitle ?: g_strdup (""); c->cover = spotifygtk_card_cover_from_sources (sources);
   normalize_collection_card (c);
   return c;
 }

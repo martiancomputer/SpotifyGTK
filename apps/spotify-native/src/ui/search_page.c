@@ -255,14 +255,14 @@ array_object (JsonArray *array, guint i)
 static gchar *
 context_cover (JsonObject *data, gboolean artist)
 {
-  JsonObject *image = artist ? object_child (object_child (data, "visuals"), "avatarImage")
-    : array_object (array_child (object_child (data, "images"), "items"), 0);
-  JsonArray *sources = array_child (image, "sources");
-  const gchar *prefix = "https://i.scdn.co/image/";
-  for (guint i = 0; sources && i < json_array_get_length (sources); i++) {
-    const gchar *url = string_child (array_object (sources, i), "url");
-    if (url && g_str_has_prefix (url, prefix))
-      return g_strdup (url + strlen (prefix));
+  JsonArray *images = artist ? NULL : array_child (object_child (data, "images"), "items");
+  guint count = artist ? 1 : images ? MIN (json_array_get_length (images), 16) : 0;
+  for (guint i = 0; i < count; i++) {
+    JsonObject *image = artist ? object_child (object_child (data, "visuals"), "avatarImage")
+                               : array_object (images, i);
+    g_autofree gchar *cover = spotifygtk_card_cover_from_sources (array_child (image, "sources"));
+    if (*cover)
+      return g_steal_pointer (&cover);
   }
   return NULL;
 }

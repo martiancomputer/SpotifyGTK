@@ -221,9 +221,10 @@ test_mixed_search (void)
     "{\"data\":{\"searchV2\":{\"artists\":{\"items\":["
     "{\"data\":{\"uri\":\"spotify:artist:other\",\"profile\":{\"name\":\"Other\"}}},"
     "{\"data\":{\"uri\":\"spotify:artist:match\",\"profile\":{\"name\":\"BlackGummy\"},"
-    "\"visuals\":{\"avatarImage\":{\"sources\":[{\"url\":\"https://i.scdn.co/image/portrait\"}]}}}}]},"
+    "\"visuals\":{\"avatarImage\":{\"sources\":[{\"url\":\"https://i.scdn.co/image/abcdef\"}]}}}}]},"
     "\"playlistsV2\":{\"items\":[null,{\"item\":{\"data\":{\"uri\":\"spotify:playlist:one\","
-    "\"name\":\"BlackGummy essentials\"}}},{\"uri\":\"spotify:playlist:one\",\"name\":\"duplicate\"}]}}}}";
+    "\"name\":\"BlackGummy essentials\",\"images\":{\"items\":[null,{\"sources\":["
+    "{\"url\":\"https://example.invalid/cover\"},{\"url\":\"https://pickasso.spotifycdn.com/fixture\"}]}]}}}},{\"uri\":\"spotify:playlist:one\",\"name\":\"duplicate\"}]}}}}";
   g_autoptr(JsonNode) answer = json_from_string (json, NULL);
   SpotifyNativeTrack track = { .uri = "spotify:track:test", .album_uri = "spotify:album:test",
     .album = "Album", .artists = "Other, BlackGummy" };
@@ -237,8 +238,11 @@ test_mixed_search (void)
   g_assert_cmpuint (cards->len, ==, 4);
   SpotifyNativeTrack *first = cards->pdata[0];
   g_assert_cmpstr (first->uri, ==, "spotify:artist:match");
-  g_assert_cmpstr (first->cover_id, ==, "portrait");
+  g_assert_cmpstr (first->cover_id, ==, "abcdef");
   g_assert_cmpstr (((SpotifyNativeTrack *) cards->pdata[2])->uri, ==, "spotify:playlist:one");
+  g_assert_cmpstr (((SpotifyNativeTrack *) cards->pdata[2])->cover_id, ==,
+                   "https://pickasso.spotifycdn.com/fixture");
+  g_assert_null (((SpotifyNativeTrack *) cards->pdata[3])->cover_id);
   g_autoptr(GPtrArray) fallback = spotifygtk_search_contexts_new (tracks, "blackgummy", NULL, FALSE);
   g_assert_cmpstr (((SpotifyNativeTrack *) fallback->pdata[0])->uri, ==, first->uri);
   g_autoptr(GPtrArray) only = spotifygtk_search_contexts_new (NULL, "blackgummy", answer, TRUE);

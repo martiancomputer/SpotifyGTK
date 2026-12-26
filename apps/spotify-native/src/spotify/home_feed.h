@@ -16,6 +16,9 @@ typedef struct { gchar *greeting; GPtrArray *sections; } SpotifyHomeFeed;
 
 void spotifygtk_home_feed_free (SpotifyHomeFeed *feed);
 G_DEFINE_AUTOPTR_CLEANUP_FUNC (SpotifyHomeFeed, spotifygtk_home_feed_free)
+/* Choose shelf-sized artwork from approved sources. Returns an owned hex
+ * image ID, a full CDN URL, or an empty string when no source is usable. */
+gchar *spotifygtk_card_cover_from_sources (JsonArray *sources);
 gboolean spotifygtk_home_uri_supported (const gchar *uri);
 SpotifyHomeFeed *spotifygtk_home_feed_parse (JsonNode *root, GError **error);
 /* Compact snapshots contain display fields only, never tracking payloads. */
