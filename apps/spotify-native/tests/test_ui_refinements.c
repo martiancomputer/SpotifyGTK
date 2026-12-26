@@ -1,6 +1,19 @@
 /* Exercise the actual application CSS and widgets without starting playback,
  * authentication, or a window session. All persistent state is temporary. */
+#include "../src/player_service.h"
+
+/* Model an already-buffered sink slot without starting a real output. */
+static const gchar *
+fixture_audible_position (SpotifyNativePlayerService *player, gint64 *position)
+{
+  const gchar *uri = g_object_get_data (G_OBJECT (player), "fixture-audible");
+  if (!uri) return spotifygtk_player_service_get_audible_position (player, position);
+  *position = 25885;
+  return uri;
+}
+#define spotifygtk_player_service_get_audible_position fixture_audible_position
 #include "../src/ui/window.c"
+#undef spotifygtk_player_service_get_audible_position
 #include "../src/ui/layout_policy.h"
 #include "../src/ui/smooth_scroll.h"
 #include "../src/ui/artwork_viewer.h"
@@ -3035,6 +3048,56 @@ test_pause_cancels_old_play_intent (void)
 }
 
 static void
+test_connect_return (void)
+{
+  SpotifyGtkNativeWindow *window = spotifygtk_native_window_new (NULL);
+  SpotifyNativeTrack local = { .uri = "local:track:audible", .name = "Buffered song",
+    .artists = "First artist", .album = "First album", .duration_ms = 180426 };
+  SpotifyNativeTrack remote = { .uri = "spotify:track:remote", .name = "Remote song",
+    .artists = "Other artist", .album = "Other album", .duration_ms = 231183 };
+  remember_display_track (window, &local);
+  remember_display_track (window, &remote);
+  window->current_track_uri = g_strdup (local.uri);
+  window->current_track_duration_ms = local.duration_ms;
+  window->last_position_ms = 1000;
+  window->awaiting_uri = g_strdup (remote.uri);
+  g_object_set_data (G_OBJECT (window->player), "fixture-audible", local.uri);
+  enter_remote_playback (window);
+  g_free (window->current_track_uri);
+  window->current_track_uri = g_strdup (remote.uri);
+  window->last_position_ms = 188477;
+  window->current_track_duration_ms = remote.duration_ms;
+  show_now_playing (window, &remote);
+  enter_remote_playback (window);
+  window->remote_metadata = g_cancellable_new ();
+  g_autoptr(GCancellable) lookup = g_object_ref (window->remote_metadata);
+  guint generation = window->remote_metadata_generation;
+  restore_local_playback (window);
+  g_assert_false (window->remote_mode);
+  g_assert_true (g_cancellable_is_cancelled (lookup));
+  g_assert_cmpuint (window->remote_metadata_generation, >, generation);
+  g_assert_cmpstr (window->current_track_uri, ==, local.uri);
+  g_assert_cmpstr (window->awaiting_uri, ==, remote.uri);
+  g_assert_cmpint (window->last_position_ms, ==, 25885);
+  g_assert_cmpint (window->current_track_duration_ms, ==, local.duration_ms);
+  g_assert_cmpstr (gtk_window_get_title (GTK_WINDOW (window)), ==, local.name);
+  g_assert_nonnull (find_label (GTK_WIDGET (window->playback_bar), local.name));
+  g_assert_nonnull (find_label (GTK_WIDGET (window->now_playing_panel), local.name));
+  g_autoptr(GVariant) metadata = g_variant_ref_sink (mpris_metadata (window));
+  const gchar *title, *album;
+  gint64 length;
+  g_assert_true (g_variant_lookup (metadata, "xesam:title", "&s", &title));
+  g_assert_true (g_variant_lookup (metadata, "xesam:album", "&s", &album));
+  g_assert_true (g_variant_lookup (metadata, "mpris:length", "x", &length));
+  g_assert_cmpstr (title, ==, local.name);
+  g_assert_cmpstr (album, ==, local.album);
+  g_assert_cmpint (length, ==, local.duration_ms * 1000);
+  on_seek_requested (NULL, 188477, window);
+  g_assert_cmpint (window->last_position_ms, ==, local.duration_ms - 1);
+  gtk_window_destroy (GTK_WINDOW (window));
+}
+
+static void
 test_restore_playback_bookmark (void)
 {
   g_autofree gchar *path = playback_bookmark_path ();
@@ -3052,6 +3115,13 @@ test_restore_playback_bookmark (void)
   g_assert_true (window->resume_pending);
   g_assert_false (spotifygtk_player_service_is_active (window->player));
   g_assert_cmpstr (mpris_playback_status (window), ==, "Paused");
+  enter_remote_playback (window);
+  g_clear_pointer (&window->current_track_uri, g_free);
+  window->last_position_ms = 0;
+  restore_local_playback (window);
+  g_assert_cmpstr (window->current_track_uri, ==, "spotify:track:0000000000000000000001");
+  g_assert_cmpint (window->last_position_ms, ==, 73457);
+  g_assert_true (window->resume_pending);
   gtk_window_destroy (GTK_WINDOW (window));
   g_assert_cmpint (g_unlink (path), ==, 0);
 }
@@ -3414,6 +3484,7 @@ main (int argc, char **argv)
   g_test_add_func ("/ui/performance/metadata-navigation",
                    metadata_navigation_benchmark);
   g_test_add_func ("/ui/playback/restore-bookmark", test_restore_playback_bookmark);
+  g_test_add_func ("/ui/playback/connect-return", test_connect_return);
   g_test_add_func ("/ui/playback/pause-cancels-old-intent", test_pause_cancels_old_play_intent);
   g_test_add_func ("/ui/presentation/fractional-coverage", test_fractional_presentation_coverage);
   g_test_add_func ("/ui/presentation/zoom-breakpoints", test_zoom_breakpoints);

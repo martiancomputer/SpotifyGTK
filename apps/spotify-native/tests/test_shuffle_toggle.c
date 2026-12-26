@@ -14,13 +14,18 @@ spotifygtk_dialog_prepare (AdwDialog *dialog)
   (void) dialog;
 }
 
+static GCancellable *pending_cover;
 void
 spotifygtk_cover_load_playback (const gchar *cover_id, gint target_px,
                                 GCancellable *cancellable,
                                 SpotifyCoverCallback callback,
                                 gpointer user_data)
 {
-  (void) cover_id; (void) target_px; (void) cancellable;
+  if (cover_id) {
+    g_set_object (&pending_cover, cancellable);
+    return;
+  }
+  (void) target_px;
   callback (NULL, user_data);
 }
 
@@ -199,11 +204,30 @@ test_spotify_context_preserves_smart (void)
   g_object_unref (bar);
 }
 
+static void
+test_cover_replacement (void)
+{
+  if (!gtk_available) { g_test_skip ("GTK display required"); return; }
+  SpotifyGtkPlaybackBar *bar = g_object_ref_sink (spotifygtk_playback_bar_new ());
+  spotifygtk_playback_bar_set_cover (bar, "first");
+  g_assert_nonnull (pending_cover);
+  g_autoptr(GCancellable) first = g_object_ref (pending_cover);
+  spotifygtk_playback_bar_set_cover (bar, "first");
+  g_assert_true (first == pending_cover);
+  spotifygtk_playback_bar_set_cover (bar, "second");
+  g_assert_true (g_cancellable_is_cancelled (first));
+  g_assert_false (g_cancellable_is_cancelled (pending_cover));
+  g_object_unref (bar);
+  g_assert_true (g_cancellable_is_cancelled (pending_cover));
+  g_clear_object (&pending_cover);
+}
+
 int
 main (int argc, char **argv)
 {
   g_test_init (&argc, &argv, NULL);
   gtk_available = gtk_init_check ();
+  g_test_add_func ("/playback/cover-replacement", test_cover_replacement);
   g_test_add_func ("/shuffle/context-mode-resolution", test_context_mode_resolution);
   g_test_add_func ("/shuffle/local-context-disables", test_local_context_disables_shuffle);
   g_test_add_func ("/shuffle/spotify-context-cycles", test_spotify_context_preserves_smart);

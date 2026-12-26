@@ -15,6 +15,7 @@ typedef enum {
    * nothing is wrong and retrying cannot help, so the caller should move on
    * rather than stop. */
   SPOTIFYGTK_ENGINE_UNAVAILABLE,
+  SPOTIFYGTK_ENGINE_KEY_REFUSED,
 } SpotifyNativeEngineStage;
 
 typedef void (*SpotifyNativeEngineProgressFunc) (SpotifyNativeEngineStage stage,

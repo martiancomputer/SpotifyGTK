@@ -42,6 +42,7 @@ gboolean spotifygtk_player_service_start_uri_at (SpotifyNativePlayerService *sel
 /* Borrowed URI of the sounding track and its current output position. */
 const gchar *spotifygtk_player_service_get_audible_position (
   SpotifyNativePlayerService *self, gint64 *position_ms);
+gboolean spotifygtk_player_service_key_refused (SpotifyNativePlayerService *self);
 void     spotifygtk_player_service_stop  (SpotifyNativePlayerService *self);
 
 /*

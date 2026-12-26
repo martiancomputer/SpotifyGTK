@@ -16,6 +16,8 @@
 G_BEGIN_DECLS
 
 #define AUDIO_KEY_LEN 16
+/* Explicit AP refusals carry their numeric code, separate from transport errors. */
+#define SPOTIFYGTK_AUDIO_KEY_ERROR (g_quark_from_static_string ("spotifygtk-audio-key-error"))
 
 typedef void (*AudioKeyCallback) (const guint8 key[AUDIO_KEY_LEN], GError *error, gpointer user_data);
 

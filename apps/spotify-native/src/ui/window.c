@@ -252,6 +252,10 @@ struct _SpotifyGtkNativeWindow {
   GCancellable *connect_request;
   guint connect_request_generation;
   gboolean remote_mode;
+  /* Connect borrows the player UI, never the paused local selection. */
+  gchar *suspended_uri;
+  gint64 suspended_position_ms;
+  gboolean suspended_resume_pending;
   SpotifyNativeConnectPlayback *remote_state;
   guint remote_progress_id;
   GCancellable *remote_metadata;
@@ -1241,10 +1245,10 @@ prune_display_tracks (SpotifyGtkNativeWindow *self)
     while (g_hash_table_iter_next (&iter, &key, NULL)) {
       const gchar *uri = key;
 
-      /* These two entries can still be needed by the progress/like UI or by
-       * the sink's next now-playing handover. */
+      /* Retain both sides of a Connect or gapless handover. */
       if (g_strcmp0 (uri, self->current_track_uri) == 0 ||
           g_strcmp0 (uri, self->last_audible_uri) == 0 ||
+          g_strcmp0 (uri, self->suspended_uri) == 0 ||
           g_strcmp0 (uri, self->awaiting_uri) == 0)
         continue;
 
@@ -1455,8 +1459,8 @@ play_native_track (SpotifyGtkNativeWindow *self, const SpotifyNativeTrack *track
     g_free (self->current_track_uri);
     self->current_track_uri = g_strdup (track->uri);
     self->current_track_duration_ms = track->duration_ms;
-    spotifygtk_native_window_set_progress (self, 0, track->duration_ms);
     show_now_playing (self, track);
+    spotifygtk_native_window_set_progress (self, 0, track->duration_ms);
 
     /* Hold everything the outgoing track still has to say until the sink has
      * actually moved on. Only for a deliberate pick: a handover has no such
@@ -5026,9 +5030,38 @@ on_connect_devices_changed (SpotifyNativeSession *session, gpointer user_data)
 }
 
 static void
+sync_local_indicators (SpotifyGtkNativeWindow *self, const gchar *uri, SpotifyNativePlayerState state)
+{
+  gboolean is_playing = state == SPOTIFYGTK_PLAYER_PLAYING;
+  spotifygtk_search_page_set_playing_uri (self->search_page, uri, is_playing);
+  spotifygtk_liked_songs_page_set_playing_uri (self->liked_page, uri, is_playing);
+  spotifygtk_context_page_set_playing_uri (self->context_page, uri, is_playing);
+  spotifygtk_artist_page_set_playing_uri (self->artist_page, uri, is_playing);
+  sync_card_playback (self, (state == SPOTIFYGTK_PLAYER_IDLE || state == SPOTIFYGTK_PLAYER_ERROR ||
+                             state == SPOTIFYGTK_PLAYER_UNAVAILABLE) ? NULL : uri,
+                      self->play_context_uri, is_playing);
+}
+
+static void
+enter_remote_playback (SpotifyGtkNativeWindow *self)
+{
+  if (!self->remote_mode) {
+    self->suspended_uri = g_strdup (self->current_track_uri);
+    self->suspended_position_ms = self->last_position_ms;
+    self->suspended_resume_pending = self->resume_pending;
+    self->remote_mode = TRUE;
+    self->resume_pending = FALSE;
+    spotifygtk_now_playing_panel_set_native_queue (self->now_playing_panel, NULL);
+    spotifygtk_playback_bar_set_queue_count (self->playback_bar, 0);
+  }
+  spotifygtk_player_service_pause (self->player);
+}
+
+static void
 clear_remote_playback_ui (SpotifyGtkNativeWindow *self)
 {
   self->remote_mode = FALSE;
+  g_clear_pointer (&self->suspended_uri, g_free);
   sync_card_playback (self, NULL, NULL, FALSE);
   if (self->player && self->playback_bar)
     spotifygtk_playback_bar_set_volume (self->playback_bar,
@@ -5038,6 +5071,45 @@ clear_remote_playback_ui (SpotifyGtkNativeWindow *self)
   self->remote_metadata_generation++;
   if (self->remote_metadata) g_cancellable_cancel (self->remote_metadata);
   g_clear_object (&self->remote_metadata);
+}
+
+/* Local and remote positions belong to different timelines. Resuming the
+ * existing sink slot does not emit now-playing-changed a second time. */
+static void
+restore_local_playback (SpotifyGtkNativeWindow *self)
+{
+  if (!self->remote_mode) return;
+  gint64 position = 0;
+  const gchar *audible = spotifygtk_player_service_get_audible_position (self->player, &position);
+  const gchar *uri = audible ? audible : self->suspended_uri;
+  const SpotifyNativeTrack *track = uri && self->display_tracks
+    ? g_hash_table_lookup (self->display_tracks, uri) : NULL;
+  if (!audible) position = self->suspended_position_ms;
+  self->resume_pending = !audible && track && self->suspended_resume_pending;
+  if (audible) {
+    g_free (self->last_audible_uri);
+    self->last_audible_uri = g_strdup (audible);
+    if (!g_strcmp0 (audible, self->awaiting_uri))
+      g_clear_pointer (&self->awaiting_uri, g_free);
+  }
+  clear_remote_playback_ui (self);
+  g_free (self->current_track_uri);
+  self->current_track_uri = track ? g_strdup (track->uri) : NULL;
+  self->current_track_duration_ms = track ? track->duration_ms : 0;
+  self->last_position_ms = track ? MAX (position, 0) : 0;
+  SpotifyNativeTrack empty = { .name = "Nothing playing" };
+  show_now_playing (self, track ? track : &empty);
+  spotifygtk_native_window_set_progress (self, self->last_position_ms,
+                                          self->current_track_duration_ms);
+  refresh_transport_and_queue (self);
+  gboolean playing = spotifygtk_player_service_get_state (self->player) == SPOTIFYGTK_PLAYER_PLAYING;
+  spotifygtk_playback_bar_set_playing (self->playback_bar, playing);
+  mpris_emit_player_changed (self, "PlaybackStatus");
+  mpris_emit_player_changed (self, "CanSeek");
+  mpris_emit_player_changed (self, "CanPlay");
+  mpris_emit_player_changed (self, "CanPause");
+  /* Do not announce playback to Connect while the old device is yielding. */
+  sync_local_indicators (self, self->current_track_uri, spotifygtk_player_service_get_state (self->player));
 }
 
 static gboolean
@@ -5097,17 +5169,10 @@ on_connect_playback_changed (SpotifyNativeSession *session, gpointer data)
   SpotifyNativeConnectPlayback *state = spotifygtk_native_session_dup_connect_playback (session);
   if (!state || !state->remote) {
     spotifygtk_native_connect_playback_free (state);
-    if (self->remote_mode) clear_remote_playback_ui (self);
+    restore_local_playback (self);
     return;
   }
-  if (!self->remote_mode) {
-    spotifygtk_now_playing_panel_set_native_queue (self->now_playing_panel, NULL);
-    spotifygtk_playback_bar_set_queue_count (self->playback_bar, 0);
-  }
-  self->remote_mode = TRUE;
-  self->resume_pending = FALSE;
-  spotifygtk_player_service_pause (self->player);
-  g_clear_pointer (&self->awaiting_uri, g_free);
+  enter_remote_playback (self);
   g_clear_pointer (&self->pending_pause_uri, g_free);
   g_clear_pointer (&self->remote_state, spotifygtk_native_connect_playback_free);
   self->remote_state = state;
@@ -5116,7 +5181,8 @@ on_connect_playback_changed (SpotifyNativeSession *session, gpointer data)
   gboolean changed = g_strcmp0 (self->current_track_uri, state->track_uri) != 0;
   g_free (self->current_track_uri);
   self->current_track_uri = g_strdup (state->track_uri);
-  if (state->duration_ms > 0) self->current_track_duration_ms = state->duration_ms;
+  if (changed || state->duration_ms > 0)
+    self->current_track_duration_ms = MAX (state->duration_ms, 0);
   spotifygtk_playback_bar_set_playing (self->playback_bar, state->playing);
   spotifygtk_playback_bar_set_skip_sensitive (self->playback_bar, TRUE, TRUE);
   spotifygtk_search_page_set_playing_uri (self->search_page, state->track_uri, state->playing);
@@ -5125,15 +5191,25 @@ on_connect_playback_changed (SpotifyNativeSession *session, gpointer data)
   spotifygtk_artist_page_set_playing_uri (self->artist_page, state->track_uri, state->playing);
   sync_card_playback (self, state->track_uri, state->context_uri, state->playing);
   mpris_emit_player_changed (self, "PlaybackStatus");
-  if (changed && state->track_uri) {
+  if (changed && !state->track_uri) {
+    self->remote_metadata_generation++;
+    if (self->remote_metadata) g_cancellable_cancel (self->remote_metadata);
+    g_clear_object (&self->remote_metadata);
+    SpotifyNativeTrack empty = { .name = "Nothing playing" };
+    show_now_playing (self, &empty);
+  } else if (changed) {
     self->remote_metadata_generation++;
     if (self->remote_metadata) g_cancellable_cancel (self->remote_metadata);
     g_clear_object (&self->remote_metadata);
     const SpotifyNativeTrack *known = self->display_tracks
       ? g_hash_table_lookup (self->display_tracks, state->track_uri) : NULL;
-    if (known) show_now_playing (self, known);
-    else {
-      spotifygtk_playback_bar_set_track (self->playback_bar, "Loading track…", "Playing on another device");
+    if (known) {
+      if (known->duration_ms > 0) self->current_track_duration_ms = known->duration_ms;
+      show_now_playing (self, known);
+    } else {
+      SpotifyNativeTrack waiting = { .name = "Loading track…",
+                                     .artists = "Playing on another device" };
+      show_now_playing (self, &waiting);
       self->remote_metadata = g_cancellable_new ();
       RemoteMetadataRequest *request = g_new0 (RemoteMetadataRequest, 1);
       g_weak_ref_init (&request->window, self);
@@ -5255,21 +5331,27 @@ on_shortcut_dialog_changed (SpotifyGtkNativeWindow *self, GParamSpec *pspec, gpo
   bind_shortcuts (GTK_WIDGET (dialog), self);
 }
 
+static gint64
+bounded_seek (gint64 position_ms, gint64 duration_ms)
+{
+  return duration_ms > 0 ? CLAMP (position_ms, (gint64) 0, duration_ms - 1)
+                         : MAX (position_ms, 0);
+}
+
 static void
 on_seek_requested (SpotifyGtkPlaybackBar *bar, gint64 position_ms, gpointer user_data)
 {
   SpotifyGtkNativeWindow *self = user_data;
-  if (control_remote (self, "seek_to", MAX (position_ms, 0), NULL)) return;
-  self->last_position_ms = MAX (position_ms, 0);
+  position_ms = bounded_seek (position_ms, self->current_track_duration_ms);
+  if (control_remote (self, "seek_to", position_ms, NULL)) return;
+  self->last_position_ms = position_ms;
   if (self->resume_pending && !spotifygtk_player_service_is_active (self->player)) {
-    if (self->current_track_duration_ms > 0)
-      self->last_position_ms = MIN (self->last_position_ms, self->current_track_duration_ms - 1);
     spotifygtk_native_window_set_progress (self, self->last_position_ms,
                                            self->current_track_duration_ms);
     mpris_emit_seeked (self);
     return;
   }
-  spotifygtk_player_service_seek (self->player, position_ms);
+  spotifygtk_player_service_seek (self->player, self->last_position_ms);
   broadcast_playing_uri (self);
   mpris_emit_seeked (self);
   (void) bar;
@@ -5483,6 +5565,11 @@ mpris_metadata (SpotifyGtkNativeWindow *self)
   g_variant_builder_add (&metadata, "{sv}", "mpris:trackid",
                          g_variant_new_object_path (track_path));
   if (track) {
+    if (track->name)
+      g_variant_builder_add (&metadata, "{sv}", "xesam:title", g_variant_new_string (track->name));
+    if (track->artists)
+      g_variant_builder_add (&metadata, "{sv}", "xesam:artist", g_variant_new_strv (
+          (const gchar *[]) { track->artists, NULL }, -1));
     g_variant_builder_add (&metadata, "{sv}", "mpris:length",
                            g_variant_new_int64 (MAX (track->duration_ms, 0) * 1000));
     g_variant_builder_add (&metadata, "{sv}", "xesam:url",
@@ -5676,7 +5763,6 @@ mpris_method_call (GDBusConnection *connection, const gchar *sender,
     self->last_position_ms = CLAMP (self->last_position_ms + offset_us / 1000,
                                     (gint64) 0, self->current_track_duration_ms);
     on_seek_requested (NULL, self->last_position_ms, self);
-    mpris_emit_seeked (self);
   } else if (g_str_equal (method_name, "SetPosition")) {
     const gchar *track_path; gint64 position_us;
     g_variant_get (parameters, "(&ox)", &track_path, &position_us);
@@ -5685,7 +5771,6 @@ mpris_method_call (GDBusConnection *connection, const gchar *sender,
       self->last_position_ms = CLAMP (position_us / 1000, (gint64) 0,
                                       self->current_track_duration_ms);
       on_seek_requested (NULL, self->last_position_ms, self);
-      mpris_emit_seeked (self);
     }
   } else if (g_str_equal (method_name, "OpenUri")) {
     g_dbus_method_invocation_return_error (invocation, G_DBUS_ERROR,
@@ -6183,8 +6268,7 @@ on_session_remote_command (SpotifyNativeSession *session, const gchar *endpoint,
    * try to reclaim ownership and recreate two simultaneous outputs. */
   if (g_strcmp0 (endpoint, "connect_ownership_lost") == 0) {
     self->transfer_generation++;
-    self->remote_mode = TRUE;
-    spotifygtk_player_service_pause (self->player);
+    enter_remote_playback (self);
     return;
   }
 
@@ -6196,8 +6280,8 @@ on_session_remote_command (SpotifyNativeSession *session, const gchar *endpoint,
   else if (g_strcmp0 (endpoint, "resume") == 0)
     spotifygtk_player_service_resume (self->player);
   else if (g_strcmp0 (endpoint, "seek_to") == 0) {
-    self->last_position_ms = MAX (value, 0);
-    spotifygtk_player_service_seek (self->player, value);
+    self->last_position_ms = bounded_seek (value, self->current_track_duration_ms);
+    spotifygtk_player_service_seek (self->player, self->last_position_ms);
   }
   else if (g_strcmp0 (endpoint, "skip_next") == 0)
     advance_next (self, FALSE);
@@ -6349,8 +6433,10 @@ on_transfer_track_resolved (GObject *source, GAsyncResult *res, gpointer user_da
    * So only start what is not already started, and otherwise just move to the
    * position and play state being asked for.
    */
+  gint64 audible_position = 0;
+  const gchar *audible = spotifygtk_player_service_get_audible_position (self->player, &audible_position);
   gboolean already_current =
-    g_strcmp0 (self->local_player_uri, track->uri) == 0 &&
+    g_strcmp0 (audible ? audible : self->local_player_uri, track->uri) == 0 &&
     spotifygtk_player_service_is_active (self->player);
 
   /* Only commands addressed to this receiver (and its active Smart Shuffle
@@ -6388,7 +6474,9 @@ on_transfer_track_resolved (GObject *source, GAsyncResult *res, gpointer user_da
    * and ours differ by however long the round trip took.
    */
   const gint64 SEEK_TOLERANCE_MS = 3000;
-  gint64 drift = ABS (a->position_ms - self->last_position_ms);
+  a->position_ms = bounded_seek (a->position_ms, track->duration_ms);
+  gint64 drift = ABS (a->position_ms - (audible && already_current
+                                      ? audible_position : self->last_position_ms));
 
   if (a->position_ms > 0 && (!already_current || drift > SEEK_TOLERANCE_MS))
     spotifygtk_player_service_seek (self->player, a->position_ms);
@@ -6436,7 +6524,7 @@ on_session_transfer_requested (SpotifyNativeSession *session, const gchar *uri,
                                gpointer user_data)
 {
   SpotifyGtkNativeWindow *self = user_data;
-  clear_remote_playback_ui (self);
+  restore_local_playback (self);
 
   if (!uri || !*uri)
     return;
@@ -6558,14 +6646,7 @@ broadcast_playing_uri (SpotifyGtkNativeWindow *self)
                                                self->smart_shuffle ? 2 :
                                                self->shuffle ? 1 : 0);
 
-  spotifygtk_search_page_set_playing_uri (self->search_page, uri, is_playing);
-  spotifygtk_liked_songs_page_set_playing_uri (self->liked_page, uri, is_playing);
-  spotifygtk_context_page_set_playing_uri (self->context_page, uri, is_playing);
-  spotifygtk_artist_page_set_playing_uri (self->artist_page, uri, is_playing);
-  SpotifyNativePlayerState state = spotifygtk_player_service_get_state (self->player);
-  sync_card_playback (self, (state == SPOTIFYGTK_PLAYER_IDLE || state == SPOTIFYGTK_PLAYER_ERROR ||
-                             state == SPOTIFYGTK_PLAYER_UNAVAILABLE) ? NULL : uri,
-                      self->play_context_uri, is_playing);
+  sync_local_indicators (self, uri, spotifygtk_player_service_get_state (self->player));
 }
 
 /* === Player state === */
@@ -6612,13 +6693,16 @@ on_player_state_changed (SpotifyNativePlayerService *player,
   /* So the equaliser follows the track across pages rather than only appearing
    * on the one that started it. */
   const gchar *uri = has_track ? self->current_track_uri : NULL;
-  spotifygtk_search_page_set_playing_uri (self->search_page, uri, is_playing);
-  spotifygtk_liked_songs_page_set_playing_uri (self->liked_page, uri, is_playing);
-  spotifygtk_context_page_set_playing_uri (self->context_page, uri, is_playing);
-  spotifygtk_artist_page_set_playing_uri (self->artist_page, uri, is_playing);
-  sync_card_playback (self, uri, self->play_context_uri, is_playing);
+  sync_local_indicators (self, uri, state);
 
+  if (self->sign_in_banner && !gtk_widget_get_visible (self->sign_in_banner_button))
+    gtk_widget_set_visible (self->sign_in_banner, FALSE);
   if (state == SPOTIFYGTK_PLAYER_ERROR) {
+    if (self->sign_in_banner && spotifygtk_player_service_key_refused (player)) {
+      gtk_widget_set_visible (self->sign_in_banner_button, FALSE);
+      gtk_label_set_text (self->sign_in_banner_label, message);
+      gtk_widget_set_visible (self->sign_in_banner, TRUE);
+    }
     g_warning ("Player error: %s", message);
   }
 
@@ -6756,6 +6840,7 @@ show_sign_in_banner (SpotifyGtkNativeWindow *self, const gchar *message)
 {
   if (!self->sign_in_banner)
     return;
+  gtk_widget_set_visible (self->sign_in_banner_button, TRUE);
   gtk_label_set_text (self->sign_in_banner_label, message);
   gtk_widget_set_visible (self->sign_in_banner, TRUE);
 }
@@ -7394,8 +7479,8 @@ on_now_playing_changed (SpotifyNativePlayerService *player, const gchar *uri,
   self->current_track_uri = g_strdup (uri);
   self->last_position_ms = position;
   self->current_track_duration_ms = track->duration_ms;
-  spotifygtk_native_window_set_progress (self, position, track->duration_ms);
   show_now_playing (self, track);
+  spotifygtk_native_window_set_progress (self, position, track->duration_ms);
   refresh_transport_and_queue (self);
   prune_display_tracks (self);
   save_playback_bookmark (self);

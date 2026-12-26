@@ -793,6 +793,9 @@ typedef struct {
   guint8              audio_key[AUDIO_KEY_LEN];
   gboolean            audio_key_ready;   /* the key is in, whatever the URL is doing */
   GSource            *key_timeout_source;
+  GSource            *key_wait_source;
+  gpointer            run_id;
+  gboolean            initial_requested;
   /* Read-ahead retries spent on the current position. Reset on every chunk
    * that lands, so this bounds consecutive failures rather than the track. */
   guint               read_ahead_retries;
@@ -836,42 +839,10 @@ typedef struct {
   gpointer            progress_data;
 } LiveTestState;
 
-/*
- * The run currently owning the engine, or NULL between tracks.
- *
- * LiveTestState is a stack local in engine_run, and async callbacks carry it as
- * user_data. That was safe while the context died with the run -- pending
- * callbacks died with it. Now the context persists, so a response arriving
- * after a run has returned lands on a dead stack frame. It crashed exactly
- * that way in on_audio_storage_result: a storage resolve that succeeded after
- * its run had ended, dereferencing a freed audio_key_client.
- *
- * Draining before returning narrows that window but cannot close it, because a
- * request that is stuck rather than cancellable never completes to be drained
- * -- which is precisely what the CDN deadline work found earlier today.
- *
- * So callbacks check that their state pointer is still registered before
- * touching it.
- * Comparing a dangling pointer is well defined; dereferencing one is not, and
- * this check happens before any dereference.
- *
- * Every callback reached through a persistent object needs this, not just the
- * ones handling audio. A crash was traced to on_login_result running with a
- * previous run's state: the AP session outlives a track, so its login callback
- * still pointed at a LiveTestState whose stack frame belonged to an engine
- * thread that had already exited. state->progress read as 0x1 and the jump
- * through it took the process down. The guard is cheap, so the rule is that
- * anything taking LiveTestState from user_data checks first.
- *
- * The one exception is audio_output_thread, which the run creates and joins,
- * so it cannot outlive the state it was handed. It is not an oversight.
- *
- * More than one run may legitimately be alive during gapless read-ahead and
- * replacement. This therefore cannot be a singleton "current run" pointer:
- * publishing one run would make callbacks for another live run look stale.
- * Keep a pointer-only registry instead; checking a dangling pointer for
- * membership is safe because the check never dereferences it.
- */
+/* Timers and CDN ranges are destroyed or retired at teardown. Network
+ * replies can outlive that teardown on the shared engine context. Pass a
+ * unique ID to them since a later run may reuse the same stack address. */
+static gsize next_run_id;
 static GMutex engine_active_states_lock;
 static GSList *engine_active_states = NULL;
 
@@ -879,6 +850,8 @@ static void
 register_active_run (LiveTestState *state)
 {
   g_mutex_lock (&engine_active_states_lock);
+  if (++next_run_id == 0) ++next_run_id;
+  state->run_id = GSIZE_TO_POINTER (next_run_id);
   engine_active_states = g_slist_prepend (engine_active_states, state);
   g_mutex_unlock (&engine_active_states_lock);
 }
@@ -889,6 +862,22 @@ unregister_active_run (LiveTestState *state)
   g_mutex_lock (&engine_active_states_lock);
   engine_active_states = g_slist_remove (engine_active_states, state);
   g_mutex_unlock (&engine_active_states_lock);
+}
+
+static LiveTestState *
+network_run (gpointer run_id)
+{
+  LiveTestState *found = NULL;
+  g_mutex_lock (&engine_active_states_lock);
+  for (GSList *it = engine_active_states; it; it = it->next) {
+    LiveTestState *run = it->data;
+    if (run->run_id == run_id) {
+      if (!g_cancellable_is_cancelled (run->cancellable)) found = run;
+      break;
+    }
+  }
+  g_mutex_unlock (&engine_active_states_lock);
+  return found;
 }
 
 static inline gboolean
@@ -1636,7 +1625,7 @@ resolve_read_ahead_storage (LiveTestState *state)
     return;
   }
   spotifygtk_spclient_get_audio_storage (state->spclient, state->file_id, 20,
-    state->bearer_token, state->client_token, on_read_ahead_restorage, state);
+    state->bearer_token, state->client_token, on_read_ahead_restorage, state->run_id);
 }
 
 static void
@@ -1648,7 +1637,7 @@ renew_read_ahead_credentials (LiveTestState *state)
   state->client_token_client = spotifygtk_client_token_new ();
   spotifygtk_client_token_set_cancellable (state->client_token_client, state->cancellable);
   spotifygtk_client_token_request (state->client_token_client, NATIVE_AUTH_CLIENT_ID,
-    state->device_id, on_client_token_result, state);
+    state->device_id, on_client_token_result, state->run_id);
 }
 
 static void
@@ -1810,8 +1799,8 @@ static void start_read_ahead (LiveTestState *state);
 static void
 on_read_ahead_restorage (SpclientCdnUrls *urls, GError *error, gpointer user_data)
 {
-  LiveTestState *state = user_data;
-  if (!run_is_current (state)) {
+  LiveTestState *state = network_run (user_data);
+  if (!state) {
     spclient_cdn_urls_free (urls);
     return;   /* the run that asked for this has already finished */
   }
@@ -1878,8 +1867,8 @@ start_read_ahead (LiveTestState *state)
 static void
 on_aes_key (SpotifyApSession *session, ApCommandId cmd, const guint8 *payload, gsize len, gpointer user_data)
 {
-  LiveTestState *state = user_data;
-  if (!run_is_current (state))
+  LiveTestState *state = network_run (user_data);
+  if (!state)
     return;   /* the run that asked for this has already finished */
   g_message ("[live-test] received AP_CMD_AES_KEY (%" G_GSIZE_FORMAT " bytes); dispatching to audio-key client", len);
   spotifygtk_audio_key_handle_response (state->audio_key_client, payload, len);
@@ -1888,8 +1877,8 @@ on_aes_key (SpotifyApSession *session, ApCommandId cmd, const guint8 *payload, g
 static void
 on_aes_key_error (SpotifyApSession *session, ApCommandId cmd, const guint8 *payload, gsize len, gpointer user_data)
 {
-  LiveTestState *state = user_data;
-  if (!run_is_current (state))
+  LiveTestState *state = network_run (user_data);
+  if (!state)
     return;   /* the run that asked for this has already finished */
   g_warning ("[live-test] received AP_CMD_AES_KEY_ERROR (%" G_GSIZE_FORMAT " bytes); dispatching to audio-key client", len);
   spotifygtk_audio_key_handle_error (state->audio_key_client, payload, len);
@@ -2156,8 +2145,10 @@ on_spotify_normalization (const gfloat values[4], gpointer data)
 static void
 maybe_fetch_initial_chunk (LiveTestState *state)
 {
-  if (!state->audio_key_ready || !state->cdn_url)
+  if (state->initial_requested || !state->audio_key_ready || !state->cdn_url ||
+      g_cancellable_is_cancelled (state->cancellable))
     return;
+  state->initial_requested = TRUE;
 
   g_message ("[live-test] Fetching and decrypting initial CDN chunk "
              "(logical offset 0 -> physical offset 167)...");
@@ -2180,22 +2171,68 @@ maybe_fetch_initial_chunk (LiveTestState *state)
                               on_cdn_initial_chunk_result, state);
 }
 
+/* Code 2 has no advertised retry interval. Pace subsequent user requests
+ * on this connection only. Never replay a refused operation automatically. */
+typedef struct {
+  guint delay_s;
+  gint64 until_us;
+  gint64 refill_us;
+} PlaybackBackoff;
+
+/* A two-request burst allows normal play and an immediate correction.
+ * Refill one slot per second during sustained skipping. This is local
+ * coalescing policy, not an assumed server quota. Only sent requests count. */
+static gint64
+playback_request_deadline (const PlaybackBackoff *policy)
+{
+  return MAX (policy->until_us, policy->refill_us - G_TIME_SPAN_SECOND);
+}
+
+static void
+playback_request_sent (PlaybackBackoff *policy, gint64 now)
+{
+  policy->refill_us = MAX (now, policy->refill_us) + G_TIME_SPAN_SECOND;
+}
+
+static PlaybackBackoff *
+playback_backoff (SpotifyApSession *session)
+{
+  PlaybackBackoff *policy = g_object_get_data (G_OBJECT (session), "playback-backoff");
+  if (!policy) {
+    policy = g_new0 (PlaybackBackoff, 1);
+    g_object_set_data_full (G_OBJECT (session), "playback-backoff", policy, g_free);
+  }
+  return policy;
+}
+
 static void
 on_audio_key_result (const guint8 key[AUDIO_KEY_LEN], GError *error, gpointer user_data)
 {
-  LiveTestState *state = user_data;
-  if (!run_is_current (state))
+  LiveTestState *state = network_run (user_data);
+  if (!state)
     return;   /* the run that asked for this has already finished */
 
   clear_key_timeout (state);
 
   if (key) {
+    PlaybackBackoff *policy = playback_backoff (state->session);
+    policy->until_us = 0;
+    policy->delay_s = 0;
     g_message ("[live-test] AUDIO KEY SUCCEEDED -- got 16-byte AES key.");
     memcpy (state->audio_key, key, AUDIO_KEY_LEN);
     state->audio_key_ready = TRUE;
     maybe_fetch_initial_chunk (state);
     return; /* Wait for the URL, or for the CDN chunk */
   } else {
+    if (error && error->domain == SPOTIFYGTK_AUDIO_KEY_ERROR) {
+      if (error->code == 2) {
+        PlaybackBackoff *policy = playback_backoff (state->session);
+        policy->delay_s = policy->delay_s ? MIN (12u, 2 * policy->delay_s) : 3u;
+        policy->until_us = g_get_monotonic_time () + policy->delay_s * G_TIME_SPAN_SECOND;
+      }
+      report_progress (state, SPOTIFYGTK_ENGINE_KEY_REFUSED,
+                       "Spotify declined playback. Wait a moment and try again.");
+    }
     /* The AP error code does not establish why a request was refused. Keep
      * the protocol error rather than asserting an account/licensing cause. */
     g_warning ("[live-test] audio key request failed: %s. The AP did not "
@@ -2207,18 +2244,67 @@ on_audio_key_result (const guint8 key[AUDIO_KEY_LEN], GError *error, gpointer us
   g_main_loop_quit (state->loop);
 }
 
+static void on_audio_storage_result (SpclientCdnUrls *urls, GError *error, gpointer user_data);
+
+static gboolean
+send_audio_request (gpointer run_id)
+{
+  LiveTestState *state = network_run (run_id);
+  if (!state) return G_SOURCE_REMOVE;
+  g_clear_pointer (&state->key_wait_source, g_source_unref);
+  playback_request_sent (playback_backoff (state->session), g_get_monotonic_time ());
+  g_message ("[live-test] Requesting audio key for the track...");
+  spotifygtk_audio_key_request (state->audio_key_client, state->track_gid, 16,
+                                state->file_id, 20, on_audio_key_result, state->run_id);
+
+  /* Attached by hand for the same reason the run watchdog is:
+   * g_timeout_add() binds the source to the *global default* context
+   * rather than the engine's private one, where it would never fire. */
+  clear_key_timeout (state);
+  state->key_timeout_source = g_timeout_source_new_seconds (AUDIO_KEY_ATTEMPT_TIMEOUT_S);
+  g_source_set_callback (state->key_timeout_source, on_audio_key_attempt_timeout,
+                         state, NULL);
+  g_source_attach (state->key_timeout_source, state->context);
+  /* Both requests start together, only for the surviving selection. */
+  spotifygtk_spclient_get_audio_storage (state->spclient, state->file_id, sizeof state->file_id,
+                                        state->bearer_token, state->client_token,
+                                        on_audio_storage_result, state->run_id);
+  return G_SOURCE_REMOVE;
+}
+
+static void
+schedule_audio_request (LiveTestState *state)
+{
+  PlaybackBackoff *policy = playback_backoff (state->session);
+  gint64 deadline = playback_request_deadline (policy);
+  gint64 now = g_get_monotonic_time ();
+  if (deadline <= now) {
+    send_audio_request (state->run_id);
+    return;
+  }
+  report_progress (state, SPOTIFYGTK_ENGINE_BUFFERING,
+                   policy->until_us > now ? "Waiting briefly after Spotify declined playback."
+                                          : "Preparing the latest selection.");
+  /* Keep processing stop, skip and network events. Only the latest live
+   * selection may send when the shared backoff ends. */
+  state->key_wait_source = g_timeout_source_new (0);
+  g_source_set_ready_time (state->key_wait_source, deadline);
+  g_source_set_callback (state->key_wait_source, send_audio_request, state->run_id, NULL);
+  g_source_attach (state->key_wait_source, state->context);
+}
+
 static void
 on_audio_storage_result (SpclientCdnUrls *urls, GError *error, gpointer user_data)
 {
-  LiveTestState *state = user_data;
-  if (!run_is_current (state))
-    return;   /* the run that asked for this has already finished */
+  LiveTestState *state = network_run (user_data);
+  if (!state || state->cdn_url) {
+    spclient_cdn_urls_free (urls);
+    return;
+  }
 
   if (urls && urls->n_urls > 0) {
     g_message ("[live-test] STORAGE RESOLUTION SUCCEEDED -- CDN URLs:");
-    for (guint i = 0; i < urls->n_urls; i++)
-      g_message ("  %s", urls->urls[i]);
-    
+
     state->cdn_url = g_strdup (urls->urls[0]);
     spclient_cdn_urls_free (urls);
 
@@ -2311,8 +2397,8 @@ on_mercury_probe_result (MercuryResponse *response, gpointer user_data)
 static void
 on_track_metadata_result (const SpclientAudioFile *files, guint n_files, GError *error, gpointer user_data)
 {
-  LiveTestState *state = user_data;
-  if (!run_is_current (state))
+  LiveTestState *state = network_run (user_data);
+  if (!state)
     return;   /* the run that asked for this has already finished */
 
   if (files) {
@@ -2342,28 +2428,8 @@ on_track_metadata_result (const SpclientAudioFile *files, guint n_files, GError 
       memcpy (state->file_id, files[best_idx].file_id, 20);
       memcpy (state->track_gid, files[best_idx].track_gid, 16);
 
-      /*
-       * Ask for the key now, not after the URL comes back.
-       *
-       * It needs the track gid and the file id, both of which are in hand at
-       * this line; it has never needed the CDN URL. Requesting it inside the
-       * storage-resolve completion made two independent round trips into a
-       * chain -- measured at 249 ms and 304 ms, so a little over half a second
-       * where the longer of the two would do.
-       */
       state->audio_key_ready = FALSE;
-      g_message ("[live-test] Requesting audio key for the track...");
-      spotifygtk_audio_key_request (state->audio_key_client, state->track_gid, 16,
-                                    state->file_id, 20, on_audio_key_result, state);
-
-      /* Attached by hand for the same reason the run watchdog is:
-       * g_timeout_add() binds the source to the *global default* context
-       * rather than the engine's private one, where it would never fire. */
-      clear_key_timeout (state);
-      state->key_timeout_source = g_timeout_source_new_seconds (AUDIO_KEY_ATTEMPT_TIMEOUT_S);
-      g_source_set_callback (state->key_timeout_source, on_audio_key_attempt_timeout,
-                             state, NULL);
-      g_source_attach (state->key_timeout_source, state->context);
+      schedule_audio_request (state);
 
       if (g_getenv ("SPOTIFY_PROBE_MERCURY") && engine_mercury) {
         gchar hex[33];
@@ -2374,11 +2440,6 @@ on_track_metadata_result (const SpclientAudioFile *files, guint n_files, GError 
         spotifygtk_mercury_request (engine_mercury, MERCURY_METHOD_GET, muri,
                                     NULL, on_mercury_probe_result, state);
       }
-      
-      spotifygtk_spclient_get_audio_storage (state->spclient,
-                                             files[best_idx].file_id, 20,
-                                             state->bearer_token, state->client_token,
-                                             on_audio_storage_result, state);
       return; /* Wait for storage_resolve */
     } else {
       g_warning ("[live-test] No suitable OGG_VORBIS file found.");
@@ -2669,8 +2730,8 @@ static void
 on_login5_result (const gchar *access_token, gint32 expires_in_seconds,
                   GError *error, gpointer user_data)
 {
-  LiveTestState *state = user_data;
-  if (!run_is_current (state))
+  LiveTestState *state = network_run (user_data);
+  if (!state)
     return;   /* the run that asked for this has already finished */
 
   if (access_token) {
@@ -2738,7 +2799,7 @@ proceed_with_credentials (LiveTestState *state)
                      "Streaming token received; fetching track metadata.");
     spotifygtk_spclient_get_track_metadata (state->spclient, state->track_uri,
                                             state->bearer_token, state->client_token,
-                                            on_track_metadata_result, state);
+                                            on_track_metadata_result, state->run_id);
     return; /* Wait for track metadata */
   }
 }
@@ -2746,8 +2807,8 @@ proceed_with_credentials (LiveTestState *state)
 static void
 on_client_token_result (const gchar *token, gpointer user_data)
 {
-  LiveTestState *state = user_data;
-  if (!run_is_current (state))
+  LiveTestState *state = network_run (user_data);
+  if (!state)
     return;   /* the run that asked for this has already finished */
 
   g_clear_pointer (&state->client_token, g_free);
@@ -2781,7 +2842,7 @@ on_client_token_result (const gchar *token, gpointer user_data)
   spotifygtk_login5_auth_token (state->login5_client,
                                 NATIVE_AUTH_CLIENT_ID, state->device_id,
                                 username, creds, creds_len, creds_type,
-                                token, on_login5_result, state);
+                                token, on_login5_result, state->run_id);
 }
 
 /*
@@ -2817,8 +2878,8 @@ wire_session_to_state (LiveTestState *state, SpotifyApSession *session)
   state->cdn_fetcher = engine_cdn;
   spotifygtk_cdn_fetcher_set_cancellable (state->cdn_fetcher, state->cancellable);
 
-  spotifygtk_ap_session_set_handler (session, AP_CMD_AES_KEY, on_aes_key, state);
-  spotifygtk_ap_session_set_handler (session, AP_CMD_AES_KEY_ERROR, on_aes_key_error, state);
+  spotifygtk_ap_session_set_handler (session, AP_CMD_AES_KEY, on_aes_key, state->run_id);
+  spotifygtk_ap_session_set_handler (session, AP_CMD_AES_KEY_ERROR, on_aes_key_error, state->run_id);
 }
 
 /* Replies arrive out of order, so the method has to travel with the request
@@ -3089,8 +3150,8 @@ on_playlist_create_result (MercuryResponse *response, gpointer user_data)
 static void
 on_login_result (gboolean success, const gchar *username, GError *error, gpointer user_data)
 {
-  LiveTestState *state = user_data;
-  if (!run_is_current (state))
+  LiveTestState *state = network_run (user_data);
+  if (!state)
     return;   /* the run that asked for this has already finished */
 
   if (!success) {
@@ -3518,7 +3579,7 @@ after_write_probe:
   spotifygtk_client_token_set_cancellable (state->client_token_client, state->cancellable);
   spotifygtk_client_token_request (state->client_token_client, NATIVE_AUTH_CLIENT_ID,
                                    state->device_id,
-                                   on_client_token_result, state);
+                                   on_client_token_result, state->run_id);
 }
 
 /* Enough to ride out a short refusal burst without masking a real outage. */
@@ -3529,8 +3590,8 @@ static void on_connected (GObject *source, GAsyncResult *result, gpointer user_d
 static gboolean
 retry_ap_connect (gpointer user_data)
 {
-  LiveTestState *state = user_data;
-  if (!run_is_current (state))
+  LiveTestState *state = network_run (user_data);
+  if (!state)
     return G_SOURCE_REMOVE;   /* the run that armed this has already finished */
   SpotifyApSession *session = state->pending_session;
 
@@ -3540,7 +3601,7 @@ retry_ap_connect (gpointer user_data)
     return G_SOURCE_REMOVE;
   }
 
-  spotifygtk_ap_session_connect (session, NULL, on_connected, state);
+  spotifygtk_ap_session_connect (session, NULL, on_connected, state->run_id);
   return G_SOURCE_REMOVE;
 }
 
@@ -3548,7 +3609,7 @@ static void
 on_connected (GObject *source, GAsyncResult *result, gpointer user_data)
 {
   SpotifyApSession *session = SPOTIFYGTK_AP_SESSION (source);
-  LiveTestState     *state  = user_data;
+  LiveTestState *state = network_run (user_data);
   g_autoptr(GError)  err    = NULL;
 
   /*
@@ -3562,7 +3623,7 @@ on_connected (GObject *source, GAsyncResult *result, gpointer user_data)
    * into freed memory, which is heap corruption that surfaces later as an
    * abort inside an unrelated teardown. Three cores, one missing line.
    */
-  if (!run_is_current (state))
+  if (!state)
     return;
 
   if (!spotifygtk_ap_session_connect_finish (session, result, &err)) {
@@ -3592,7 +3653,7 @@ on_connected (GObject *source, GAsyncResult *result, gpointer user_data)
        * own context so the retry stays on the worker, like every other source
        * here. */
       GSource *retry = g_timeout_source_new (delay_ms);
-      g_source_set_callback (retry, retry_ap_connect, state, NULL);
+      g_source_set_callback (retry, retry_ap_connect, state->run_id, NULL);
       g_source_attach (retry, state->context);
       g_source_unref (retry);
       return;
@@ -3616,7 +3677,7 @@ on_connected (GObject *source, GAsyncResult *result, gpointer user_data)
   const gchar *token    = g_object_get_data (G_OBJECT (session), "login-token");
 
   g_message ("[live-test] sending login...");
-  spotifygtk_ap_session_login (session, username, token, on_login_result, state);
+  spotifygtk_ap_session_login (session, username, token, on_login_result, state->run_id);
 }
 
 static gboolean
@@ -3785,10 +3846,10 @@ run_live_test (const gchar *token, GCancellable *cancellable,
       state.client_token_client = spotifygtk_client_token_new ();
       spotifygtk_client_token_set_cancellable (state.client_token_client, cancellable);
       spotifygtk_client_token_request (state.client_token_client, NATIVE_AUTH_CLIENT_ID,
-                                       state.device_id, on_client_token_result, &state);
+                                       state.device_id, on_client_token_result, state.run_id);
     }
   } else {
-    spotifygtk_ap_session_connect (session, NULL, on_connected, &state);
+    spotifygtk_ap_session_connect (session, NULL, on_connected, state.run_id);
   }
 
   /* Bound how long we'll wait -- a hang here (e.g. SRV resolution
@@ -3844,6 +3905,10 @@ run_live_test (const gchar *token, GCancellable *cancellable,
   /* Outlives the loop if playback started before it fired, or if the loop was
    * quit by cancellation while a key request was still in flight. */
   clear_key_timeout (&state);
+  if (state.key_wait_source) {
+    g_source_destroy (state.key_wait_source);
+    g_clear_pointer (&state.key_wait_source, g_source_unref);
+  }
 
   if (state.cancel_source) {
     g_source_destroy (state.cancel_source);

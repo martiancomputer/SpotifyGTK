@@ -118,7 +118,7 @@ spotifygtk_audio_key_handle_error (SpotifyAudioKeyClient *self,
   g_warning ("audio-key: received error response seq=%u (%" G_GSIZE_FORMAT
              " bytes, pending=%s, code=%d)", seq, len, cb ? "yes" : "no", key_error);
   if (cb) {
-    GError *err = g_error_new (G_IO_ERROR, G_IO_ERROR_FAILED,
+    GError *err = g_error_new (SPOTIFYGTK_AUDIO_KEY_ERROR, key_error,
                                "Audio key request denied (code %d)", key_error);
     cb (NULL, err, data);
     g_error_free (err);

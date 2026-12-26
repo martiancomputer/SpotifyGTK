@@ -23,6 +23,8 @@
 struct _SpotifyGtkNowPlayingPanel {
   GtkBox parent_instance;
 
+  GCancellable *cover_request;
+  gchar *requested_cover;
   GtkImage   *album_art;    /* placeholder icon, shown when no cover */
   GtkPicture *album_pic;    /* the cover, scaled to fill */
   GtkLabel *track_label;
@@ -146,6 +148,9 @@ static void
 spotifygtk_now_playing_panel_dispose (GObject *object)
 {
   SpotifyGtkNowPlayingPanel *self = SPOTIFYGTK_NOW_PLAYING_PANEL (object);
+  if (self->cover_request) g_cancellable_cancel (self->cover_request);
+  g_clear_object (&self->cover_request);
+  g_clear_pointer (&self->requested_cover, g_free);
   if (self->lyrics_cancellable)
     g_cancellable_cancel (self->lyrics_cancellable);
   if (self->lyrics_center_tick_id) {
@@ -1356,6 +1361,8 @@ on_cover_loaded_spotifygtk_now_playing_panel (GdkTexture *texture, gpointer user
 {
   SpotifyGtkNowPlayingPanel *self = user_data;
 
+  g_clear_object (&self->cover_request);
+  if (!texture) g_clear_pointer (&self->requested_cover, g_free);
   if (texture) {
     gtk_picture_set_paintable (self->album_pic, GDK_PAINTABLE (texture));
     gtk_widget_set_visible (GTK_WIDGET (self->album_pic), TRUE);
@@ -1370,10 +1377,15 @@ spotifygtk_now_playing_panel_set_cover (SpotifyGtkNowPlayingPanel *self, const g
 {
   g_return_if_fail (SPOTIFYGTK_IS_NOW_PLAYING_PANEL (self));
 
-  /* No cancellable: there is exactly one of these widgets, and a late cover
-   * can only ever belong to the track it was asked for or be superseded by
-   * the next call, which overwrites it anyway. */
-  spotifygtk_cover_load_playback (
-    cover_id, ART_DECODE_PX, NULL,
-    on_cover_loaded_spotifygtk_now_playing_panel, self);
+  if (cover_id && !g_strcmp0 (self->requested_cover, cover_id)) return;
+  if (self->cover_request) g_cancellable_cancel (self->cover_request);
+  g_clear_object (&self->cover_request);
+  g_free (self->requested_cover);
+  self->requested_cover = g_strdup (cover_id);
+  gtk_picture_set_paintable (self->album_pic, NULL);
+  gtk_widget_set_visible (GTK_WIDGET (self->album_pic), FALSE);
+  if (!cover_id || !*cover_id) return;
+  self->cover_request = g_cancellable_new ();
+  spotifygtk_cover_load_playback (cover_id, ART_DECODE_PX, self->cover_request,
+                                  on_cover_loaded_spotifygtk_now_playing_panel, self);
 }

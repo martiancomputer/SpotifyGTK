@@ -252,7 +252,94 @@ recover_with_url (LiveTestState *state)
   urls->n_urls = 1;
   urls->urls = g_new0 (gchar *, 2);
   urls->urls[0] = g_strdup ("https://example.invalid/renewed");
-  on_read_ahead_restorage (urls, NULL, state);
+  on_read_ahead_restorage (urls, NULL, state->run_id);
+}
+
+static void
+test_late_storage_reply (void)
+{
+  LiveTestState state;
+  recovery_setup (&state);
+  gpointer old_id = state.run_id;
+  recovery_clear (&state);
+  recovery_setup (&state); /* same stack address, different run */
+  g_assert_true (old_id != state.run_id);
+  SpclientCdnUrls *urls = g_new0 (SpclientCdnUrls, 1);
+  urls->n_urls = 1;
+  urls->urls = g_strsplit ("https://example.invalid/stale", " ", -1);
+  on_audio_storage_result (urls, NULL, old_id);
+  g_assert_null (state.cdn_url);
+  g_assert_cmpuint (range_calls, ==, 0);
+
+  SpotifyAudioOptions options = SPOTIFY_AUDIO_OPTIONS_DEFAULT;
+  options.normalization = FALSE;
+  spotifygtk_native_engine_control_set_audio_options (state.control, &options);
+  state.cdn_url = g_strdup ("https://example.invalid/current");
+  state.audio_key_ready = TRUE;
+  maybe_fetch_initial_chunk (&state);
+  maybe_fetch_initial_chunk (&state);
+  g_assert_cmpuint (range_calls, ==, 1);
+  g_cancellable_cancel (state.cancellable);
+  g_assert_null (network_run (state.run_id));
+  recovery_clear (&state);
+}
+
+static void
+test_rapid_selection (void)
+{
+  PlaybackBackoff policy = { 0 };
+  gint64 start = 10 * G_TIME_SPAN_SECOND;
+  guint sent = 0;
+  /* Twenty selections 300 ms apart. A new choice replaces a waiting one. */
+  for (guint i = 0; i < 20; i++) {
+    gint64 now = start + i * 300000;
+    gint64 at = MAX (now, playback_request_deadline (&policy));
+    if (i < 2) g_assert_cmpint (at, ==, now);
+    if (i != 19 && at >= now + 300000) continue;
+    playback_request_sent (&policy, at);
+    sent++;
+    if (i == 19) g_assert_cmpint (at - now, <, G_TIME_SPAN_SECOND);
+  }
+  g_assert_cmpuint (sent, ==, 8);
+  g_assert_cmpint (playback_request_deadline (&policy), <, start + 9 * G_TIME_SPAN_SECOND);
+}
+
+static void
+test_refusal_backoff (void)
+{
+  LiveTestState state;
+  recovery_setup (&state);
+  g_autoptr(SpotifyApSession) session = spotifygtk_ap_session_new ();
+  state.session = session;
+  PlaybackBackoff *policy = playback_backoff (session);
+  g_assert_cmpint (policy->until_us, ==, 0);
+  g_autoptr(GError) error = g_error_new_literal (SPOTIFYGTK_AUDIO_KEY_ERROR, 2, "fixture");
+  for (guint i = 0; i < 4; ++i) {
+    gint64 before = g_get_monotonic_time ();
+    g_test_expect_message (NULL, G_LOG_LEVEL_WARNING, "*audio key request failed*");
+    on_audio_key_result (NULL, error, state.run_id);
+    g_test_assert_expected_messages ();
+    g_assert_cmpuint (policy->delay_s, ==, MIN (3u << i, 12u));
+    g_assert_cmpint (policy->until_us, >=, before + policy->delay_s * G_TIME_SPAN_SECOND);
+  }
+  schedule_audio_request (&state);
+  g_assert_nonnull (state.key_wait_source);
+  g_assert_null (state.key_timeout_source);
+  g_assert_cmpint (g_source_get_ready_time (state.key_wait_source), ==, policy->until_us);
+  g_cancellable_cancel (state.cancellable);
+  g_assert_false (send_audio_request (state.run_id));
+  g_assert_null (state.key_timeout_source);
+  g_source_destroy (state.key_wait_source);
+  g_clear_pointer (&state.key_wait_source, g_source_unref);
+  recovery_clear (&state);
+  recovery_setup (&state);
+  state.session = session;
+  g_assert_cmpuint (playback_backoff (session)->delay_s, ==, 12);
+  const guint8 fixture[AUDIO_KEY_LEN] = { 0 };
+  on_audio_key_result (fixture, NULL, state.run_id);
+  g_assert_cmpint (policy->until_us, ==, 0);
+  g_assert_cmpuint (policy->delay_s, ==, 0);
+  recovery_clear (&state);
 }
 
 static void
@@ -275,7 +362,7 @@ test_stream_recovery (gconstpointer data)
     {
       g_assert_cmpuint (auth_calls, ==, 1);
       g_assert_cmpuint (storage_calls, ==, 0);
-      on_login5_result ("fixture-renewed-bearer", 3600, NULL, &state);
+      on_login5_result ("fixture-renewed-bearer", 3600, NULL, state.run_id);
       g_assert_cmpstr (state.bearer_token, ==, "fixture-renewed-bearer");
     }
   else
@@ -284,7 +371,7 @@ test_stream_recovery (gconstpointer data)
     }
   g_assert_cmpuint (storage_calls, ==, 1);
   /* A failed URL renewal must itself be retried, not restart the song. */
-  on_read_ahead_restorage (NULL, timeout_error, &state);
+  on_read_ahead_restorage (NULL, timeout_error, state.run_id);
   g_assert_cmpuint (storage_calls, ==, 2);
   recover_with_url (&state);
   g_assert_cmpuint (range_calls, ==, 1);
@@ -304,11 +391,11 @@ test_recovery_refusal_is_bounded (void)
   recovery_setup (&state);
   g_autoptr (GError) refusal
       = g_error_new_literal (G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED, "fixture refusal");
-  on_read_ahead_restorage (NULL, refusal, &state);
+  on_read_ahead_restorage (NULL, refusal, state.run_id);
   g_assert_cmpuint (auth_calls, ==, 1);
-  on_login5_result ("fixture-renewed-bearer", 3600, NULL, &state);
+  on_login5_result ("fixture-renewed-bearer", 3600, NULL, state.run_id);
   g_test_expect_message (NULL, G_LOG_LEVEL_WARNING, "*could not re-resolve CDN storage*");
-  on_read_ahead_restorage (NULL, refusal, &state);
+  on_read_ahead_restorage (NULL, refusal, state.run_id);
   g_test_assert_expected_messages ();
   g_assert_cmpuint (auth_calls, ==, 1);
   g_assert_cmpuint (range_calls, ==, 0);
@@ -325,7 +412,7 @@ test_recovery_cancellation_and_stale_range (void)
       = g_error_new_literal (G_IO_ERROR, G_IO_ERROR_CANCELLED, "fixture cancellation");
   on_read_ahead_chunk (NULL, 0, cancel, &state);
   on_read_ahead_chunk (NULL, state.next_download_offset, cancel, &state);
-  on_read_ahead_restorage (NULL, cancel, &state);
+  on_read_ahead_restorage (NULL, cancel, state.run_id);
   g_assert_cmpuint (storage_calls + auth_calls + range_calls, ==, 0);
   recovery_clear (&state);
 }
@@ -539,10 +626,17 @@ test_player_retry (gconstpointer data)
     g_assert_true (spotifygtk_player_service_start_uri (player, "spotify:track:replacement", &start_error));
     g_assert_no_error (start_error);
   }
+  if (mode == 9)
+    engine_progress (SPOTIFYGTK_ENGINE_KEY_REFUSED, "fixture refusal", player);
   g_task_return_new_error (result, G_IO_ERROR, mode == 3 ? G_IO_ERROR_CANCELLED : G_IO_ERROR_FAILED,
                            "fixture failure");
   on_engine_finished (G_OBJECT (player), G_ASYNC_RESULT (result), g_object_ref (player));
-  if (mode == 3)
+  if (mode == 9) {
+    g_assert_null (player->task);
+    g_assert_null (player->retry_uri);
+    g_assert_cmpint (player->state, ==, SPOTIFYGTK_PLAYER_ERROR);
+  }
+  if (mode == 3 || mode == 9)
     {
       g_assert_cmpint (g_atomic_int_get (&engine_calls), ==, 0);
       g_assert_null (player->pending_seek_uri);
@@ -960,11 +1054,14 @@ main (int argc, char *argv[])
   g_test_add_func ("/playback/recovery/checkpoint", test_resume_checkpoint);
   g_test_add_func ("/playback/recovery/initial-seek-no-zero-pcm", test_initial_resume_seek);
   g_test_add_func ("/playback/start-at-bookmark", test_player_start_at);
+  g_test_add_func ("/playback/recovery/stale-startup", test_late_storage_reply);
+  g_test_add_func ("/playback/recovery/refusal-backoff", test_refusal_backoff);
+  g_test_add_func ("/playback/rapid-selection", test_rapid_selection);
   g_test_add_data_func ("/playback/seek-lands-on-requested-pcm", GINT_TO_POINTER (1723),
                         test_seek_lands_on_requested_pcm);
   g_test_add_data_func ("/playback/seek-within-first-page", GINT_TO_POINTER (123),
                         test_seek_lands_on_requested_pcm);
-  const gchar *retry_modes[] = { "buffered-tail", "paused", "seek-zero", "cancelled", "replacement", "before-first-pcm", "paused-replacement", "resumed-replacement", "explicit-play-from-paused" };
+  const gchar *retry_modes[] = { "buffered-tail", "paused", "seek-zero", "cancelled", "replacement", "before-first-pcm", "paused-replacement", "resumed-replacement", "explicit-play-from-paused", "explicit-refusal" };
   for (guint i = 0; i < G_N_ELEMENTS (retry_modes); i++) {
     g_autofree gchar *path = g_strconcat ("/playback/retry/", retry_modes[i], NULL);
     g_test_add_data_func (path, GUINT_TO_POINTER (i), test_player_retry);

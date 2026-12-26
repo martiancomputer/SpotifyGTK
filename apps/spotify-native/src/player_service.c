@@ -19,6 +19,7 @@ struct _SpotifyNativePlayerService {
   SpotifyGtkLocalPathResolver local_path_resolver;
   gchar *pending_uri;   /* track requested while another was still playing */
   gchar *retry_uri;     /* a failed track, being given one second chance */
+  gboolean key_refused; /* an explicit server response, not a dropped link */
   gboolean unavailable; /* set when the server has no file for this track */
   gint volume_percent;
   gdouble  eq_gains[SPOTIFYGTK_EQ_BANDS];
@@ -69,6 +70,7 @@ inflight_track_free (gpointer data)
 
 typedef struct {
   SpotifyNativePlayerService *service;
+  SpotifyNativeEngineControl *control;
   SpotifyNativePlayerState    state;
   gchar                      *message;
 } ProgressEvent;
@@ -273,7 +275,11 @@ static gboolean
 dispatch_progress (gpointer user_data)
 {
   ProgressEvent *event = user_data;
-  emit_state (event->service, event->state, event->message);
+  /* A stopped or superseded worker may already have queued this update. */
+  if (event->service->control == event->control &&
+      !g_cancellable_is_cancelled (event->service->cancellable))
+    emit_state (event->service, event->state, event->message);
+  spotifygtk_native_engine_control_free (event->control);
   g_object_unref (event->service);
   g_free (event->message);
   g_free (event);
@@ -285,7 +291,12 @@ engine_progress (SpotifyNativeEngineStage stage, const gchar *message,
                  gpointer user_data)
 {
   SpotifyNativePlayerService *self = user_data;
+  if (stage == SPOTIFYGTK_ENGINE_KEY_REFUSED) {
+    self->key_refused = TRUE;
+    return;
+  }
   ProgressEvent *event = g_new0 (ProgressEvent, 1);
+  event->control = spotifygtk_native_engine_control_ref (self->control);
   event->service = g_object_ref (self);
   event->message = g_strdup (message);
   switch (stage) {
@@ -407,6 +418,13 @@ on_engine_finished (GObject *source, GAsyncResult *result, gpointer user_data)
     return;
   }
 
+  if (!ok && !cancelled && self->key_refused) {
+    emit_state (self, SPOTIFYGTK_PLAYER_ERROR,
+                "Spotify declined playback. Wait a moment and try again.");
+    g_object_unref (self);
+    return;
+  }
+
   if (!ok && !cancelled && self->track_uri &&
       !g_str_has_prefix (self->track_uri, "local:track:") &&
       g_strcmp0 (self->retry_uri, self->track_uri) != 0) {
@@ -466,7 +484,6 @@ start_uri_internal (SpotifyNativePlayerService *self,
                     gboolean continuation, GError **error)
 {
   g_return_val_if_fail (SPOTIFYGTK_IS_PLAYER_SERVICE (self), FALSE);
-  self->unavailable = FALSE;
   /* Record explicit play intent when requested, not later when its worker
    * becomes available. A subsequent pause must win over that queued start. */
   if (!keep_pause) self->paused_requested = FALSE;
@@ -508,6 +525,8 @@ start_uri_internal (SpotifyNativePlayerService *self,
   }
   g_free (self->track_uri);
   self->track_uri = g_strdup (track_uri);
+  self->unavailable = FALSE;
+  self->key_refused = FALSE;
   self->cancellable = g_cancellable_new ();
   self->control = spotifygtk_native_engine_control_new ();
   spotifygtk_native_engine_control_set_audio_options (self->control,
@@ -780,6 +799,12 @@ spotifygtk_player_service_is_active (SpotifyNativePlayerService *self)
 {
   g_return_val_if_fail (SPOTIFYGTK_IS_PLAYER_SERVICE (self), FALSE);
   return self->task != NULL;
+}
+
+gboolean
+spotifygtk_player_service_key_refused (SpotifyNativePlayerService *self)
+{
+  return self->state == SPOTIFYGTK_PLAYER_ERROR && self->key_refused;
 }
 
 SpotifyNativePlayerState
