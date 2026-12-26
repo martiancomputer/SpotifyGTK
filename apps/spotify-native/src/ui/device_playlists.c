@@ -454,7 +454,13 @@ spotifygtk_device_playlists_move (SpotifyGtkDevicePlaylists *self, const gchar *
   const gchar *prev = "";
   guint occurrence = 0, position = 0, next = 0;
   for (guint i = 0; i < rows->len; i++) {
-    guint old = i == to ? from : i >= from && i < to ? i + 1 : i > to && i <= from ? i - 1 : i;
+    guint old = i;
+    if (i == to)
+      old = from;
+    else if (from < to && i >= from && i < to)
+      old = i + 1;
+    else if (from > to && i > to && i <= from)
+      old = i - 1;
     SpotifyNativeTrack *track = rows->pdata[old];
     if (!track->device_index) {
       prev = track->uri;
