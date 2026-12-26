@@ -181,6 +181,7 @@ void spotifygtk_native_session_disconnect (SpotifyNativeSession *self);
  * Call this before disconnecting a window from the session during teardown. */
 void spotifygtk_native_session_cancel_callbacks (SpotifyNativeSession *self);
 
+gboolean spotifygtk_native_session_auth_failed (SpotifyNativeSession *self);
 SpotifyNativeSessionState spotifygtk_native_session_get_state (SpotifyNativeSession *self);
 
 /* Canonical username from APWelcome. NULL until the session is READY.

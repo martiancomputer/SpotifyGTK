@@ -220,12 +220,12 @@ static const gchar *
 result_icon_for_kind (const gchar *kind)
 {
   if (g_strcmp0 (kind, "artist") == 0)
-    return "avatar-default-symbolic";
+    return "spotifygtk-artist-symbolic";
   if (g_strcmp0 (kind, "album") == 0)
-    return "media-optical-symbolic";
+    return "spotifygtk-album-symbolic";
   if (g_strcmp0 (kind, "playlist") == 0)
-    return "folder-music-symbolic";
-  return "audio-x-generic-symbolic";
+    return "spotifygtk-folder-symbolic";
+  return "spotifygtk-track-symbolic";
 }
 
 static GtkWidget *
@@ -274,8 +274,8 @@ build_result_row (const gchar *kind, const gchar *uri, const gchar *title_text,
     gtk_box_append (GTK_BOX (details), detail);
 
   GtkWidget *action = gtk_image_new_from_icon_name (playable ?
-                                                    "media-playback-start-symbolic" :
-                                                    "go-next-symbolic");
+                                                    "spotifygtk-play-symbolic" :
+                                                    "spotifygtk-forward-symbolic");
   gtk_widget_set_opacity (action, playable ? 1.0 : 0.45);
   gtk_widget_set_tooltip_text (action, playable ?
                                "Play this track with the native engine." :
@@ -555,7 +555,7 @@ build_header_search (GuiRuntime *runtime)
   GtkWidget *box = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 6);
   gtk_widget_set_size_request (box, 360, -1);
 
-  GtkWidget *icon = gtk_image_new_from_icon_name ("system-search-symbolic");
+  GtkWidget *icon = gtk_image_new_from_icon_name ("spotifygtk-search-symbolic");
   gtk_box_append (GTK_BOX (box), icon);
 
   runtime->search_entry = gtk_search_entry_new ();
@@ -1235,6 +1235,9 @@ build_settings_page (void)
 static void
 on_activate (GtkApplication *app, gpointer user_data)
 {
+  gtk_icon_theme_add_resource_path (gtk_icon_theme_get_for_display (gdk_display_get_default ()),
+                                    "/com/github/spotifygtk/SpotifyNative/icons");
+  gtk_window_set_default_icon_name (APP_ID);
   GtkWindow *window = g_object_get_data (G_OBJECT (app), "main-window");
   if (window) {
     gtk_window_present (window);

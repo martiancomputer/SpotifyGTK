@@ -36,6 +36,9 @@ spotifygtk_app_activate (GApplication *app)
   SpotifyGtkApp *self = SPOTIFYGTK_APP (app);
 
   if (!self->window) {
+    gtk_icon_theme_add_resource_path (gtk_icon_theme_get_for_display (gdk_display_get_default ()),
+                                      "/com/github/spotifygtk/SpotifyNative/icons");
+    gtk_window_set_default_icon_name (APP_ID);
     self->auth   = spotifygtk_auth_new ();
     self->api    = spotifygtk_api_new (self->auth);
     self->window = spotifygtk_window_new (GTK_APPLICATION (app));

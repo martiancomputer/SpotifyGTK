@@ -1,8 +1,13 @@
 gnome = import('gnome')
 
-# Icons the theme does not provide. Compiled in rather than installed to a
-# theme directory so they resolve from a build tree as well as an install.
-ui_resources = gnome.compile_resources(
+# Keep app-owned symbols available in both installed and development builds.
+# Symbolic SVG strokes are expanded to filled paths for GTK mask rendering.
+action_resources = gnome.compile_resources(
+  'spotifygtk-actions', 'actions.gresource.xml',
+  source_dir: meson.current_source_dir(),
+  c_name: 'spotifygtk_actions',
+)
+ui_resources = action_resources + gnome.compile_resources(
   'spotifygtk-ui-resources', 'icons.gresource.xml',
   source_dir: meson.current_source_dir(),
   c_name: 'spotifygtk_ui_resources',

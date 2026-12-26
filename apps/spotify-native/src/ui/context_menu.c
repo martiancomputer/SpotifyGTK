@@ -91,7 +91,7 @@ spotifygtk_context_menu_add_submenu (SpotifyGtkContextMenu *menu, const gchar *l
   gtk_label_set_xalign (GTK_LABEL (text), 0);
   gtk_widget_set_hexpand (text, TRUE);
   gtk_box_append (GTK_BOX (content), text);
-  gtk_box_append (GTK_BOX (content), gtk_image_new_from_icon_name ("go-next-symbolic"));
+  gtk_box_append (GTK_BOX (content), gtk_image_new_from_icon_name ("spotifygtk-forward-symbolic"));
   gtk_menu_button_set_child (GTK_MENU_BUTTON (button), content);
   gtk_menu_button_set_direction (GTK_MENU_BUTTON (button), GTK_ARROW_RIGHT);
   gtk_menu_button_set_has_frame (GTK_MENU_BUTTON (button), FALSE);

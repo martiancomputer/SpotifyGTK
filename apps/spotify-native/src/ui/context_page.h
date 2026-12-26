@@ -68,6 +68,9 @@ void spotifygtk_context_page_load (SpotifyGtkContextPage *self,
                                    const gchar           *cover_id,
                                    GdkTexture            *preview);
 
+const gchar *spotifygtk_context_page_title (SpotifyGtkContextPage *self);
+void spotifygtk_context_page_position_notice (SpotifyGtkContextPage *self, GtkWidget *notice);
+void spotifygtk_context_page_refresh_playlist (SpotifyGtkContextPage *self);
 void spotifygtk_context_page_playlist_changed (SpotifyGtkContextPage *self, const gchar *uri);
 
 /* Confirmed server append. Invalidates this URI's browsing snapshot and updates

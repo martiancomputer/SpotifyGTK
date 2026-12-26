@@ -35,6 +35,7 @@ struct _SpotifyGtkNowPlayingPanel {
   GtkStack   *content_stack;
   GtkLabel   *lyrics_status;
   GtkButton  *lyrics_retry;
+  GtkWidget  *lyrics_info;
   GtkLabel   *lyrics_previous;
   GtkLabel   *lyrics_current;
   GtkLabel   *lyrics_next;
@@ -486,7 +487,7 @@ spotifygtk_now_playing_panel_init (SpotifyGtkNowPlayingPanel *self)
   self->collapse_btn = GTK_BUTTON (gtk_button_new ());
   gtk_widget_add_css_class (GTK_WIDGET (self->collapse_btn), "flat");
   GtkWidget *collapse_box = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 12);
-  GtkWidget *collapse_icon = gtk_image_new_from_icon_name ("go-next-symbolic");
+  GtkWidget *collapse_icon = gtk_image_new_from_icon_name ("spotifygtk-forward-symbolic");
   gtk_image_set_pixel_size (GTK_IMAGE (collapse_icon), 14);
   gtk_box_append (GTK_BOX (collapse_box), collapse_icon);
   GtkWidget *collapse_label = gtk_label_new ("Collapse");
@@ -516,7 +517,7 @@ spotifygtk_now_playing_panel_init (SpotifyGtkNowPlayingPanel *self)
    * paintable at a fixed pixel size, centred, which is why the cover
    * previously sat small inside a large square. GtkPicture scales its
    * paintable to the allocation, which is exactly what a cover wants. */
-  self->album_art = GTK_IMAGE (gtk_image_new_from_icon_name ("audio-x-generic-symbolic"));
+  self->album_art = GTK_IMAGE (gtk_image_new_from_icon_name ("spotifygtk-track-symbolic"));
   gtk_image_set_pixel_size (self->album_art, 96);
   gtk_widget_add_css_class (GTK_WIDGET (self->album_art), "art-large");
 
@@ -625,9 +626,15 @@ spotifygtk_now_playing_panel_init (SpotifyGtkNowPlayingPanel *self)
   gtk_widget_add_css_class (GTK_WIDGET (self->lyrics_status), "dim-text");
   gtk_label_set_wrap (self->lyrics_status, TRUE);
   gtk_label_set_xalign (self->lyrics_status, 0.0f);
+  self->lyrics_info = gtk_image_new_from_icon_name ("spotifygtk-info-symbolic");
+  gtk_image_set_pixel_size (GTK_IMAGE (self->lyrics_info), 22);
+  gtk_widget_set_halign (self->lyrics_info, GTK_ALIGN_START);
+  gtk_widget_set_visible (self->lyrics_info, FALSE);
+  gtk_box_append (GTK_BOX (lyrics_box), self->lyrics_info);
   gtk_box_append (GTK_BOX (lyrics_box), GTK_WIDGET (self->lyrics_status));
   self->lyrics_retry = GTK_BUTTON (gtk_button_new_with_label ("Retry lyrics"));
-  gtk_widget_add_css_class (GTK_WIDGET (self->lyrics_retry), "flat");
+  gtk_widget_set_halign (GTK_WIDGET (self->lyrics_retry), GTK_ALIGN_START);
+  g_object_bind_property (self->lyrics_retry, "visible", self->lyrics_info, "visible", 0);
   gtk_widget_set_visible (GTK_WIDGET (self->lyrics_retry), FALSE);
   g_signal_connect (self->lyrics_retry, "clicked",
                     G_CALLBACK (on_lyrics_retry_clicked), self);
@@ -810,6 +817,7 @@ spotifygtk_now_playing_panel_set_playing (SpotifyGtkNowPlayingPanel *self, gbool
 static void
 lyrics_show_status (SpotifyGtkNowPlayingPanel *self, const gchar *message)
 {
+  gtk_widget_set_visible (GTK_WIDGET (self->lyrics_retry), FALSE);
   gtk_label_set_text (self->lyrics_status, message);
   gtk_widget_set_visible (GTK_WIDGET (self->lyrics_status), TRUE);
   gtk_widget_set_visible (self->lyrics_timed_scroller, FALSE);
@@ -910,7 +918,7 @@ lyrics_install (SpotifyGtkNowPlayingPanel *self, GPtrArray *lines,
     gtk_widget_set_visible (self->lyrics_timed_scroller, FALSE);
     gtk_widget_set_visible (self->lyrics_plain_scroller, TRUE);
   } else {
-    lyrics_show_retry_status (self, "No matching lyrics found on LRCLIB");
+    lyrics_show_status (self, "No lyrics found for this track.");
   }
 }
 
@@ -953,7 +961,7 @@ lyrics_online_finished (GObject *source, GAsyncResult *result,
   }
   if (error) {
     if (!g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
-      lyrics_show_retry_status (self, "Lyrics lookup failed; try again");
+      lyrics_show_retry_status (self, "We couldn’t load lyrics for this track.");
     lyrics_request_free (request);
     return;
   }
@@ -966,7 +974,7 @@ lyrics_online_finished (GObject *source, GAsyncResult *result,
     seconds = CLAMP (seconds, 1, 3600);
     self->lyrics_retry_until_us = g_get_monotonic_time () +
                                    (gint64) seconds * G_USEC_PER_SEC;
-    lyrics_show_retry_status (self, "Lyrics service is busy; try later");
+    lyrics_show_retry_status (self, "The lyrics service is busy. Try again later.");
     lyrics_request_free (request);
     return;
   }
@@ -976,12 +984,12 @@ lyrics_online_finished (GObject *source, GAsyncResult *result,
       return;
     }
     lyrics_cache_put (self, NULL, NULL); /* short-lived negative result */
-    lyrics_show_retry_status (self, "No matching lyrics found on LRCLIB");
+    lyrics_show_status (self, "No lyrics found for this track.");
     lyrics_request_free (request);
     return;
   }
   if (status != SOUP_STATUS_OK || !bytes) {
-    lyrics_show_retry_status (self, "Lyrics lookup failed; try again");
+    lyrics_show_retry_status (self, "We couldn’t load lyrics for this track.");
     lyrics_request_free (request);
     return;
   }
@@ -1007,7 +1015,7 @@ lyrics_online_finished (GObject *source, GAsyncResult *result,
       self->lyrics_duration_ms);
     if (!object) {
       lyrics_cache_put (self, NULL, NULL);
-      lyrics_show_retry_status (self, "No matching lyrics found on LRCLIB");
+      lyrics_show_status (self, "No lyrics found for this track.");
       lyrics_request_free (request);
       return;
     }
@@ -1067,7 +1075,7 @@ lyrics_start_online (LyricsRequest *request)
     return;
   }
   if (g_get_monotonic_time () < self->lyrics_retry_until_us) {
-    lyrics_show_retry_status (self, "Lyrics service is busy; try later");
+    lyrics_show_retry_status (self, "The lyrics service is busy. Try again later.");
     lyrics_request_free (request);
     return;
   }
@@ -1119,7 +1127,7 @@ lyrics_send_online (LyricsRequest *request, gboolean search)
         "&duration=%" G_GINT64_FORMAT, title, artist, album, duration);
   g_autoptr(SoupMessage) message = soup_message_new (SOUP_METHOD_GET, url);
   if (!message) {
-    lyrics_show_status (self, "Lyrics lookup could not start");
+    lyrics_show_retry_status (self, "We couldn’t start the lyrics search.");
     lyrics_request_free (request);
     return;
   }

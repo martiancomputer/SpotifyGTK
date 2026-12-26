@@ -52,6 +52,15 @@ void spotifygtk_playlist_create (SpotifyMercury                *mercury,
                                  SpotifyPlaylistCreateCallback  callback,
                                  gpointer                       user_data);
 
+static inline gboolean
+spotifygtk_playlist_write_uncertain (gint32 status)
+{
+  return status <= 0 || status == 408 || status >= 500;
+}
+
+gboolean spotifygtk_playlist_append_matches (const guint8 *bytes, gsize size,
+                                              guint64 previous, GPtrArray *uris);
+
 /*
  * Append tracks to a playlist. `playlist_uri` may be a spotify:playlist:<id>
  * URI or a bare id.

@@ -80,6 +80,7 @@ struct _SpotifyGtkSettingsPage {
   SpotifyGtkSettings *settings;
   SpotifyGtkEqGraph  *eq_graph;
   AdwAvatar          *account_avatar;
+  GtkWidget          *output_picker;
   GtkWidget          *account_name;
   GtkWidget          *account_id;
   GtkWidget          *account_plan;
@@ -1490,6 +1491,7 @@ spotifygtk_settings_page_init (SpotifyGtkSettingsPage *self)
   GtkWidget *audio_group = build_subgroup ("Output");
   const gchar *default_devices[] = { "System default", NULL };
   GtkWidget *devices = build_dropdown (default_devices, 0, TRUE);
+  self->output_picker = devices;
   GtkListItemFactory *device_factory = gtk_signal_list_item_factory_new ();
   g_signal_connect (device_factory, "setup", G_CALLBACK (device_label_setup),
                     NULL);
@@ -1814,4 +1816,11 @@ SpotifyGtkSettingsPage *
 spotifygtk_settings_page_new (void)
 {
   return g_object_new (SPOTIFYGTK_TYPE_SETTINGS_PAGE, NULL);
+}
+
+void
+spotifygtk_settings_page_focus_output (SpotifyGtkSettingsPage *self)
+{
+  gtk_widget_grab_focus (self->output_picker);
+  refresh_output_devices (NULL, self->output_picker);
 }

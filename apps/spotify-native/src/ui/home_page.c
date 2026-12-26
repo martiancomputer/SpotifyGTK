@@ -289,8 +289,8 @@ add_shelf (SpotifyGtkHomePage *self)
   gtk_widget_set_size_request (s->heading, -1, 34);
   gtk_widget_set_hexpand (GTK_WIDGET (s->title), TRUE);
   gtk_box_append (GTK_BOX (s->heading), GTK_WIDGET (s->title));
-  s->previous = gtk_button_new_from_icon_name ("go-previous-symbolic");
-  s->next = gtk_button_new_from_icon_name ("go-next-symbolic");
+  s->previous = gtk_button_new_from_icon_name ("spotifygtk-back-symbolic");
+  s->next = gtk_button_new_from_icon_name ("spotifygtk-forward-symbolic");
   GtkWidget *arrows[] = { s->previous, s->next };
   for (guint i = 0; i < G_N_ELEMENTS (arrows); i++) {
     gtk_widget_add_css_class (arrows[i], "home-shelf-arrow");
@@ -459,7 +459,7 @@ spotifygtk_home_page_set_feed (SpotifyGtkHomePage *self, const SpotifyHomeFeed *
     gtk_label_set_text (q->subtitle, card->subtitle);
     gtk_widget_set_tooltip_text (q->open, card->title);
     gtk_image_set_from_icon_name (g_object_get_data (G_OBJECT (q->tile), "placeholder"),
-                                  "media-optical-symbolic");
+                                  spotifygtk_card_placeholder (card->uri));
     set_quick_visible (q, TRUE);
   }
   HomeQuickCard *liked = &self->quick[next++];
@@ -715,7 +715,7 @@ create_quick_grid (SpotifyGtkHomePage *self)
     gtk_widget_add_css_class (art, "home-quick-art");
     gtk_widget_set_overflow (art, GTK_OVERFLOW_HIDDEN);
     gtk_widget_set_size_request (art, 64, 64);
-    GtkWidget *placeholder = gtk_image_new_from_icon_name ("media-optical-symbolic");
+    GtkWidget *placeholder = gtk_image_new_from_icon_name ("spotifygtk-album-symbolic");
     gtk_image_set_pixel_size (GTK_IMAGE (placeholder), 30);
     gtk_overlay_set_child (GTK_OVERLAY (art), placeholder);
     g_object_set_data (G_OBJECT (card->tile), "placeholder", placeholder);
@@ -736,7 +736,7 @@ create_quick_grid (SpotifyGtkHomePage *self)
     gtk_box_append (GTK_BOX (body), labels);
     gtk_button_set_child (GTK_BUTTON (card->open), body);
     gtk_box_append (GTK_BOX (card->tile), card->open);
-    card->play = gtk_button_new_from_icon_name ("media-playback-start-symbolic");
+    card->play = gtk_button_new_from_icon_name ("spotifygtk-play-symbolic");
     gtk_widget_add_css_class (card->play, "home-quick-play");
     gtk_widget_set_tooltip_text (card->play, "Play");
     gtk_widget_set_valign (card->play, GTK_ALIGN_CENTER);
@@ -777,7 +777,7 @@ create_rotation_tile (SpotifyGtkHomePage *self, const gchar *title, const gchar 
   gtk_box_append (GTK_BOX (labels), name);
   gtk_box_append (GTK_BOX (labels), detail);
   gtk_box_append (GTK_BOX (body), labels);
-  GtkWidget *arrow = gtk_image_new_from_icon_name ("go-next-symbolic");
+  GtkWidget *arrow = gtk_image_new_from_icon_name ("spotifygtk-forward-symbolic");
   gtk_widget_add_css_class (arrow, "dim-text");
   gtk_widget_set_valign (arrow, GTK_ALIGN_START);
   gtk_box_append (GTK_BOX (body), arrow);
@@ -901,9 +901,9 @@ spotifygtk_home_page_init (SpotifyGtkHomePage *self)
   gtk_flow_box_set_column_spacing (GTK_FLOW_BOX (rotation), 14);
   gtk_flow_box_set_row_spacing (GTK_FLOW_BOX (rotation), 10);
   gtk_flow_box_insert (GTK_FLOW_BOX (rotation), create_rotation_tile (self,
-    "Your library", "Your saved albums and playlists", "media-playlist-repeat-symbolic", "home-repeat-icon", "library"), -1);
+    "Your library", "Your saved albums and playlists", "spotifygtk-repeat-symbolic", "home-repeat-icon", "library"), -1);
   gtk_flow_box_insert (GTK_FLOW_BOX (rotation), create_rotation_tile (self,
-    "Local collection", "Your music, on this device", "folder-music-symbolic", "home-local-icon", "local"), -1);
+    "Local collection", "Your music, on this device", "spotifygtk-folder-symbolic", "home-local-icon", "local"), -1);
   gtk_flow_box_insert (GTK_FLOW_BOX (rotation), create_rotation_tile (self,
     "Recently liked", "The latest additions to your library", "spotifygtk-heart-outline-symbolic", "home-liked-icon", "liked"), -1);
   gtk_box_append (GTK_BOX (self->rotation_box), rotation);

@@ -43,6 +43,16 @@ or below the destination song shows where it will land. Hold near the top or
 bottom of the list to scroll. Release to save the new order. Spotify playlists
 require an online ownership check. Local songs stay on this device.
 
+If Spotify does not confirm an addition, SpotifyGTK checks for the requested
+songs at the end of the playlist when it knows the previous length. If the
+result is still uncertain, choose **Check playlist** before adding the song
+again. For an order conflict, choose **Refresh playlist** to load the current
+order before moving the song.
+
+The trash button asks for confirmation. Deleting a device playlist keeps
+your music files. Removing a Spotify playlist takes it out of your library
+across devices. Other people with its link may still have access.
+
 ## Music on your computer
 
 Add music folders in Settings. The scanner reads tags and embedded artwork in
@@ -68,7 +78,16 @@ rendering can increase power use.
 Caching saves artwork and media information on disk. Clear cache removes that
 saved data, so subsequent browsing may need to download it again.
 
+When signing out, select **Clear the Spotify cache** if you also want to
+remove cached Spotify data. Local music and device playlists stay on the
+device either way.
+
 ## Troubleshooting
+
+Playback errors appear above the player. **Choose output** takes you to
+the audio device setting. A search failure leaves the query intact so you
+can use **Try again**. When offline, **Local files** opens your device library.
+
 
 If playback fails, record whether it affects one song or every song and whether
 the same song plays in the official client. An audio-key denial identifies the

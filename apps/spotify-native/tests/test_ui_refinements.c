@@ -432,7 +432,7 @@ test_right_collapse_style (void)
   g_assert_true (gtk_widget_has_css_class (label, "sidebar-action"));
   GtkWidget *icon = gtk_widget_get_first_child (gtk_button_get_child (GTK_BUTTON (button)));
   g_assert_true (GTK_IS_IMAGE (icon));
-  g_assert_cmpstr (gtk_image_get_icon_name (GTK_IMAGE (icon)), ==, "go-next-symbolic");
+  g_assert_cmpstr (gtk_image_get_icon_name (GTK_IMAGE (icon)), ==, "spotifygtk-forward-symbolic");
   g_assert_cmpint (gtk_image_get_pixel_size (GTK_IMAGE (icon)), ==, 14);
 }
 
@@ -1800,6 +1800,154 @@ playlist_add_result_fixture (SpotifyGtkNativeWindow *window, GtkPopover *popover
 }
 
 static void
+test_symbolic_icons (void)
+{
+  GtkIconTheme *theme = gtk_icon_theme_get_for_display (gdk_display_get_default ());
+  g_auto(GStrv) entries = g_resources_enumerate_children (
+    "/com/github/spotifygtk/SpotifyNative/icons/scalable/actions",
+    G_RESOURCE_LOOKUP_FLAGS_NONE, NULL);
+  g_assert_nonnull (entries);
+  g_assert_cmpuint (g_strv_length (entries), >=, 72);
+  for (guint i = 0; entries[i]; i++) {
+    g_assert_true (g_str_has_suffix (entries[i], "-symbolic.svg"));
+    g_autofree gchar *name = g_strndup (entries[i], strlen (entries[i]) - 4);
+    g_assert_true (gtk_icon_theme_has_icon (theme, name));
+    g_autoptr(GtkIconPaintable) paint = gtk_icon_theme_lookup_icon (
+      theme, name, NULL, 16, 1, GTK_TEXT_DIR_LTR, GTK_ICON_LOOKUP_FORCE_SYMBOLIC);
+    GFile *file = gtk_icon_paintable_get_file (paint);
+    g_assert_nonnull (file);
+    g_assert_true (g_file_has_uri_scheme (file, "resource"));
+  }
+  g_assert_true (gtk_icon_theme_has_icon (theme, "spotifygtk-library-symbolic"));
+  g_assert_true (gtk_icon_theme_has_icon (theme, "spotifygtk-queue-symbolic"));
+}
+
+static void
+test_uncertain_append (void)
+{
+  g_autoptr(GByteArray) list = g_byte_array_new ();
+  g_autoptr(GByteArray) items = g_byte_array_new ();
+  g_autoptr(GByteArray) item = g_byte_array_new ();
+  g_autoptr(GPtrArray) expected = g_ptr_array_new ();
+  const gchar *uri = "spotify:track:fixture";
+  g_ptr_array_add (expected, (gpointer) uri);
+  pb_write_bytes_field (item, 1, (const guint8 *) uri, strlen (uri));
+  pb_write_varint_field (items, 1, 550);
+  pb_write_message_field (items, 3, item->data, item->len);
+  pb_write_varint_field (list, 2, 551);
+  pb_write_message_field (list, 5, items->data, items->len);
+  g_assert_true (spotifygtk_playlist_append_matches (list->data, list->len, 550, expected));
+  g_assert_false (spotifygtk_playlist_append_matches (list->data, list->len, 551, expected));
+  g_assert_false (spotifygtk_playlist_append_matches (list->data, list->len - 1, 550, expected));
+  expected->pdata[0] = "spotify:track:different";
+  g_assert_false (spotifygtk_playlist_append_matches (list->data, list->len, 550, expected));
+  g_assert_true (spotifygtk_playlist_write_uncertain (503));
+  g_assert_true (spotifygtk_playlist_write_uncertain (408));
+  g_assert_false (spotifygtk_playlist_write_uncertain (403));
+}
+
+static void
+test_notices (void)
+{
+  SpotifyGtkSettings *settings = spotifygtk_settings_get_default ();
+  gboolean compact = spotifygtk_settings_get_compact_mode (settings);
+  spotifygtk_settings_set_compact_mode (settings, FALSE);
+  SpotifyGtkNativeWindow *window = spotifygtk_native_window_new (NULL);
+  GtkWidget *host = GTK_WIDGET (window);
+  gtk_widget_set_visible (window->login_gate, FALSE);
+  gtk_window_set_default_size (GTK_WINDOW (window), 1220, 830);
+  g_autofree gchar *uri = spotifygtk_device_playlists_create (window->device_playlists, "Dusk Signal");
+  SpotifyNativeTrack sample = { .name = "Night Ferry", .artists = "Mira Coast",
+                                .uri = "local:track:fixture", .duration_ms = 246000 };
+  g_assert_true (spotifygtk_device_playlists_add (window->device_playlists, uri, &sample));
+  spotifygtk_context_page_load (window->context_page, uri, "Dusk Signal", "Playlist", NULL, NULL);
+  context_refresh_action (window, uri, "Playlist");
+  spotifygtk_page_stack_show (window->page_stack, "context");
+  spotifygtk_sidebar_select_page (window->sidebar, "library");
+  remember_display_track (window, &sample);
+  window->current_track_uri = g_strdup (sample.uri);
+  window->current_track_duration_ms = sample.duration_ms;
+  show_now_playing (window, &sample);
+  spotifygtk_native_window_set_progress (window, 88000, sample.duration_ms);
+  gtk_window_present (GTK_WINDOW (window));
+  settle ();
+  SpotifyGtkTrackList *list = spotifygtk_context_page_get_list (window->context_page);
+  PlaylistMove *op = g_new0 (PlaylistMove, 1);
+  g_weak_ref_init (&op->window, window);
+  op->uri = g_strdup (uri);
+  op->generation = window->account_generation;
+  op->rows = spotifygtk_track_list_snapshot_for_track (list, NULL, NULL);
+  move_done (FALSE, 409, op);
+  g_assert_true (gtk_widget_get_visible (window->order_notice->box));
+  g_assert_nonnull (find_label (host, "Refresh playlist"));
+  for (gint theme = SPOTIFYGTK_THEME_DARK; theme <= SPOTIFYGTK_THEME_DARK_PLUS; theme++) {
+    apply_theme (theme);
+    gtk_window_set_default_size (GTK_WINDOW (window), theme == SPOTIFYGTK_THEME_LIGHT ? 800 : 1220, 830);
+    settle ();
+    g_autofree gchar *name = g_strdup_printf ("notice-theme-%d.png", theme);
+    save_preview (host, name);
+  }
+  g_signal_emit_by_name (window->order_notice->action, "clicked");
+  g_assert_false (gtk_widget_get_visible (window->order_notice->box));
+  on_context_action (uri, "Playlist", window);
+  settle ();
+  AdwAlertDialog *alert = ADW_ALERT_DIALOG (adw_application_window_get_visible_dialog (
+    ADW_APPLICATION_WINDOW (window)));
+  g_assert_nonnull (alert);
+  g_assert_nonnull (strstr (adw_alert_dialog_get_heading (alert), "Dusk Signal"));
+  g_assert_cmpstr (adw_alert_dialog_get_default_response (alert), ==, "cancel");
+  save_preview (host, "notice-delete.png");
+  adw_dialog_close (ADW_DIALOG (alert));
+  settle ();
+  g_autoptr(GPtrArray) kept = spotifygtk_device_playlists_tracks (window->device_playlists, uri, NULL);
+  g_assert_cmpuint (kept->len, ==, 1);
+  spotifygtk_native_window_log_out (window);
+  settle ();
+  alert = ADW_ALERT_DIALOG (adw_application_window_get_visible_dialog (ADW_APPLICATION_WINDOW (window)));
+  g_assert_cmpstr (adw_alert_dialog_get_default_response (alert), ==, "cancel");
+  g_assert_false (gtk_check_button_get_active (GTK_CHECK_BUTTON (adw_alert_dialog_get_extra_child (alert))));
+  save_preview (host, "notice-sign-out.png");
+  adw_dialog_close (ADW_DIALOG (alert));
+  settle ();
+  g_test_expect_message (NULL, G_LOG_LEVEL_WARNING, "*Player error*");
+  on_player_state_changed (window->player, SPOTIFYGTK_PLAYER_ERROR, "fixture", window);
+  g_test_assert_expected_messages ();
+  g_assert_true (gtk_widget_get_visible (window->playback_notice->box));
+  g_assert_false (gtk_widget_get_visible (window->connection_notice->box));
+  settle ();
+  save_preview (host, "notice-playback.png");
+  on_player_state_changed (window->player, SPOTIFYGTK_PLAYER_PLAYING, "", window);
+  g_assert_false (gtk_widget_get_visible (window->playback_notice->box));
+  on_context_action (uri, "Playlist", window);
+  settle ();
+  alert = ADW_ALERT_DIALOG (adw_application_window_get_visible_dialog (ADW_APPLICATION_WINDOW (window)));
+  GtkWidget *confirm = button_for (GTK_WIDGET (alert), "Delete playlist");
+  g_assert_nonnull (confirm);
+  g_signal_emit_by_name (confirm, "clicked");
+  settle ();
+  g_autoptr(GPtrArray) removed = spotifygtk_device_playlists_tracks (window->device_playlists, uri, NULL);
+  g_assert_cmpuint (removed->len, ==, 0);
+  g_assert_true (gtk_widget_get_visible (window->feedback->box));
+  g_assert_cmpstr (gtk_label_get_text (window->feedback->heading), ==, "Device playlist deleted");
+  notice_hide (window->feedback);
+
+  navigate_to_page (window, "search");
+  GtkWidget *entry = find_type (GTK_WIDGET (window->search_page), GTK_TYPE_SEARCH_ENTRY);
+  gtk_editable_set_text (GTK_EDITABLE (entry), "Night Ferry");
+  g_signal_emit_by_name (entry, "activate");
+  settle ();
+  GtkWidget *retry = button_for (GTK_WIDGET (window->search_page), "Try again");
+  g_assert_nonnull (retry);
+  g_signal_emit_by_name (retry, "clicked");
+  g_assert_cmpstr (gtk_editable_get_text (GTK_EDITABLE (entry)), ==, "Night Ferry");
+  g_assert_nonnull (find_label (GTK_WIDGET (window->search_page), "Search is offline"));
+  settle ();
+  save_preview (host, "notice-search.png");
+  gtk_window_destroy (GTK_WINDOW (window));
+  spotifygtk_settings_set_compact_mode (settings, compact);
+}
+
+static void
 test_playlist_add_refreshes_cached_contents (void)
 {
   const gchar *uri = "spotify:playlist:0000000000000000000001";
@@ -1832,6 +1980,9 @@ test_playlist_add_refreshes_cached_contents (void)
   on_playlist_pick_add_done (FALSE, 503,
       playlist_add_result_fixture (window, popover, uri));
   g_assert_false (pick->adding);
+  g_assert_true (gtk_widget_get_visible (window->feedback->box));
+  g_assert_cmpstr (gtk_button_get_label (GTK_BUTTON (window->feedback->action)), ==, "Check playlist");
+  g_assert_cmpstr (g_object_get_data (G_OBJECT (window->feedback->action), "check-playlist"), ==, uri);
   g_autofree gchar *failed_key = spotifygtk_catalog_context_key (uri, 200);
   g_assert_cmpstr (old_key, ==, failed_key);
   on_playlist_pick_add_done (TRUE, 200,
@@ -3478,6 +3629,9 @@ main (int argc, char **argv)
   adw_init ();
   g_object_set (gtk_settings_get_default (), "gtk-enable-animations", FALSE, NULL);
   apply_theme (SPOTIFYGTK_THEME_DARK_PLUS);
+  g_test_add_func ("/ui/feedback/icons", test_symbolic_icons);
+  g_test_add_func ("/ui/feedback/append", test_uncertain_append);
+  g_test_add_func ("/ui/feedback/notices", test_notices);
   g_test_add_func ("/ui/scroll/dialogs", test_dialog_scrolling);
   g_test_add_func ("/ui/overhaul/settings", test_overhaul_settings);
   g_test_add_func ("/ui/overhaul/filter-manager", test_filter_manager);

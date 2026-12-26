@@ -42,7 +42,7 @@ spotifygtk_now_playing_bar_constructed (GObject *object)
   GtkWidget *left = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 10);
   gtk_widget_set_size_request (left, 280, -1);
 
-  self->album_art = GTK_IMAGE (gtk_image_new_from_icon_name ("audio-x-generic-symbolic"));
+  self->album_art = GTK_IMAGE (gtk_image_new_from_icon_name ("spotifygtk-track-symbolic"));
   gtk_image_set_pixel_size (self->album_art, 48);
 
   GtkWidget *info_box = gtk_box_new (GTK_ORIENTATION_VERTICAL, 2);
@@ -65,9 +65,9 @@ spotifygtk_now_playing_bar_constructed (GObject *object)
   GtkWidget *ctrl_row = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 8);
   gtk_widget_set_halign (ctrl_row, GTK_ALIGN_CENTER);
 
-  self->prev_btn = GTK_BUTTON (gtk_button_new_from_icon_name ("media-skip-backward-symbolic"));
-  self->play_btn = GTK_BUTTON (gtk_button_new_from_icon_name ("media-playback-start-symbolic"));
-  self->next_btn = GTK_BUTTON (gtk_button_new_from_icon_name ("media-skip-forward-symbolic"));
+  self->prev_btn = GTK_BUTTON (gtk_button_new_from_icon_name ("spotifygtk-previous-symbolic"));
+  self->play_btn = GTK_BUTTON (gtk_button_new_from_icon_name ("spotifygtk-play-symbolic"));
+  self->next_btn = GTK_BUTTON (gtk_button_new_from_icon_name ("spotifygtk-next-symbolic"));
 
   gtk_widget_add_css_class (GTK_WIDGET (self->play_btn), "circular");
   gtk_widget_add_css_class (GTK_WIDGET (self->play_btn), "suggested-action");
@@ -96,7 +96,7 @@ spotifygtk_now_playing_bar_constructed (GObject *object)
   gtk_widget_set_size_request (right, 200, -1);
   gtk_widget_set_halign  (right, GTK_ALIGN_END);
 
-  GtkWidget *vol_icon = gtk_image_new_from_icon_name ("audio-volume-medium-symbolic");
+  GtkWidget *vol_icon = gtk_image_new_from_icon_name ("spotifygtk-volume-medium-symbolic");
   self->volume = GTK_SCALE (gtk_scale_new_with_range (GTK_ORIENTATION_HORIZONTAL, 0, 100, 1));
   gtk_scale_set_draw_value (self->volume, FALSE);
   gtk_range_set_value      (GTK_RANGE (self->volume), 50);
@@ -118,7 +118,7 @@ spotifygtk_now_playing_bar_update (SpotifyNowPlayingBar *self, const gchar *trac
   gtk_label_set_text (self->artist_label, artist ? artist : "");
 
   gtk_button_set_icon_name (self->play_btn,
-    is_playing ? "media-playback-pause-symbolic" : "media-playback-start-symbolic");
+    is_playing ? "spotifygtk-pause-symbolic" : "spotifygtk-play-symbolic");
 
   if (duration_ms > 0)
     gtk_range_set_value (GTK_RANGE (self->progress), (gdouble) position_ms / (gdouble) duration_ms);

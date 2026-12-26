@@ -19,9 +19,9 @@ struct _SpotifyWindow {
 G_DEFINE_FINAL_TYPE (SpotifyWindow, spotifygtk_window, ADW_TYPE_APPLICATION_WINDOW)
 
 static const struct { const gchar *icon; const gchar *label; const gchar *page; } SIDEBAR[] = {
-  { "music-note-symbolic",    "Now Playing", "now-playing" },
-  { "system-search-symbolic", "Search",      "search"      },
-  { "view-list-symbolic",     "Library",     "library"     },
+  { "spotifygtk-track-symbolic",    "Now Playing", "now-playing" },
+  { "spotifygtk-search-symbolic", "Search",      "search"      },
+  { "spotifygtk-library-symbolic",     "Library",     "library"     },
 };
 
 static void

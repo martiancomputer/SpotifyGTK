@@ -66,7 +66,7 @@ static void
 update_play_button_icon (SpotifyGtkNowPlayingBar *self)
 {
   const gchar *icon_name = self->is_playing ?
-    "media-playback-pause-symbolic" : "media-playback-start-symbolic";
+    "spotifygtk-pause-symbolic" : "spotifygtk-play-symbolic";
   gtk_button_set_icon_name (self->play_pause_btn, icon_name);
 }
 
@@ -176,7 +176,7 @@ spotifygtk_now_playing_bar_init (SpotifyGtkNowPlayingBar *self)
   GtkWidget *left = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 12);
   gtk_widget_set_size_request (left, 240, -1);
 
-  self->album_art = GTK_IMAGE (gtk_image_new_from_icon_name ("audio-x-generic-symbolic"));
+  self->album_art = GTK_IMAGE (gtk_image_new_from_icon_name ("spotifygtk-track-symbolic"));
   gtk_image_set_pixel_size (self->album_art, 56);
   gtk_widget_add_css_class (GTK_WIDGET (self->album_art), "card");
   gtk_box_append (GTK_BOX (left), GTK_WIDGET (self->album_art));
@@ -209,11 +209,11 @@ spotifygtk_now_playing_bar_init (SpotifyGtkNowPlayingBar *self)
   GtkWidget *controls = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 8);
   gtk_widget_set_halign (controls, GTK_ALIGN_CENTER);
 
-  self->shuffle_btn = GTK_BUTTON (create_icon_button ("media-playlist-shuffle-symbolic", "Shuffle"));
-  self->prev_btn = GTK_BUTTON (create_icon_button ("media-skip-backward-symbolic", "Previous"));
-  self->play_pause_btn = GTK_BUTTON (gtk_button_new_from_icon_name ("media-playback-start-symbolic"));
-  self->next_btn = GTK_BUTTON (create_icon_button ("media-skip-forward-symbolic", "Next"));
-  self->repeat_btn = GTK_BUTTON (create_icon_button ("media-playlist-repeat-symbolic", "Repeat"));
+  self->shuffle_btn = GTK_BUTTON (create_icon_button ("spotifygtk-shuffle-symbolic", "Shuffle"));
+  self->prev_btn = GTK_BUTTON (create_icon_button ("spotifygtk-previous-symbolic", "Previous"));
+  self->play_pause_btn = GTK_BUTTON (gtk_button_new_from_icon_name ("spotifygtk-play-symbolic"));
+  self->next_btn = GTK_BUTTON (create_icon_button ("spotifygtk-next-symbolic", "Next"));
+  self->repeat_btn = GTK_BUTTON (create_icon_button ("spotifygtk-repeat-symbolic", "Repeat"));
 
   gtk_widget_add_css_class (GTK_WIDGET (self->play_pause_btn), "circular");
   gtk_widget_add_css_class (GTK_WIDGET (self->play_pause_btn), "suggested-action");
@@ -259,7 +259,7 @@ spotifygtk_now_playing_bar_init (SpotifyGtkNowPlayingBar *self)
   GtkWidget *right = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 8);
   gtk_widget_set_size_request (right, 200, -1);
 
-  GtkWidget *vol_icon = gtk_image_new_from_icon_name ("audio-volume-high-symbolic");
+  GtkWidget *vol_icon = gtk_image_new_from_icon_name ("spotifygtk-volume-high-symbolic");
   self->volume_scale = GTK_SCALE (gtk_scale_new_with_range (GTK_ORIENTATION_HORIZONTAL, 0.0, 100.0, 1.0));
   gtk_scale_set_draw_value (self->volume_scale, FALSE);
   gtk_range_set_value (GTK_RANGE (self->volume_scale), 50.0);
@@ -267,7 +267,7 @@ spotifygtk_now_playing_bar_init (SpotifyGtkNowPlayingBar *self)
 
   g_signal_connect (self->volume_scale, "value-changed", G_CALLBACK (on_volume_changed), self);
 
-  self->queue_btn = GTK_BUTTON (create_icon_button ("view-list-symbolic", "Queue"));
+  self->queue_btn = GTK_BUTTON (create_icon_button ("spotifygtk-queue-symbolic", "Queue"));
   g_signal_connect_swapped (self->queue_btn, "clicked", G_CALLBACK (g_signal_emit_by_name), self);
 
   gtk_box_append (GTK_BOX (right), vol_icon);
@@ -304,9 +304,9 @@ spotifygtk_now_playing_bar_set_album_art (SpotifyGtkNowPlayingBar *self,
   g_return_if_fail (SPOTIFYGTK_IS_NOW_PLAYING_BAR (self));
   if (image_path && *image_path) {
     /* TODO: Use image_cache when wired */
-    gtk_image_set_from_icon_name (self->album_art, "audio-x-generic-symbolic");
+    gtk_image_set_from_icon_name (self->album_art, "spotifygtk-track-symbolic");
   } else {
-    gtk_image_set_from_icon_name (self->album_art, "audio-x-generic-symbolic");
+    gtk_image_set_from_icon_name (self->album_art, "spotifygtk-track-symbolic");
   }
 }
 

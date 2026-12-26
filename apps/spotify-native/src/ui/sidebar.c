@@ -96,12 +96,12 @@ static const struct {
   const gchar *label;
   const gchar *icon;
 } NAV_ITEMS[] = {
-  { "home",    "Home",        "go-home-symbolic" },
-  { "search",  "Search",      "system-search-symbolic" },
+  { "home",    "Home",        "spotifygtk-home-symbolic" },
+  { "search",  "Search",      "spotifygtk-search-symbolic" },
   { "liked",   "Liked Songs", "spotifygtk-heart-outline-symbolic" },
-  { "library", "Library",     "view-list-symbolic" },
-  { "playlists","Playlists",  "view-app-grid-symbolic" },
-  { "settings","Settings",    "preferences-system-symbolic" },
+  { "library", "Library",     "spotifygtk-library-symbolic" },
+  { "playlists","Playlists",  "spotifygtk-playlist-symbolic" },
+  { "settings","Settings",    "spotifygtk-settings-symbolic" },
 };
 
 static void
@@ -194,7 +194,7 @@ build_nav_row (const gchar *label_text, const gchar *icon_name)
   gtk_widget_set_margin_bottom (box, 10);
 
   GtkWidget *icon = gtk_image_new_from_icon_name (icon_name);
-  gtk_image_set_pixel_size (GTK_IMAGE (icon), 18);
+  gtk_image_set_pixel_size (GTK_IMAGE (icon), 20);
   gtk_box_append (GTK_BOX (box), icon);
 
   GtkWidget *label = gtk_label_new (label_text);
@@ -285,7 +285,7 @@ spotifygtk_sidebar_init (SpotifyGtkSidebar *self)
 
   /* --- Bottom actions --- */
   GtkWidget *pin_action = build_sidebar_action ("Pin current album or playlist",
-                                                "list-add-symbolic");
+                                                "spotifygtk-pin-symbolic");
   gtk_widget_set_margin_start (pin_action, 10);
   gtk_widget_set_margin_end (pin_action, 10);
   gtk_widget_set_tooltip_text (pin_action,
@@ -294,7 +294,7 @@ spotifygtk_sidebar_init (SpotifyGtkSidebar *self)
                             G_CALLBACK (emit_pin_requested), self);
   gtk_box_append (GTK_BOX (self), pin_action);
 
-  GtkWidget *collapse_action = build_sidebar_action ("Collapse", "go-previous-symbolic");
+  GtkWidget *collapse_action = build_sidebar_action ("Collapse", "spotifygtk-back-symbolic");
   gtk_widget_set_margin_start (collapse_action, 10);
   gtk_widget_set_margin_end (collapse_action, 10);
   gtk_widget_set_margin_bottom (collapse_action, 16);
@@ -351,20 +351,7 @@ spotifygtk_sidebar_add_pinned (SpotifyGtkSidebar *self,
 
   gtk_box_append (GTK_BOX (box), info);
 
-  /*
-   * Not every icon theme has a pin. "view-pin-symbolic" is in Adwaita but not
-   * in Breeze, and a missing symbolic icon does not fall back quietly -- it
-   * draws the broken-image tile, in red, on every pinned row. Ask the theme
-   * first and use the star it definitely has if the pin is not there.
-   */
-  const gchar *pin_icon = "starred-symbolic";
-  GdkDisplay *display = gtk_widget_get_display (GTK_WIDGET (self));
-  if (display) {
-    GtkIconTheme *theme = gtk_icon_theme_get_for_display (display);
-    if (theme && gtk_icon_theme_has_icon (theme, "view-pin-symbolic"))
-      pin_icon = "view-pin-symbolic";
-  }
-  GtkWidget *pin = gtk_image_new_from_icon_name (pin_icon);
+  GtkWidget *pin = gtk_image_new_from_icon_name ("spotifygtk-pin-symbolic");
   gtk_image_set_pixel_size (GTK_IMAGE (pin), 14);
   gtk_widget_add_css_class (pin, "pin-icon");
   gtk_widget_set_valign (pin, GTK_ALIGN_CENTER);

@@ -481,7 +481,7 @@ spotifygtk_track_row_init (SpotifyGtkTrackRow *self)
   gtk_widget_set_valign (GTK_WIDGET (self->track_num), GTK_ALIGN_FILL);
   gtk_overlay_set_child (GTK_OVERLAY (cover_slot), GTK_WIDGET (self->track_num));
 
-  self->album_art = GTK_IMAGE (gtk_image_new_from_icon_name ("audio-x-generic-symbolic"));
+  self->album_art = GTK_IMAGE (gtk_image_new_from_icon_name ("spotifygtk-track-symbolic"));
   gtk_image_set_pixel_size (self->album_art, ROW_COVER_PX);
   gtk_widget_set_halign (GTK_WIDGET (self->album_art), GTK_ALIGN_FILL);
   gtk_widget_set_valign (GTK_WIDGET (self->album_art), GTK_ALIGN_FILL);
@@ -604,7 +604,7 @@ spotifygtk_track_row_init (SpotifyGtkTrackRow *self)
   gtk_widget_set_halign (GTK_WIDGET (self->action_box), GTK_ALIGN_END);
   gtk_widget_set_valign (GTK_WIDGET (self->action_box), GTK_ALIGN_CENTER);
   gtk_widget_set_margin_end (GTK_WIDGET (self->action_box), ROW_STATUS_MARGIN_END);
-  self->play_btn = GTK_BUTTON (gtk_button_new_from_icon_name ("media-playback-start-symbolic"));
+  self->play_btn = GTK_BUTTON (gtk_button_new_from_icon_name ("spotifygtk-play-symbolic"));
   gtk_widget_add_css_class (GTK_WIDGET (self->play_btn), "flat");
   gtk_box_append (GTK_BOX (self->action_box), GTK_WIDGET (self->play_btn));
   gtk_widget_set_opacity (GTK_WIDGET (self->action_box), 0.0);
@@ -797,7 +797,7 @@ spotifygtk_track_row_set_native_track (SpotifyGtkTrackRow       *self,
                       device_only ? "Local" : "Track");
   gtk_widget_set_visible (self->status_slot, !album && !playlist);
   gtk_button_set_icon_name (self->play_btn,
-    album || playlist ? "go-next-symbolic" : "media-playback-start-symbolic");
+    album || playlist ? "spotifygtk-forward-symbolic" : "spotifygtk-play-symbolic");
   gtk_widget_set_tooltip_text (GTK_WIDGET (self->play_btn),
     playlist ? "View Playlist" : album ? "View Album" : "Play");
 

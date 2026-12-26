@@ -49,6 +49,7 @@ struct _SpotifyGtkContextPage {
   GtkLabel            *expanded_kind;
   GtkLabel            *expanded_meta;
   GtkPicture          *expanded_cover;
+  GtkImage            *placeholder;
   GtkWidget           *expanded_action_btn;
   GtkWidget           *expanded_play_btn;
   GCancellable        *cover_request;
@@ -78,6 +79,7 @@ static guint signals[N_SIGNALS];
 typedef struct {
   GWeakRef page;
   guint    generation;
+  gboolean refresh;
 } ContextLoad;
 
 static void
@@ -261,6 +263,7 @@ on_tracks_loaded (GObject *source, GAsyncResult *result, gpointer user_data)
 
   g_autoptr(SpotifyGtkContextPage) self = g_weak_ref_get (&cl->page);
   guint generation = cl->generation;
+  gboolean refresh = cl->refresh;
   g_weak_ref_clear (&cl->page);
   g_free (cl);
 
@@ -279,9 +282,12 @@ on_tracks_loaded (GObject *source, GAsyncResult *result, gpointer user_data)
   if (!tracks) {
     if (g_error_matches (err, G_IO_ERROR, G_IO_ERROR_CANCELLED))
       return;
-    g_autofree gchar *msg = g_strdup_printf ("Couldn't load: %s", err->message);
+    if (refresh) {
+      spotifygtk_track_list_set_status (self->list, "Couldn’t refresh. The previous playlist order is still shown.");
+      return;
+    }
     spotifygtk_track_list_clear (self->list);
-    spotifygtk_track_list_set_status (self->list, msg);
+    spotifygtk_track_list_set_status (self->list, "Couldn’t load this selection. Check your connection and try again.");
     /* A failed load must not be remembered as the current URI, or a retry via
      * re-navigation would be swallowed by the same-URI no-op. */
     g_clear_pointer (&self->current_uri, g_free);
@@ -307,13 +313,17 @@ on_tracks_loaded (GObject *source, GAsyncResult *result, gpointer user_data)
       : g_ptr_array_ref (tracks);
   /* Cache only the server sequence. The device overlay is independent and
    * must be applied fresh when browsing this playlist while signed out. */
+  if (refresh) {
+    self->context_dirty = FALSE;
+    spotifygtk_track_list_set_status (self->list, NULL);
+  }
   remember_context (self, self->current_uri, tracks);
   update_expanded_metadata (self, visible);
   spotifygtk_track_list_set_native_tracks (self->list, visible);
   /* The list may have been showing a different release while the async load
    * was pending. Reset after the model splice too, so GtkListView does not
    * restore the old item's scroll anchor into this new release. */
-  spotifygtk_track_list_scroll_to_top (self->list);
+  if (!refresh) spotifygtk_track_list_scroll_to_top (self->list);
   if (visible->len > 0 && self->compact && self->align_tick == 0 &&
       gtk_widget_get_visible (self->action_btn)) {
     self->align_attempts = 0;
@@ -457,9 +467,10 @@ spotifygtk_context_page_init (SpotifyGtkContextPage *self)
   GtkWidget *cover_frame = gtk_overlay_new ();
   gtk_widget_set_size_request (cover_frame, CONTEXT_HERO_COVER_PX,
                               CONTEXT_HERO_COVER_PX);
-  GtkWidget *background = gtk_box_new (GTK_ORIENTATION_VERTICAL, 0);
-  gtk_widget_add_css_class (background, "art-large");
-  gtk_overlay_set_child (GTK_OVERLAY (cover_frame), background);
+  self->placeholder = GTK_IMAGE (gtk_image_new ());
+  gtk_image_set_pixel_size (self->placeholder, 80);
+  gtk_widget_add_css_class (GTK_WIDGET (self->placeholder), "art-large");
+  gtk_overlay_set_child (GTK_OVERLAY (cover_frame), GTK_WIDGET (self->placeholder));
   self->expanded_cover = GTK_PICTURE (gtk_picture_new ());
   gtk_picture_set_content_fit (self->expanded_cover, GTK_CONTENT_FIT_COVER);
   gtk_picture_set_can_shrink (self->expanded_cover, TRUE);
@@ -495,7 +506,15 @@ spotifygtk_context_page_init (SpotifyGtkContextPage *self)
    * The metadata yields its width first, so neither long credits nor a narrow
    * window can push the cover or the action out of the page. */
   GtkWidget *meta_row = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 16);
-  self->expanded_play_btn = gtk_button_new_with_label ("Play");
+  self->expanded_play_btn = gtk_button_new ();
+  GtkWidget *play_content = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 6);
+  GtkWidget *play_icon = gtk_image_new_from_icon_name ("spotifygtk-play-symbolic");
+  gtk_image_set_pixel_size (GTK_IMAGE (play_icon), 14);
+  gtk_box_append (GTK_BOX (play_content), play_icon);
+  gtk_box_append (GTK_BOX (play_content), gtk_label_new ("Play"));
+  gtk_button_set_child (GTK_BUTTON (self->expanded_play_btn), play_content);
+  gtk_accessible_update_property (GTK_ACCESSIBLE (self->expanded_play_btn),
+                                  GTK_ACCESSIBLE_PROPERTY_LABEL, "Play", -1);
   gtk_widget_add_css_class (self->expanded_play_btn, "context-play");
   gtk_widget_set_valign (self->expanded_play_btn, GTK_ALIGN_CENTER);
   g_signal_connect (self->expanded_play_btn, "clicked",
@@ -642,7 +661,16 @@ spotifygtk_context_page_set_action (SpotifyGtkContextPage *self,
   g_return_if_fail (SPOTIFYGTK_IS_CONTEXT_PAGE (self));
   if (!self->action_btn)
     return;
-  gtk_button_set_label (GTK_BUTTON (self->action_btn), label ? label : "");
+  GtkWidget *actions[] = { self->action_btn, self->expanded_action_btn };
+  for (guint i = 0; i < G_N_ELEMENTS (actions); i++) {
+    if (destructive)
+      gtk_button_set_icon_name (GTK_BUTTON (actions[i]), "spotifygtk-delete-symbolic");
+    else
+      gtk_button_set_label (GTK_BUTTON (actions[i]), label ? label : "");
+    gtk_widget_set_tooltip_text (actions[i], destructive ? label : NULL);
+    gtk_accessible_update_property (GTK_ACCESSIBLE (actions[i]),
+                                    GTK_ACCESSIBLE_PROPERTY_LABEL, label ? label : "", -1);
+  }
   gtk_widget_set_visible (self->action_btn, visible);
   if (!visible && self->align_tick) {
     gtk_widget_remove_tick_callback (GTK_WIDGET (self), self->align_tick);
@@ -654,7 +682,6 @@ spotifygtk_context_page_set_action (SpotifyGtkContextPage *self,
     self->align_tick = gtk_widget_add_tick_callback (
       GTK_WIDGET (self), align_action_to_durations, self, NULL);
   }
-  gtk_button_set_label (GTK_BUTTON (self->expanded_action_btn), label ? label : "");
   gtk_widget_set_visible (self->expanded_action_btn, visible);
 
   /* Colour on hover only, and only for the one that destroys something. */
@@ -730,6 +757,9 @@ spotifygtk_context_page_load (SpotifyGtkContextPage *self,
   if (!same_context)
     spotifygtk_track_list_clear (self->list);
 
+  gtk_image_set_from_icon_name (self->placeholder,
+      (g_str_has_prefix (uri, "local:playlist:") || g_str_has_prefix (uri, "spotify:playlist:"))
+        ? "spotifygtk-playlist-symbolic" : "spotifygtk-album-symbolic");
   gtk_label_set_text (self->kind_label, kind ? kind : "");
   gtk_label_set_text (self->title_label, title ? title : "");
   gtk_label_set_text (self->expanded_kind, kind ? kind : "");
@@ -868,6 +898,63 @@ spotifygtk_context_page_load (SpotifyGtkContextPage *self,
   cl->generation = self->generation;
 
   spotifygtk_native_session_load_tracks (self->session, uri, CONTEXT_PAGE_LIMIT,
+                                         self->in_flight, on_tracks_loaded, cl);
+}
+
+/* A conflict belongs beneath the playlist heading. When the header has
+ * scrolled away, pin the action above the rows without moving the viewport. */
+void
+spotifygtk_context_page_position_notice (SpotifyGtkContextPage *self, GtkWidget *notice)
+{
+  graphene_rect_t rect;
+  gboolean inline_notice = gtk_widget_get_mapped (self->page_header) &&
+    gtk_widget_compute_bounds (self->page_header, GTK_WIDGET (self), &rect) &&
+    rect.origin.y + rect.size.height >= 0 &&
+    rect.origin.y + rect.size.height + 88 < gtk_widget_get_height (GTK_WIDGET (self));
+  GtkWidget *parent = inline_notice ? self->page_header : GTK_WIDGET (self);
+  if (gtk_widget_get_parent (notice) == parent) return;
+  g_object_ref (notice);
+  gtk_box_remove (GTK_BOX (gtk_widget_get_parent (notice)), notice);
+  gtk_widget_set_margin_start (notice, inline_notice ? 0 : 35);
+  gtk_widget_set_margin_end (notice, inline_notice ? 0 : 35);
+  gtk_widget_set_margin_top (notice, inline_notice ? 4 : 12);
+  if (inline_notice) gtk_box_append (GTK_BOX (parent), notice);
+  else gtk_box_prepend (GTK_BOX (parent), notice);
+  g_object_unref (notice);
+}
+
+const gchar *
+spotifygtk_context_page_title (SpotifyGtkContextPage *self)
+{
+  return gtk_label_get_text (self->title_label);
+}
+
+/* Preserve the current rows and scroll anchor until a fresh read succeeds. */
+void
+spotifygtk_context_page_refresh_playlist (SpotifyGtkContextPage *self)
+{
+  if (!self->current_uri || self->in_flight) return;
+  if (g_str_has_prefix (self->current_uri, "local:playlist:")) {
+    g_autoptr(GPtrArray) tracks = spotifygtk_device_playlists_tracks (
+      self->device_playlists, self->current_uri, NULL);
+    spotifygtk_track_list_set_native_tracks (self->list, tracks);
+    update_expanded_metadata (self, tracks);
+    return;
+  }
+  if (!g_str_has_prefix (self->current_uri, "spotify:playlist:")) return;
+  spotifygtk_catalog_context_invalidate (self->current_uri);
+  spotifygtk_context_page_playlist_changed (self, self->current_uri);
+  if (!self->session || spotifygtk_native_session_get_state (self->session) != SPOTIFYGTK_SESSION_READY) {
+    spotifygtk_track_list_set_status (self->list, "Reconnect to Spotify to refresh this playlist.");
+    return;
+  }
+  set_loading (self, TRUE);
+  ContextLoad *cl = g_new0 (ContextLoad, 1);
+  g_weak_ref_init (&cl->page, self);
+  cl->generation = ++self->generation;
+  cl->refresh = TRUE;
+  self->in_flight = g_cancellable_new ();
+  spotifygtk_native_session_load_tracks (self->session, self->current_uri, CONTEXT_PAGE_LIMIT,
                                          self->in_flight, on_tracks_loaded, cl);
 }
 

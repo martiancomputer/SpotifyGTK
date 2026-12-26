@@ -423,7 +423,7 @@ edit_clicked (GtkButton *button, gpointer unused)
   gtk_label_set_xalign (GTK_LABEL (title), 0);
   gtk_widget_set_hexpand (title, TRUE);
   gtk_box_append (GTK_BOX (header), title);
-  GtkWidget *close = gtk_button_new_from_icon_name ("window-close-symbolic");
+  GtkWidget *close = gtk_button_new_from_icon_name ("spotifygtk-close-symbolic");
   gtk_widget_add_css_class (close, "flat");
   gtk_widget_set_tooltip_text (close, "Close");
   g_signal_connect_swapped (close, "clicked", G_CALLBACK (adw_dialog_close), dialog);

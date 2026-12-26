@@ -59,7 +59,6 @@ struct _SpotifyGtkPlaybackBar {
 
   /* Toggles */
   GtkButton *shuffle_btn;
-  GtkWidget *shuffle_smart_badge;
   GtkButton *repeat_btn;
   GtkButton *like_btn;
   SpotifyGtkShuffleMode shuffle_mode;
@@ -165,7 +164,8 @@ apply_shuffle_visual (SpotifyGtkPlaybackBar *self)
     gtk_widget_add_css_class (GTK_WIDGET (self->shuffle_btn), "smart-shuffle");
   else
     gtk_widget_remove_css_class (GTK_WIDGET (self->shuffle_btn), "smart-shuffle");
-  gtk_widget_set_visible (self->shuffle_smart_badge, smart);
+  gtk_button_set_icon_name (self->shuffle_btn, smart ? "spotifygtk-smart-shuffle-symbolic"
+                                                      : "spotifygtk-shuffle-symbolic");
   gtk_widget_set_tooltip_text (GTK_WIDGET (self->shuffle_btn),
     smart ? "Smart Shuffle" :
     self->shuffle_mode == SPOTIFYGTK_SHUFFLE_NORMAL ? "Shuffle" :
@@ -197,8 +197,8 @@ apply_repeat_visual (SpotifyGtkPlaybackBar *self)
   /* A distinct icon for "one", because an active highlight alone cannot say
    * which of the two active modes is in force. */
   gtk_button_set_icon_name (self->repeat_btn,
-    self->repeat_mode == SPOTIFYGTK_REPEAT_ONE ? "media-playlist-repeat-song-symbolic"
-                                               : "media-playlist-repeat-symbolic");
+    self->repeat_mode == SPOTIFYGTK_REPEAT_ONE ? "spotifygtk-repeat-one-symbolic"
+                                               : "spotifygtk-repeat-symbolic");
   gtk_widget_set_tooltip_text (GTK_WIDGET (self->repeat_btn),
     self->repeat_mode == SPOTIFYGTK_REPEAT_ONE ? "Repeat one" :
     self->repeat_mode == SPOTIFYGTK_REPEAT_ALL ? "Repeat all" : "Repeat");
@@ -271,8 +271,8 @@ on_volume_changed (GtkRange *range, gpointer user_data)
   gint percent = (gint) gtk_range_get_value (range);
   g_autofree gchar *tooltip = g_strdup_printf ("Volume: %d%%", percent);
   gtk_widget_set_tooltip_text (GTK_WIDGET (range), tooltip);
-  gtk_image_set_from_icon_name (self->volume_icon, percent == 0 ? "audio-volume-muted-symbolic" :
-    percent < 34 ? "audio-volume-low-symbolic" : percent < 67 ? "audio-volume-medium-symbolic" : "audio-volume-high-symbolic");
+  gtk_image_set_from_icon_name (self->volume_icon, percent == 0 ? "spotifygtk-mute-symbolic" :
+    percent < 34 ? "spotifygtk-volume-low-symbolic" : percent < 67 ? "spotifygtk-volume-medium-symbolic" : "spotifygtk-volume-high-symbolic");
   g_signal_emit (user_data, signals[VOLUME_CHANGED], 0, percent);
 }
 
@@ -399,12 +399,12 @@ on_seek_changed (GtkRange *range, gpointer user_data)
 static const gchar *
 connect_device_icon (const gchar *type)
 {
-  if (g_strcmp0 (type, "smartphone") == 0) return "phone-symbolic";
+  if (g_strcmp0 (type, "smartphone") == 0) return "spotifygtk-phone-symbolic";
   if (g_strcmp0 (type, "speaker") == 0 ||
       g_strcmp0 (type, "tv") == 0 ||
-      g_strcmp0 (type, "stb") == 0) return "audio-speakers-symbolic";
-  if (g_strcmp0 (type, "computer") == 0) return "computer-symbolic";
-  return "audio-speakers-symbolic";
+      g_strcmp0 (type, "stb") == 0) return "spotifygtk-speaker-symbolic";
+  if (g_strcmp0 (type, "computer") == 0) return "spotifygtk-desktop-symbolic";
+  return "spotifygtk-speaker-symbolic";
 }
 
 static void
@@ -450,7 +450,7 @@ spotifygtk_playback_bar_set_connect_devices (SpotifyGtkPlaybackBar *self,
     GtkWidget *line = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 12);
     gtk_widget_set_hexpand (line, TRUE);
     GtkWidget *icon = gtk_image_new_from_icon_name (
-      device->local ? "audio-speakers-symbolic" :
+      device->local ? "spotifygtk-speaker-symbolic" :
       connect_device_icon (device->type));
     gtk_image_set_pixel_size (GTK_IMAGE (icon), 22);
     gtk_box_append (GTK_BOX (line), icon);
@@ -476,7 +476,7 @@ spotifygtk_playback_bar_set_connect_devices (SpotifyGtkPlaybackBar *self,
     gtk_box_append (GTK_BOX (line), labels);
 
     if (device->active) {
-      GtkWidget *active = gtk_image_new_from_icon_name ("object-select-symbolic");
+      GtkWidget *active = gtk_image_new_from_icon_name ("spotifygtk-check-symbolic");
       gtk_widget_add_css_class (active, "dim-text");
       gtk_widget_set_tooltip_text (active, "Current playback device");
       gtk_box_append (GTK_BOX (line), active);
@@ -590,13 +590,13 @@ on_connect_button_clicked (GtkButton *button, SpotifyGtkPlaybackBar *self)
   gtk_widget_set_hexpand (title, TRUE);
   gtk_label_set_xalign (GTK_LABEL (title), 0.0f);
   gtk_box_append (GTK_BOX (header), title);
-  GtkWidget *refresh = gtk_button_new_from_icon_name ("view-refresh-symbolic");
+  GtkWidget *refresh = gtk_button_new_from_icon_name ("spotifygtk-refresh-symbolic");
   gtk_widget_add_css_class (refresh, "flat");
   gtk_widget_set_tooltip_text (refresh, "Refresh devices");
   g_signal_connect_object (refresh, "clicked",
                            G_CALLBACK (on_connect_refresh_clicked), self, 0);
   gtk_box_append (GTK_BOX (header), refresh);
-  GtkWidget *close = gtk_button_new_from_icon_name ("window-close-symbolic");
+  GtkWidget *close = gtk_button_new_from_icon_name ("spotifygtk-close-symbolic");
   gtk_widget_add_css_class (close, "flat");
   gtk_widget_set_tooltip_text (close, "Close");
   g_signal_connect_swapped (close, "clicked",
@@ -731,7 +731,7 @@ build_left_column (SpotifyGtkPlaybackBar *self)
   /* Placeholder icon beneath, cover picture over the top -- see the same
    * arrangement in now_playing_panel.c for why GtkPicture rather than
    * GtkImage: only Picture scales the texture to fill the thumbnail. */
-  self->album_art = GTK_IMAGE (gtk_image_new_from_icon_name ("audio-x-generic-symbolic"));
+  self->album_art = GTK_IMAGE (gtk_image_new_from_icon_name ("spotifygtk-track-symbolic"));
   gtk_image_set_pixel_size (self->album_art, ART_SIZE / 2);
   gtk_widget_add_css_class (GTK_WIDGET (self->album_art), "art-thumb");
 
@@ -828,32 +828,18 @@ build_centre_column (SpotifyGtkPlaybackBar *self)
   gtk_widget_set_halign (transport, GTK_ALIGN_CENTER);
 
   self->shuffle_btn = GTK_BUTTON (make_transport_button (
-    "media-playlist-shuffle-symbolic", "Shuffle",
+    "spotifygtk-shuffle-symbolic", "Shuffle",
     G_CALLBACK (on_shuffle_clicked), self));
-  /* The accent colour means "enabled" for both shuffle modes. A tiny sparkle
-   * distinguishes Smart Shuffle without replacing the familiar shuffle icon. */
-  GtkWidget *shuffle_overlay = gtk_overlay_new ();
-  gtk_overlay_set_child (GTK_OVERLAY (shuffle_overlay),
-                         gtk_image_new_from_icon_name (
-                           "media-playlist-shuffle-symbolic"));
-  self->shuffle_smart_badge = gtk_label_new ("✦");
-  gtk_widget_add_css_class (self->shuffle_smart_badge, "smart-shuffle-badge");
-  gtk_widget_set_halign (self->shuffle_smart_badge, GTK_ALIGN_END);
-  gtk_widget_set_valign (self->shuffle_smart_badge, GTK_ALIGN_START);
-  gtk_widget_set_visible (self->shuffle_smart_badge, FALSE);
-  gtk_overlay_add_overlay (GTK_OVERLAY (shuffle_overlay),
-                           self->shuffle_smart_badge);
-  gtk_button_set_child (self->shuffle_btn, shuffle_overlay);
   gtk_box_append (GTK_BOX (transport), GTK_WIDGET (self->shuffle_btn));
 
   self->prev_btn = GTK_BUTTON (make_transport_button (
-    "media-skip-backward-symbolic", "Previous",
+    "spotifygtk-previous-symbolic", "Previous",
     G_CALLBACK (on_prev_clicked), self));
   gtk_box_append (GTK_BOX (transport), GTK_WIDGET (self->prev_btn));
 
   /* Explicit square request: "circular" only rounds the corners, so without
    * equal width and height the play button rendered as an oval. */
-  self->play_btn = GTK_BUTTON (gtk_button_new_from_icon_name ("media-playback-start-symbolic"));
+  self->play_btn = GTK_BUTTON (gtk_button_new_from_icon_name ("spotifygtk-play-symbolic"));
   gtk_widget_add_css_class (GTK_WIDGET (self->play_btn), "circular");
   gtk_widget_add_css_class (GTK_WIDGET (self->play_btn), "play-button");
   gtk_widget_set_size_request (GTK_WIDGET (self->play_btn), 34, 34);
@@ -864,12 +850,12 @@ build_centre_column (SpotifyGtkPlaybackBar *self)
   gtk_box_append (GTK_BOX (transport), GTK_WIDGET (self->play_btn));
 
   self->next_btn = GTK_BUTTON (make_transport_button (
-    "media-skip-forward-symbolic", "Next",
+    "spotifygtk-next-symbolic", "Next",
     G_CALLBACK (on_next_clicked), self));
   gtk_box_append (GTK_BOX (transport), GTK_WIDGET (self->next_btn));
 
   self->repeat_btn = GTK_BUTTON (make_transport_button (
-    "media-playlist-repeat-symbolic", "Repeat",
+    "spotifygtk-repeat-symbolic", "Repeat",
     G_CALLBACK (on_repeat_clicked), self));
   gtk_box_append (GTK_BOX (transport), GTK_WIDGET (self->repeat_btn));
 
@@ -931,7 +917,7 @@ build_right_column (SpotifyGtkPlaybackBar *self)
   gtk_widget_set_valign (box, GTK_ALIGN_CENTER);
   gtk_widget_set_hexpand (box, FALSE);
 
-  GtkWidget *icon = gtk_image_new_from_icon_name ("audio-volume-high-symbolic");
+  GtkWidget *icon = gtk_image_new_from_icon_name ("spotifygtk-volume-high-symbolic");
   self->volume_icon = GTK_IMAGE (icon);
   gtk_widget_add_css_class (icon, "dim-text");
   gtk_box_append (GTK_BOX (box), icon);
@@ -954,14 +940,14 @@ build_right_column (SpotifyGtkPlaybackBar *self)
   gtk_box_append (GTK_BOX (box), GTK_WIDGET (self->volume_scale));
 
   self->connect_btn = GTK_BUTTON (make_transport_button (
-    "video-display-symbolic", "Sign in to use Spotify Connect",
+    "spotifygtk-connect-symbolic", "Sign in to use Spotify Connect",
     G_CALLBACK (on_connect_button_clicked), self));
   gtk_widget_set_sensitive (GTK_WIDGET (self->connect_btn), FALSE);
   gtk_widget_set_margin_start (GTK_WIDGET (self->connect_btn), 2);
   gtk_box_append (GTK_BOX (box), GTK_WIDGET (self->connect_btn));
 
   self->queue_btn = GTK_BUTTON (make_transport_button (
-    "view-list-symbolic", "Show the queue",
+    "spotifygtk-queue-symbolic", "Show the queue",
     G_CALLBACK (on_queue_clicked), self));
   gtk_widget_set_margin_start (GTK_WIDGET (self->queue_btn), 6);
   gtk_box_append (GTK_BOX (box), GTK_WIDGET (self->queue_btn));
@@ -1073,8 +1059,8 @@ spotifygtk_playback_bar_set_playing (SpotifyGtkPlaybackBar *self, gboolean is_pl
     }
   }
   gtk_button_set_icon_name (self->play_btn,
-                            is_playing ? "media-playback-pause-symbolic"
-                                       : "media-playback-start-symbolic");
+                            is_playing ? "spotifygtk-pause-symbolic"
+                                       : "spotifygtk-play-symbolic");
   gtk_widget_set_tooltip_text (GTK_WIDGET (self->play_btn), is_playing ? "Pause" : "Play");
 }
 
@@ -1125,8 +1111,8 @@ spotifygtk_playback_bar_set_volume (SpotifyGtkPlaybackBar *self, gint percent)
   g_signal_handlers_unblock_by_func (self->volume_scale, on_volume_changed, self);
   g_autofree gchar *tooltip = g_strdup_printf ("Volume: %d%%", CLAMP (percent, 0, 100));
   gtk_widget_set_tooltip_text (GTK_WIDGET (self->volume_scale), tooltip);
-  gtk_image_set_from_icon_name (self->volume_icon, percent <= 0 ? "audio-volume-muted-symbolic" :
-    percent < 34 ? "audio-volume-low-symbolic" : percent < 67 ? "audio-volume-medium-symbolic" : "audio-volume-high-symbolic");
+  gtk_image_set_from_icon_name (self->volume_icon, percent <= 0 ? "spotifygtk-mute-symbolic" :
+    percent < 34 ? "spotifygtk-volume-low-symbolic" : percent < 67 ? "spotifygtk-volume-medium-symbolic" : "spotifygtk-volume-high-symbolic");
 }
 
 void

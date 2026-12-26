@@ -20,6 +20,7 @@
  */
 
 #include "window.h"
+#include "notice.h"
 #include "../audio/output.h"
 #include "../audio/sink.h"
 #include "../spotify/connect_options.h"
@@ -129,9 +130,11 @@ struct _SpotifyGtkNativeWindow {
   /* Login gate: an opaque layer over the whole window that stays up until the
    * session actually reaches READY. */
   GtkWidget  *login_gate;
-  GtkWidget  *sign_in_banner;
-  GtkWidget  *sign_in_banner_button;
-  GtkLabel   *sign_in_banner_label;
+  SpotifyGtkNotice *connection_notice;
+  SpotifyGtkNotice *playback_notice;
+  SpotifyGtkNotice *feedback;
+  gboolean offline_notice;
+  gboolean output_notice;
   GtkWidget  *menu_btn;        /* app header controls, disabled while gated */
   GtkWidget  *login_button;
   GtkLabel   *login_status;
@@ -179,6 +182,7 @@ struct _SpotifyGtkNativeWindow {
   guint playlist_action_account;
   gboolean playlist_action_owned;
   gboolean playlist_move_pending;
+  SpotifyGtkNotice *order_notice;
 
   /*
    * The set under construction while a read is in flight. The live set is only
@@ -2403,7 +2407,8 @@ list_set_liked (SpotifyGtkNativeWindow *self, gpointer track_ptr, gboolean liked
       SPOTIFYGTK_COLLECTION_SET_LIKED, track->uri, liked,
       g_hash_table_contains (self->liked_uris, track->uri))) {
     set_row_liked_for_uri (self, track->uri, g_hash_table_contains (self->liked_uris, track->uri));
-    show_sign_in_banner (self, "This change could not be queued. Connect to Spotify and try again.");
+    notice_show (self->feedback, NOTICE_ERROR, NULL, "Change not saved",
+                   "Reconnect to Spotify and try again.", NULL);
     return;
   }
 
@@ -3072,6 +3077,40 @@ move_current (gpointer data)
 }
 
 static void
+move_free (gpointer data)
+{
+  PlaylistMove *op = data;
+  g_weak_ref_clear (&op->window);
+  g_free (op->uri);
+  g_ptr_array_unref (op->rows);
+  g_free (op);
+}
+
+static void
+on_order_notice_hidden (GtkWidget *notice, GParamSpec *pspec, gpointer data)
+{
+  if (!gtk_widget_get_visible (notice))
+    g_object_set_data (G_OBJECT (notice), "retry-move", NULL);
+  (void) pspec; (void) data;
+}
+
+static void
+on_order_action (GtkButton *button, SpotifyGtkNativeWindow *self)
+{
+  GtkWidget *box = self->order_notice->box;
+  PlaylistMove *op = g_object_steal_data (G_OBJECT (box), "retry-move");
+  notice_hide (self->order_notice);
+  if (op && move_current (op)) {
+    SpotifyGtkTrackList *list = spotifygtk_context_page_get_list (self->context_page);
+    g_signal_emit_by_name (list, "move-in-playlist", op->from, op->to);
+  } else {
+    spotifygtk_context_page_refresh_playlist (self->context_page);
+  }
+  if (op) move_free (op);
+  (void) button;
+}
+
+static void
 move_done (gboolean ok, gint32 status, gpointer data)
 {
   PlaylistMove *op = data;
@@ -3091,15 +3130,25 @@ move_done (gboolean ok, gint32 status, gpointer data)
       spotifygtk_track_list_apply_move (list, op->from, op->to);
       spotifygtk_track_list_set_status (list, NULL);
     } else {
-      spotifygtk_track_list_set_status (list, status == 409 || ok
-        ? "Playlist changed. Reopen it before moving another track."
-        : "Could not save the track order. Please try again.");
+      spotifygtk_context_page_position_notice (self->context_page, self->order_notice->box);
+      gboolean conflict = status == 409 || ok;
+      gboolean unknown = spotifygtk_playlist_write_uncertain (status);
+      if (conflict || unknown) {
+        notice_show (self->order_notice, NOTICE_WARNING, NULL,
+                     conflict ? "Playlist order changed" : "Couldn’t confirm the new order",
+                     "Refresh to see the latest order before moving this track.", "Refresh playlist");
+      } else if (status == 403 || status == 404) {
+        notice_show (self->order_notice, NOTICE_ERROR, NULL, "Couldn’t save the new order",
+                     "This playlist is no longer available to edit.", NULL);
+      } else {
+        g_object_set_data_full (G_OBJECT (self->order_notice->box), "retry-move", op, move_free);
+        notice_show (self->order_notice, NOTICE_ERROR, NULL, "Couldn’t save the new order",
+                     "Your tracks are still in their previous order.", "Try again");
+        return;
+      }
     }
   }
-  g_weak_ref_clear (&op->window);
-  g_free (op->uri);
-  g_ptr_array_unref (op->rows);
-  g_free (op);
+  move_free (op);
 }
 
 static void
@@ -3135,6 +3184,7 @@ on_list_move (SpotifyGtkTrackList *list, guint from, guint to, SpotifyGtkNativeW
   op->from = from;
   op->to = to;
   op->rows = g_steal_pointer (&rows);
+  notice_hide (self->order_notice);
   self->playlist_move_pending = TRUE;
   if (source == dest)
     move_done (TRUE, 200, op);
@@ -3391,6 +3441,18 @@ playlist_pick_add_new (PlaylistPick *pick, const gchar *uri)
 }
 
 static void
+unconfirmed_add (SpotifyGtkNativeWindow *self, const gchar *uri)
+{
+  g_object_set_data_full (G_OBJECT (self->feedback->action), "check-playlist",
+                          g_strdup (uri), g_free);
+  g_object_set_data (G_OBJECT (self->feedback->action), "check-generation",
+                     GUINT_TO_POINTER (self->account_generation));
+  notice_show (self->feedback, NOTICE_WARNING, NULL, "Song may already be in the playlist",
+               "Spotify didn’t confirm the change. Check the playlist before adding it again.",
+               "Check playlist");
+}
+
+static void
 on_playlist_pick_add_done (gboolean ok, gint32 status, gpointer data)
 {
   PlaylistPickAdd *add = data;
@@ -3410,16 +3472,25 @@ on_playlist_pick_add_done (gboolean ok, gint32 status, gpointer data)
   if (!ok && window && window->account_generation == add->account_generation &&
       (status == 403 || status == 404))
     playlist_picker_identity (window, add->playlist_uri, NULL, NULL, 0);
+  gboolean uncertain = !ok && spotifygtk_playlist_write_uncertain (status);
+  if (window && window->account_generation == add->account_generation) {
+    if (uncertain) unconfirmed_add (window, add->playlist_uri);
+    else if (ok)
+      notice_show (window->feedback, NOTICE_SUCCESS, NULL, "Song added to playlist", NULL, NULL);
+    else
+      notice_show (window->feedback, NOTICE_ERROR, NULL, "Song not added",
+                   status == 403 ? "You don’t have permission to edit this playlist."
+                                 : "Check the playlist and your connection.", NULL);
+  }
   if (pick && pick->window) {
-    if (ok || add->account_generation != pick->window->account_generation)
+    pick->adding = FALSE;
+    gtk_widget_set_sensitive (GTK_WIDGET (pick->view), TRUE);
+    gtk_widget_set_sensitive (GTK_WIDGET (pick->search), TRUE);
+    gtk_widget_set_visible (GTK_WIDGET (pick->status), FALSE);
+    if (ok || uncertain || add->account_generation != pick->window->account_generation)
       pick_dismiss_menu (pick);
     else {
-      pick->adding = FALSE;
-      gtk_widget_set_sensitive (GTK_WIDGET (pick->view), TRUE);
-      gtk_widget_set_sensitive (GTK_WIDGET (pick->search), TRUE);
-      g_autofree gchar *message = g_strdup_printf (
-          "Could not add this song (status %d). Try again.", status);
-      gtk_label_set_text (pick->status, message);
+      gtk_label_set_text (pick->status, status == 403 ? "Playlist is read-only." : "Song not added.");
       gtk_widget_set_visible (GTK_WIDGET (pick->status), TRUE);
     }
   }
@@ -3445,6 +3516,7 @@ pick_add_track (PlaylistPick *pick, SpotifyGtkTrackItem *item)
     if (g_str_has_prefix (uri, "spotify:playlist:"))
       spotifygtk_device_playlists_set_overlay_name (pick->window->device_playlists, uri, destination->name);
     pick->window->playlists_loaded = FALSE;
+    notice_show (pick->window->feedback, NOTICE_SUCCESS, NULL, "Song added to playlist", NULL, NULL);
   } else {
     SpotifyMercury *mercury = spotifygtk_native_session_get_mercury (pick->window->session);
     if (!mercury) {
@@ -3512,7 +3584,7 @@ pick_factory_setup (GtkListItemFactory *factory, GtkListItem *item, gpointer dat
   spotifygtk_track_row_set_show_album (row, FALSE);
   spotifygtk_track_row_set_show_cover (row, TRUE);
   spotifygtk_track_row_set_cover_hold (row, TRUE);
-  spotifygtk_track_row_set_cover_placeholder (row, "audio-x-generic-symbolic");
+  spotifygtk_track_row_set_cover_placeholder (row, "spotifygtk-playlist-symbolic");
   g_signal_connect (row, "map", G_CALLBACK (pick_schedule_artwork), data);
   g_signal_connect (row, "unmap", G_CALLBACK (pick_schedule_artwork), data);
   spotifygtk_track_row_hide_action (row);
@@ -4344,7 +4416,7 @@ on_home_track_loaded (GObject *source, GAsyncResult *result, gpointer data)
     interrupted_context_clear (self);
     play_search_track_radio (self, g_ptr_array_index (tracks, 0));
   } else
-    show_sign_in_banner (self, "Couldn't load this track. Please try again.");
+    notice_show (self->feedback, NOTICE_ERROR, NULL, "Couldn’t load this track", "Check your connection and try again.", NULL);
 }
 
 static void
@@ -4393,7 +4465,7 @@ static void
 home_play_tracks (SpotifyGtkNativeWindow *self, GPtrArray *tracks, const gchar *uri)
 {
   if (!tracks || !tracks->len) {
-    show_sign_in_banner (self, "No playable tracks were found. Please try again.");
+    notice_show (self->feedback, NOTICE_INFO, NULL, "No playable tracks", "Choose another song or collection.", NULL);
     return;
   }
   interrupted_context_clear (self);
@@ -4429,7 +4501,7 @@ on_home_play_loaded (GObject *source, GAsyncResult *result, gpointer data)
       g_autoptr(GPtrArray) mixed = g_str_has_prefix (load->uri, "spotify:playlist:")
         ? spotifygtk_device_playlists_tracks (self->device_playlists, load->uri, tracks) : NULL;
       home_play_tracks (self, mixed ?: tracks, load->uri);
-    } else show_sign_in_banner (self, "Couldn't load this selection. Please try again.");
+    } else notice_show (self->feedback, NOTICE_ERROR, NULL, "Couldn’t load this selection", "Check your connection and try again.", NULL);
   }
   g_weak_ref_clear (&load->window); g_free (load->uri); g_free (load);
 }
@@ -4601,7 +4673,7 @@ on_playlist_owner_read (MercuryResponse *response, gpointer data)
     spotifygtk_track_list_allow_moves (spotifygtk_context_page_get_list (self->context_page),
                                        self->playlist_action_owned);
     spotifygtk_context_page_set_action (self->context_page,
-      self->playlist_action_owned ? "Delete playlist" : "", self->playlist_action_owned, TRUE);
+      self->playlist_action_owned ? "Remove playlist" : "", self->playlist_action_owned, TRUE);
   } else if (self && read->account_generation == self->account_generation &&
              g_strcmp0 (read->uri, self->playlist_action_uri) == 0) {
     /* A transient read failure must allow the next navigation to retry. */
@@ -4620,6 +4692,7 @@ context_refresh_action (SpotifyGtkNativeWindow *self, const gchar *uri,
   if (!self->context_page)
     return;
 
+  notice_hide (self->order_notice);
   /* The track menu needs this to offer removal from the playlist being viewed
    * rather than addition to some other one. Cleared for anything else, so an
    * album page cannot offer to remove from a playlist. */
@@ -4642,7 +4715,7 @@ context_refresh_action (SpotifyGtkNativeWindow *self, const gchar *uri,
   } else if (signed_in && uri &&
              g_str_has_prefix (uri, "spotify:playlist:")) {
     spotifygtk_context_page_set_action (self->context_page,
-      self->playlist_action_owned ? "Delete playlist" : "", self->playlist_action_owned, TRUE);
+      self->playlist_action_owned ? "Remove playlist" : "", self->playlist_action_owned, TRUE);
     spotifygtk_track_list_allow_moves (spotifygtk_context_page_get_list (self->context_page),
                                        self->playlist_action_owned);
     if (!self->playlist_action_uri) {
@@ -4668,18 +4741,104 @@ context_refresh_action (SpotifyGtkNativeWindow *self, const gchar *uri,
   (void) kind;
 }
 
+typedef struct {
+  GWeakRef window;
+  gchar *uri;
+  guint generation;
+  gboolean device;
+} PlaylistRemoval;
+
+static void
+removal_free (PlaylistRemoval *op)
+{
+  g_weak_ref_clear (&op->window);
+  g_free (op->uri);
+  g_free (op);
+}
+
 static void
 on_playlist_removed (gboolean ok, gint32 status, gpointer user_data)
 {
-  SpotifyGtkNativeWindow *self = user_data;
-  if (!ok) {
-    g_warning ("library: could not remove the playlist (status %d)", status);
+  PlaylistRemoval *op = user_data;
+  g_autoptr(SpotifyGtkNativeWindow) self = g_weak_ref_get (&op->window);
+  if (self && self->context_page && self->account_generation == op->generation) {
+    if (ok) {
+      self->playlists_loaded = FALSE;
+      if (g_strcmp0 (gtk_stack_get_visible_child_name (self->page_stack), "context") == 0 &&
+          !g_strcmp0 (spotifygtk_track_list_get_playlist_uri (
+            spotifygtk_context_page_get_list (self->context_page)), op->uri))
+        navigate_raw (self, spotifygtk_settings_get_show_playlists_separately (
+          spotifygtk_settings_get_default ()) ? "playlists" : "library");
+      notice_show (self->feedback, NOTICE_SUCCESS, NULL,
+                   op->device ? "Device playlist deleted" : "Playlist removed from your library",
+                   NULL, NULL);
+    } else {
+      g_warning ("library: playlist removal failed (status %d)", status);
+      notice_show (self->feedback, NOTICE_ERROR, NULL,
+                   op->device ? "Couldn’t delete this playlist" : "Couldn’t confirm playlist removal",
+                   "Check your library before trying again.", NULL);
+    }
+  }
+  removal_free (op);
+}
+
+static void
+on_remove_choice (GObject *source, GAsyncResult *result, gpointer data)
+{
+  PlaylistRemoval *op = data;
+  g_autoptr(SpotifyGtkNativeWindow) self = g_weak_ref_get (&op->window);
+  const gchar *choice = adw_alert_dialog_choose_finish (ADW_ALERT_DIALOG (source), result);
+  if (!self || !self->context_page || self->account_generation != op->generation ||
+      g_strcmp0 (choice, "remove") ||
+      g_strcmp0 (spotifygtk_track_list_get_playlist_uri (
+        spotifygtk_context_page_get_list (self->context_page)), op->uri)) {
+    removal_free (op);
     return;
   }
-  /* The grid is now a list short; the next visit rebuilds it. */
-  self->playlists_loaded = FALSE;
-  navigate_raw (self, spotifygtk_settings_get_show_playlists_separately (
-    spotifygtk_settings_get_default ()) ? "playlists" : "library");
+  if (op->device) {
+    gboolean deleted = spotifygtk_device_playlists_delete (self->device_playlists, op->uri);
+    on_playlist_removed (deleted, deleted ? 200 : 0, op);
+    return;
+  }
+  SpotifyMercury *m = spotifygtk_native_session_get_mercury (self->session);
+  g_autofree gchar *user = spotifygtk_native_session_dup_username (self->session);
+  if (m && user && self->playlist_action_owned &&
+      self->playlist_action_account == op->generation && !g_strcmp0 (self->playlist_action_uri, op->uri))
+    spotifygtk_playlist_remove (m, user, op->uri, on_playlist_removed, op);
+  else
+    on_playlist_removed (FALSE, 403, op);
+}
+
+static void
+confirm_playlist_removal (SpotifyGtkNativeWindow *self, const gchar *uri, gboolean device)
+{
+  const gchar *title = spotifygtk_context_page_title (self->context_page);
+  g_autofree gchar *heading = g_strdup_printf (device ? "Delete “%s”?" : "Remove “%s”?",
+                                               title && *title ? title : "this playlist");
+  AdwAlertDialog *alert = ADW_ALERT_DIALOG (adw_alert_dialog_new (heading, device
+    ? "This removes the playlist from this device. Your music files will stay where they are."
+    : "This removes the playlist from your Spotify library across devices. People with the link may still have access."));
+  spotifygtk_dialog_prepare (ADW_DIALOG (alert));
+#if ADW_CHECK_VERSION(1,6,0)
+  adw_alert_dialog_set_prefer_wide_layout (alert, TRUE);
+#endif
+  adw_alert_dialog_set_heading_use_markup (alert, FALSE);
+  GtkWidget *icon = gtk_image_new_from_icon_name ("spotifygtk-delete-symbolic");
+  gtk_image_set_pixel_size (GTK_IMAGE (icon), 28);
+  gtk_widget_set_size_request (icon, 320, -1);
+  gtk_widget_add_css_class (icon, "error");
+  adw_alert_dialog_set_extra_child (alert, icon);
+  adw_alert_dialog_add_responses (alert, "cancel", "Cancel",
+                                  "remove", device ? "Delete playlist" : "Remove playlist", NULL);
+  adw_alert_dialog_set_response_appearance (alert, "remove", ADW_RESPONSE_DESTRUCTIVE);
+  adw_alert_dialog_set_default_response (alert, "cancel");
+  adw_alert_dialog_set_close_response (alert, "cancel");
+  PlaylistRemoval *op = g_new0 (PlaylistRemoval, 1);
+  g_weak_ref_init (&op->window, self);
+  op->uri = g_strdup (uri);
+  op->generation = self->account_generation;
+  op->device = device;
+  adw_alert_dialog_choose (alert, GTK_WIDGET (self), NULL, on_remove_choice, op);
 }
 
 static void
@@ -4689,11 +4848,7 @@ on_context_action (const gchar *uri, const gchar *kind, gpointer user_data)
   (void) kind;
 
   if (uri && g_str_has_prefix (uri, "local:playlist:")) {
-    if (spotifygtk_device_playlists_delete (self->device_playlists, uri)) {
-      self->playlists_loaded = FALSE;
-      navigate_raw (self, spotifygtk_settings_get_show_playlists_separately (
-        spotifygtk_settings_get_default ()) ? "playlists" : "library");
-    }
+    confirm_playlist_removal (self, uri, TRUE);
     return;
   }
 
@@ -4706,7 +4861,8 @@ on_context_action (const gchar *uri, const gchar *kind, gpointer user_data)
     note_local_write (self);
     if (!spotifygtk_collection_sync_set (self->collection_sync,
         SPOTIFYGTK_COLLECTION_SET_ALBUMS, uri, !saved, saved)) {
-      show_sign_in_banner (self, "This album change could not be queued. Connect to Spotify and try again.");
+      notice_show (self->feedback, NOTICE_ERROR, NULL, "Change not saved",
+                   "Reconnect to Spotify and try again.", NULL);
       return;
     }
     /* Reflected immediately; the next collection read confirms it. */
@@ -4721,7 +4877,7 @@ on_context_action (const gchar *uri, const gchar *kind, gpointer user_data)
   if (g_str_has_prefix (uri, "spotify:playlist:") &&
       self->playlist_action_owned && self->playlist_action_account == self->account_generation &&
       g_strcmp0 (uri, self->playlist_action_uri) == 0)
-    spotifygtk_playlist_remove (m, user, uri, on_playlist_removed, self);
+    confirm_playlist_removal (self, uri, FALSE);
 }
 
 static gboolean
@@ -4747,7 +4903,8 @@ on_artist_follow_toggled (const gchar *artist_uri, gpointer user_data)
   note_local_write (self);
   if (!spotifygtk_collection_sync_set (self->collection_sync,
       SPOTIFYGTK_COLLECTION_SET_ARTISTS, artist_uri, !following, following)) {
-    show_sign_in_banner (self, "This follow change could not be queued. Connect to Spotify and try again.");
+    notice_show (self->feedback, NOTICE_ERROR, NULL, "Change not saved",
+                   "Reconnect to Spotify and try again.", NULL);
     return;
   }
   if (!self->followed_dates)
@@ -5046,6 +5203,7 @@ static void
 enter_remote_playback (SpotifyGtkNativeWindow *self)
 {
   if (!self->remote_mode) {
+    notice_hide (self->playback_notice);
     self->suspended_uri = g_strdup (self->current_track_uri);
     self->suspended_position_ms = self->last_position_ms;
     self->suspended_resume_pending = self->resume_pending;
@@ -6048,9 +6206,16 @@ static void
 playlist_seed_added (gboolean ok, gint32 status, gpointer data)
 {
   PlaylistCreateAttempt *attempt = data;
-  g_autofree gchar *error = ok ? NULL : g_strdup_printf (
-    "The playlist exists, but adding the song failed (status %d). Try again.", status);
-  playlist_attempt_complete (attempt, error);
+  g_autoptr(SpotifyGtkNativeWindow) self = g_weak_ref_get (&attempt->window);
+  if (self && self->account_generation == attempt->account_generation && !ok) {
+    if (spotifygtk_playlist_write_uncertain (status))
+      unconfirmed_add (self, attempt->uri);
+    else
+      notice_show (self->feedback, NOTICE_ERROR, NULL, "Playlist created without the song",
+                   "Open the playlist to add the track again.", NULL);
+  }
+  /* The playlist already exists. Close the wizard so Create cannot repeat it. */
+  playlist_attempt_complete (attempt, NULL);
 }
 
 static void
@@ -6091,7 +6256,12 @@ playlist_artwork_saved (GObject *source, GAsyncResult *result, gpointer data)
   if (!self || self->account_generation != attempt->account_generation) {
     playlist_attempt_complete (attempt, "Your sign-in changed."); return;
   }
-  if (error) { playlist_attempt_complete (attempt, error->message); return; }
+  if (error) {
+    playlist_attempt_complete (attempt, local
+      ? "Couldn’t save the cover on this device. Check available storage and try again."
+      : "Couldn’t update the cover. Check your connection and try again.");
+    return;
+  }
   if (cover && *cover) {
     if (!local) spotifygtk_catalog_card_put (attempt->uri, attempt->name, cover, spotifygtk_catalog_cache_epoch ());
     playlist_card_publish (self, attempt->uri, attempt->name, cover);
@@ -6128,8 +6298,9 @@ on_playlist_created (gboolean ok, gint32 status, const gchar *uri, gpointer data
 {
   PlaylistCreateAttempt *attempt = data;
   if (!ok || !uri || !g_str_has_prefix (uri, "spotify:playlist:")) {
-    g_autofree gchar *error = g_strdup_printf ("Could not create the Spotify playlist (status %d). Try again.", status);
-    playlist_attempt_complete (attempt, error); return;
+    g_warning ("playlist: create failed (status %d)", status);
+    playlist_attempt_complete (attempt, "Couldn’t confirm playlist creation. Check your library before trying again.");
+    return;
   }
   attempt->uri = g_strdup (uri); playlist_attempt_apply_artwork (attempt);
 }
@@ -6695,14 +6866,20 @@ on_player_state_changed (SpotifyNativePlayerService *player,
   const gchar *uri = has_track ? self->current_track_uri : NULL;
   sync_local_indicators (self, uri, state);
 
-  if (self->sign_in_banner && !gtk_widget_get_visible (self->sign_in_banner_button))
-    gtk_widget_set_visible (self->sign_in_banner, FALSE);
+  notice_hide (self->playback_notice);
   if (state == SPOTIFYGTK_PLAYER_ERROR) {
-    if (self->sign_in_banner && spotifygtk_player_service_key_refused (player)) {
-      gtk_widget_set_visible (self->sign_in_banner_button, FALSE);
-      gtk_label_set_text (self->sign_in_banner_label, message);
-      gtk_widget_set_visible (self->sign_in_banner, TRUE);
-    }
+    self->output_notice = spotifygtk_audio_sink_failed (spotifygtk_audio_sink_get ());
+    if (self->output_notice)
+      notice_show (self->playback_notice, NOTICE_WARNING, "spotifygtk-speaker-symbolic",
+                   "Audio output unavailable", "Choose a working device, then play the track again.",
+                   "Choose output");
+    else if (spotifygtk_player_service_key_refused (player))
+      notice_show (self->playback_notice, NOTICE_WARNING, NULL, "Spotify declined playback",
+                   "Wait a moment before trying this track again.", "Try again");
+    else
+      notice_show (self->playback_notice, NOTICE_ERROR, NULL, "Couldn’t play this track",
+                   "Try playing it again or skip to the next song.",
+                   self->current_track_uri ? "Try again" : NULL);
     g_warning ("Player error: %s", message);
   }
 
@@ -6773,8 +6950,8 @@ on_auth_completed (NativeAuth *auth, gboolean success, gpointer user_data)
   SpotifyGtkNativeWindow *self = user_data;
 
   gtk_widget_set_sensitive (self->login_button, TRUE);
-  if (self->sign_in_banner_button)
-    gtk_widget_set_sensitive (self->sign_in_banner_button, TRUE);
+  if (self->connection_notice)
+    gtk_widget_set_sensitive (self->connection_notice->action, TRUE);
 
   if (!success) {
     gtk_label_set_text (self->login_status,
@@ -6807,15 +6984,9 @@ on_login_clicked (GtkButton *button, gpointer user_data)
   gtk_label_set_text (self->login_status,
                       "Waiting for you to approve access in your browser…");
   if (self->offline_local_mode)
-    show_sign_in_banner (self, "Waiting for browser approval…");
+    notice_show (self->connection_notice, NOTICE_INFO, "spotifygtk-sign-in-symbolic",
+                 "Waiting for approval", "Complete sign-in in your browser.", NULL);
   native_auth_begin (self->auth);
-}
-
-static void
-on_banner_sign_in (GtkButton *button, gpointer user_data)
-{
-  SpotifyGtkNativeWindow *self = user_data;
-  on_login_clicked (button, self);
 }
 
 static void
@@ -6828,48 +6999,104 @@ on_settings_sign_in (SpotifyGtkSettingsPage *page, gpointer user_data)
 }
 
 static void
-on_banner_dismiss (GtkButton *button, gpointer user_data)
+show_connection_issue (SpotifyGtkNativeWindow *self, gboolean online)
 {
-  SpotifyGtkNativeWindow *self = user_data;
-  gtk_widget_set_visible (self->sign_in_banner, FALSE);
-  (void) button;
+  self->offline_notice = TRUE;
+  gtk_widget_set_sensitive (self->connection_notice->action, TRUE);
+  notice_show (self->connection_notice, NOTICE_WARNING, "spotifygtk-offline-symbolic",
+               online ? "Can’t connect to Spotify" : "You’re offline",
+               "You can still play music stored on this device.", "Local files");
 }
 
 static void
 show_sign_in_banner (SpotifyGtkNativeWindow *self, const gchar *message)
 {
-  if (!self->sign_in_banner)
+  if (!self->connection_notice) return;
+  if (!g_network_monitor_get_network_available (g_network_monitor_get_default ())) {
+    show_connection_issue (self, FALSE);
     return;
-  gtk_widget_set_visible (self->sign_in_banner_button, TRUE);
-  gtk_label_set_text (self->sign_in_banner_label, message);
-  gtk_widget_set_visible (self->sign_in_banner, TRUE);
+  }
+  self->offline_notice = FALSE;
+  notice_show (self->connection_notice, NOTICE_INFO, "spotifygtk-sign-in-symbolic",
+               "Sign in to Spotify", message, "Sign in");
 }
 
-static GtkWidget *
-build_sign_in_banner (SpotifyGtkNativeWindow *self)
+static void
+network_changed (GNetworkMonitor *monitor, gboolean available, SpotifyGtkNativeWindow *self)
 {
-  GtkWidget *box = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 12);
-  gtk_widget_add_css_class (box, "sign-in-banner");
-  gtk_widget_set_halign (box, GTK_ALIGN_CENTER);
-  gtk_widget_set_valign (box, GTK_ALIGN_START);
-  gtk_widget_set_margin_top (box, 8);
-  gtk_widget_set_margin_start (box, 16);
-  gtk_widget_set_margin_end (box, 16);
-  self->sign_in_banner_label = GTK_LABEL (gtk_label_new (NULL));
-  gtk_widget_set_hexpand (GTK_WIDGET (self->sign_in_banner_label), TRUE);
-  gtk_box_append (GTK_BOX (box), GTK_WIDGET (self->sign_in_banner_label));
-  GtkWidget *sign_in = gtk_button_new_with_label ("Sign in");
-  self->sign_in_banner_button = sign_in;
-  gtk_widget_add_css_class (sign_in, "dialog-primary");
-  g_signal_connect (sign_in, "clicked", G_CALLBACK (on_banner_sign_in), self);
-  gtk_box_append (GTK_BOX (box), sign_in);
-  GtkWidget *dismiss = gtk_button_new_from_icon_name ("window-close-symbolic");
-  gtk_widget_add_css_class (dismiss, "flat");
-  gtk_widget_set_tooltip_text (dismiss, "Dismiss");
-  g_signal_connect (dismiss, "clicked", G_CALLBACK (on_banner_dismiss), self);
-  gtk_box_append (GTK_BOX (box), dismiss);
-  gtk_widget_set_visible (box, FALSE);
-  return box;
+  if (!self->session || !self->connection_notice || !self->login_gate) return;
+  if (!available) {
+    if (!gtk_widget_get_visible (self->login_gate) && !self->offline_local_mode &&
+        native_auth_has_credentials (self->auth))
+      show_connection_issue (self, FALSE);
+    return;
+  }
+  if (!self->offline_notice) return;
+  self->offline_notice = FALSE;
+  notice_hide (self->connection_notice);
+  if (spotifygtk_native_session_get_state (self->session) == SPOTIFYGTK_SESSION_FAILED &&
+      native_auth_has_credentials (self->auth) && !spotifygtk_native_session_auth_failed (self->session))
+    spotifygtk_native_session_reconnect (self->session);
+  (void) monitor;
+}
+
+static void
+connection_action (GtkButton *button, SpotifyGtkNativeWindow *self)
+{
+  if (!self->offline_notice) {
+    self->offline_local_mode = TRUE;
+    on_login_clicked (button, self);
+    return;
+  }
+  notice_hide (self->connection_notice);
+  self->offline_local_mode = TRUE;
+  spotifygtk_library_page_show_local (self->library_page);
+  navigate_to_page (self, "library");
+}
+
+static void
+playback_action (GtkButton *button, SpotifyGtkNativeWindow *self)
+{
+  notice_hide (self->playback_notice);
+  if (self->output_notice) {
+    navigate_to_page (self, "settings");
+    spotifygtk_settings_page_focus_output (self->settings_page);
+  } else if (!self->remote_mode && self->current_track_uri &&
+             spotifygtk_player_service_get_state (self->player) == SPOTIFYGTK_PLAYER_ERROR) {
+    self->resume_pending = TRUE;
+    on_play_clicked (self->playback_bar, self);
+  }
+  (void) button;
+}
+
+static void
+check_playlist_action (GtkButton *button, SpotifyGtkNativeWindow *self)
+{
+  const gchar *uri = g_object_get_data (G_OBJECT (button), "check-playlist");
+  if (!uri || self->account_generation != GPOINTER_TO_UINT (
+      g_object_get_data (G_OBJECT (button), "check-generation"))) return;
+  notice_hide (self->feedback);
+  spotifygtk_catalog_context_invalidate (uri);
+  spotifygtk_context_page_playlist_changed (self->context_page, uri);
+  g_autofree gchar *name = NULL, *cover = NULL;
+  spotifygtk_catalog_card_get (uri, &name, &cover);
+  navigate_to_context (self, uri, name ? name : "Playlist", "Playlist");
+}
+
+static SpotifyGtkNotice *
+overlay_notice (GtkWidget *shell, GCallback action, SpotifyGtkNativeWindow *self,
+                gboolean playback)
+{
+  SpotifyGtkNotice *n = notice_new (action, self);
+  gtk_widget_set_halign (n->box, GTK_ALIGN_CENTER);
+  gtk_widget_set_valign (n->box, playback ? GTK_ALIGN_END : GTK_ALIGN_START);
+  gtk_widget_set_margin_bottom (n->box, playback ? 112 : 0);
+  gtk_widget_set_margin_top (n->box, playback ? 0 : 8);
+  gtk_widget_set_margin_start (n->box, 16);
+  gtk_widget_set_margin_end (n->box, 16);
+  if (playback) gtk_overlay_add_overlay (GTK_OVERLAY (shell), n->box);
+  else gtk_box_append (GTK_BOX (shell), n->box);
+  return n;
 }
 
 static void
@@ -6978,9 +7205,11 @@ on_logout_choice (GObject *source, GAsyncResult *result, gpointer user_data)
   g_autoptr(SpotifyGtkNativeWindow) self = user_data;
   const gchar *choice = adw_alert_dialog_choose_finish (
     ADW_ALERT_DIALOG (source), result);
-  if (g_strcmp0 (choice, "cancel") == 0)
+  if (g_strcmp0 (choice, "sign-out") != 0)
     return;
   g_return_if_fail (SPOTIFYGTK_IS_NATIVE_WINDOW (self));
+  gboolean clear_cache = gtk_check_button_get_active (GTK_CHECK_BUTTON (
+    adw_alert_dialog_get_extra_child (ADW_ALERT_DIALOG (source))));
 
   /* Local audio and its client-owned queue remain untouched. Spotify audio
    * must stop before the account transport is disconnected. */
@@ -6994,7 +7223,7 @@ on_logout_choice (GObject *source, GAsyncResult *result, gpointer user_data)
   }
   if (self->last_audible_uri && !local_playback_uri (self->last_audible_uri))
     g_clear_pointer (&self->last_audible_uri, g_free);
-  if (g_strcmp0 (choice, "clear") == 0) {
+  if (clear_cache) {
     g_autofree gchar *path = playback_bookmark_path ();
     g_autoptr(GKeyFile) key = read_playback_bookmark ();
     if (key && g_key_file_has_key (key, PLAYBACK_BOOKMARK_GROUP, "account", NULL)) {
@@ -7025,13 +7254,16 @@ on_logout_choice (GObject *source, GAsyncResult *result, gpointer user_data)
   set_loading_source (self, self->session, FALSE);
   if (self->login_gate)
     gtk_widget_set_visible (self->login_gate, FALSE);
-  if (self->sign_in_banner)
-    gtk_widget_set_visible (self->sign_in_banner, FALSE);
+  self->offline_notice = FALSE;
+  notice_hide (self->connection_notice);
+  notice_hide (self->feedback);
+  notice_hide (self->order_notice);
+  notice_hide (self->playback_notice);
   if (self->menu_btn)
     gtk_widget_set_sensitive (self->menu_btn, TRUE);
   nav_update_buttons (self);
 
-  if (g_strcmp0 (choice, "clear") == 0) {
+  if (clear_cache) {
     spotifygtk_home_page_clear_cache (self->home_page);
     spotifygtk_context_page_clear_spotify_cache (self->context_page);
     spotifygtk_cache_clear_async (NULL, on_logout_cache_cleared, NULL);
@@ -7044,15 +7276,17 @@ spotifygtk_native_window_log_out (SpotifyGtkNativeWindow *self)
   g_return_if_fail (SPOTIFYGTK_IS_NATIVE_WINDOW (self));
   AdwDialog *dialog = adw_alert_dialog_new (
     "Sign out of Spotify?",
-    "Local files, favorites and device-only playlists stay on this device. "
-    "Clearing the Spotify cache runs in the background.");
+    "Your local music, favorites and device playlists will stay on this device.");
   AdwAlertDialog *alert = ADW_ALERT_DIALOG (dialog);
   spotifygtk_dialog_prepare (dialog);
-  adw_alert_dialog_add_responses (alert,
-    "cancel", "Cancel",
-    "clear", "Sign out and clear Spotify cache",
-    "keep", "Sign out and keep cache", NULL);
-  adw_alert_dialog_set_default_response (alert, "keep");
+#if ADW_CHECK_VERSION(1,6,0)
+  adw_alert_dialog_set_prefer_wide_layout (alert, TRUE);
+#endif
+  GtkWidget *clear_cache = gtk_check_button_new_with_label ("Clear the Spotify cache");
+  gtk_widget_set_halign (clear_cache, GTK_ALIGN_CENTER);
+  adw_alert_dialog_set_extra_child (alert, clear_cache);
+  adw_alert_dialog_add_responses (alert, "cancel", "Cancel", "sign-out", "Sign out", NULL);
+  adw_alert_dialog_set_default_response (alert, "cancel");
   adw_alert_dialog_set_close_response (alert, "cancel");
   adw_alert_dialog_choose (alert, GTK_WIDGET (self), NULL,
                            on_logout_choice, g_object_ref (self));
@@ -7101,8 +7335,8 @@ on_session_state_changed (SpotifyNativeSession *session, gint state,
     self->offline_local_mode = FALSE;
     if (self->login_gate)
       gtk_widget_set_visible (self->login_gate, FALSE);
-    if (self->sign_in_banner)
-      gtk_widget_set_visible (self->sign_in_banner, FALSE);
+    notice_hide (self->connection_notice);
+    self->offline_notice = FALSE;
     g_autofree gchar *bookmark_account = playback_bookmark_account (self);
     if (bookmark_account) restore_playback_bookmark (self, bookmark_account);
     /* Pages that gave up with "Not signed in yet" can load for real now. */
@@ -7183,17 +7417,18 @@ on_session_state_changed (SpotifyNativeSession *session, gint state,
     nav_update_buttons (self);   /* re-enable per actual history position */
   } else if (state == SPOTIFYGTK_SESSION_FAILED) {
     spotifygtk_home_page_set_session (self->home_page, NULL);
-    /* A stored token that the server refuses is indistinguishable, from here,
-     * from having no token at all — put the gate back so there is a way out
-     * other than restarting. */
-    if (!self->offline_local_mode &&
-        !(self->current_track_uri &&
-          g_str_has_prefix (self->current_track_uri, "local:track:")))
-      spotifygtk_native_window_show_login_gate (
-        self, message && *message ? message : "Could not sign in.");
-    else
-      show_sign_in_banner (self, message && *message ? message :
-                           "Could not sign in. Try again.");
+    gboolean online = g_network_monitor_get_network_available (g_network_monitor_get_default ());
+    gboolean signed_in = native_auth_has_credentials (self->auth);
+    if (!self->offline_local_mode && !self->current_track_uri && !signed_in)
+      spotifygtk_native_window_show_login_gate (self, "Sign in to stream music from Spotify.");
+    else if (!online || (signed_in && !spotifygtk_native_session_auth_failed (session))) {
+      show_connection_issue (self, online);
+    } else {
+      self->offline_notice = FALSE;
+      gtk_widget_set_sensitive (self->connection_notice->action, TRUE);
+      notice_show (self->connection_notice, NOTICE_INFO, "spotifygtk-sign-in-symbolic",
+                   "Sign-in required", "Sign in again to stream music from Spotify.", "Sign in");
+    }
     set_loading_source (self, session, FALSE);
   }
 }
@@ -7821,7 +8056,6 @@ static const gchar *theme_body =
   ".transport-button { color: @fg_sidebar; min-width: 32px; min-height: 32px; }"
   ".transport-button:hover { color: @fg_strong; }"
   ".toggle-active { color: @accent; }"
-  ".smart-shuffle-badge { color: @accent; font-size: 8px; font-weight: 800; }"
   ".like-active { color: @accent; }"
   /* The row's liked mark is an indicator inside the duration column, not a
    * control -- no padding, no hover state, nothing to click. */
@@ -7959,8 +8193,24 @@ static const gchar *theme_body =
   ".playlist-destination { border-radius: 10px; padding: 10px;"
   "  background-color: alpha(currentColor, 0.06); }"
   ".playlist-create-button { border-radius: 8px; }"
-  ".sign-in-banner { background-color: @bg_selected; color: @fg_strong;"
-  "  border-radius: 10px; padding: 8px 12px; }"
+  ".notice { border-radius: 10px; padding: 11px 13px; color: @fg_strong;"
+  "  border: 1px solid alpha(@fg,0.16); background-color: @bg_card; }"
+  ".notice .notice-heading { font-weight: 700; font-size: 13px; }"
+  ".notice .notice-detail { color: mix(@fg_strong,@bg_card,0.25); font-size: 12px; }"
+  ".notice button { padding: 6px 11px; min-height: 20px; font-size: 12px;"
+  "  background: alpha(@fg,0.09); border-radius: 8px; color: @fg_strong; }"
+  ".notice button.flat { min-width: 16px; padding: 4px; background: transparent; color: @fg_dim; }"
+  ".notice button:hover { background: alpha(@fg,0.16); }"
+  ".notice.information { background-color: mix(@bg_content,@selection,0.09); border-color: alpha(@selection,0.32); }"
+  ".notice.information .notice-icon { color: @selection; }"
+  ".notice.caution { background-color: mix(@bg_content,@caution_color,0.08); border-color: alpha(@caution_color,0.32); }"
+  ".notice.caution .notice-icon { color: @caution_color; }"
+  ".notice.failure { background-color: mix(@bg_content,@destructive,0.08); border-color: alpha(@destructive,0.32); }"
+  ".notice.failure .notice-icon { color: @destructive; }"
+  ".notice.positive { background-color: mix(@bg_content,@accent,0.09); border-color: alpha(@accent,0.34); }"
+  ".notice.positive .notice-icon { color: @accent; }"
+  ".spotifygtk-dialog .response-area button.destructive-action { background: #bd2736; color: white; }"
+  ".spotifygtk-dialog .response-area button.destructive-action:hover { background: #a21b28; }"
   ".dialog-section { font-size: 11px; font-weight: 700; letter-spacing: 0.6px;"
   "                  text-transform: uppercase; color: @fg_dim; }"
   ".pick-row { padding: 7px 10px; border-radius: 6px; }"
@@ -7996,7 +8246,7 @@ static const gchar *palette_dark =
   "@define-color fg_dim #9a9a9a;     @define-color fg_dimmer #7a7a7a;"
   "@define-color fg_sidebar #b8b8b8;"
   "@define-color accent #1db954;     @define-color selection #60A5FA;"
-  "@define-color destructive #e5484d;"
+  "@define-color destructive #e5484d; @define-color caution_color #ffbd58;"
   "@define-color on_accent #0a0a0a;"
   "@define-color ctrl_fill #ffffff;  @define-color ctrl_fill_hover #f0f0f0;"
   "@define-color ctrl_on_fill #0a0a0a;"
@@ -8021,7 +8271,7 @@ static const gchar *palette_white =
   "@define-color fg_dim #6a6a6a;     @define-color fg_dimmer #8a8a8a;"
   "@define-color fg_sidebar #565656;"
   "@define-color accent #1db954;     @define-color selection #2f6fed;"
-  "@define-color destructive #d32f2f;"
+  "@define-color destructive #d32f2f; @define-color caution_color #925300;"
   "@define-color on_accent #ffffff;"
   "@define-color ctrl_fill #0a0a0a;  @define-color ctrl_fill_hover #2a2a2a;"
   "@define-color ctrl_on_fill #ffffff;"
@@ -8047,7 +8297,7 @@ static const gchar *palette_dark_plus =
   "@define-color fg_dim #a8a8a8;     @define-color fg_dimmer #737373;"
   "@define-color fg_sidebar #b6b6b6;"
   "@define-color accent #1db954;     @define-color selection #60A5FA;"
-  "@define-color destructive #e5484d;"
+  "@define-color destructive #e5484d; @define-color caution_color #ffbd58;"
   "@define-color on_accent #000000;"
   "@define-color ctrl_fill #f2f2f2;  @define-color ctrl_fill_hover #d8d8d8;"
   "@define-color ctrl_on_fill #000000;"
@@ -8072,7 +8322,7 @@ static const gchar *palette_milk =
   "@define-color fg_dim #75695a;     @define-color fg_dimmer #9a8d78;"
   "@define-color fg_sidebar #6a5f4f;"
   "@define-color accent #1db954;     @define-color selection #2f6fed;"
-  "@define-color destructive #d32f2f;"
+  "@define-color destructive #d32f2f; @define-color caution_color #925300;"
   "@define-color on_accent #ffffff;"
   "@define-color ctrl_fill #2a241b;  @define-color ctrl_fill_hover #43392c;"
   "@define-color ctrl_on_fill #f5f0e6;"
@@ -8112,8 +8362,7 @@ apply_theme (SpotifyGtkTheme theme)
   if (provider && applied_theme == (gint) theme)
     return;
 
-  /* Icons compiled into the binary -- the theme ships no outline heart. Added
-   * before any widget asks for one; repeat calls are harmless. */
+  /* Resolve app-owned symbols consistently across desktop icon themes. */
   gtk_icon_theme_add_resource_path (
     gtk_icon_theme_get_for_display (gdk_display_get_default ()),
     "/com/github/spotifygtk/SpotifyNative/icons");
@@ -8495,7 +8744,7 @@ spotifygtk_native_window_constructed (GObject *object)
                            G_CALLBACK (on_decoration_layout_changed),
                            header, G_CONNECT_SWAPPED);
 
-  GtkWidget *menu_btn = gtk_button_new_from_icon_name ("open-menu-symbolic");
+  GtkWidget *menu_btn = gtk_button_new_from_icon_name ("spotifygtk-menu-symbolic");
   self->menu_btn = menu_btn;
   gtk_widget_add_css_class (menu_btn, "flat");
   gtk_widget_set_tooltip_text (menu_btn, "Show or hide the sidebar");
@@ -8504,14 +8753,14 @@ spotifygtk_native_window_constructed (GObject *object)
   gtk_header_bar_pack_start (GTK_HEADER_BAR (header), menu_btn);
 
   /* Browser-style Back/Forward over the page history. */
-  self->nav_back = gtk_button_new_from_icon_name ("go-previous-symbolic");
+  self->nav_back = gtk_button_new_from_icon_name ("spotifygtk-back-symbolic");
   gtk_widget_add_css_class (self->nav_back, "flat");
   gtk_widget_set_tooltip_text (self->nav_back, "Back");
   gtk_widget_set_sensitive (self->nav_back, FALSE);
   g_signal_connect (self->nav_back, "clicked", G_CALLBACK (on_nav_back_clicked), self);
   gtk_header_bar_pack_start (GTK_HEADER_BAR (header), self->nav_back);
 
-  self->nav_fwd = gtk_button_new_from_icon_name ("go-next-symbolic");
+  self->nav_fwd = gtk_button_new_from_icon_name ("spotifygtk-forward-symbolic");
   gtk_widget_add_css_class (self->nav_fwd, "flat");
   gtk_widget_set_tooltip_text (self->nav_fwd, "Forward");
   gtk_widget_set_sensitive (self->nav_fwd, FALSE);
@@ -8604,6 +8853,12 @@ spotifygtk_native_window_constructed (GObject *object)
                     G_CALLBACK (on_settings_sign_in), self);
   spotifygtk_settings_page_set_account (self->settings_page, NULL);
   self->context_page = spotifygtk_context_page_new ();
+  self->order_notice = notice_new (G_CALLBACK (on_order_action), self);
+  g_signal_connect (self->order_notice->box, "notify::visible", G_CALLBACK (on_order_notice_hidden), NULL);
+  gtk_widget_set_margin_start (self->order_notice->box, 35);
+  gtk_widget_set_margin_end (self->order_notice->box, 35);
+  gtk_widget_set_margin_top (self->order_notice->box, 12);
+  gtk_box_prepend (GTK_BOX (self->context_page), self->order_notice->box);
   spotifygtk_context_page_set_device_playlists (self->context_page,
                                                self->device_playlists);
   g_signal_connect (self->context_page, "loading-changed",
@@ -8640,7 +8895,7 @@ spotifygtk_native_window_constructed (GObject *object)
     gtk_label_set_xalign (GTK_LABEL (pl_title), 0.0);
     gtk_widget_set_hexpand (pl_title, TRUE);
     gtk_box_append (GTK_BOX (pl_heading), pl_title);
-    GtkWidget *new_playlist = gtk_button_new_from_icon_name ("list-add-symbolic");
+    GtkWidget *new_playlist = gtk_button_new_from_icon_name ("spotifygtk-add-symbolic");
     gtk_widget_add_css_class (new_playlist, "playlist-create-button");
     gtk_widget_set_tooltip_text (new_playlist, "Create playlist");
     gtk_accessible_update_property (GTK_ACCESSIBLE (new_playlist),
@@ -8822,8 +9077,16 @@ spotifygtk_native_window_constructed (GObject *object)
 
   self->login_gate = build_login_gate (self);
   gtk_overlay_add_overlay (GTK_OVERLAY (shell), self->login_gate);
-  self->sign_in_banner = build_sign_in_banner (self);
-  gtk_overlay_add_overlay (GTK_OVERLAY (shell), self->sign_in_banner);
+  GtkWidget *notices = gtk_box_new (GTK_ORIENTATION_VERTICAL, 0);
+  gtk_widget_set_valign (notices, GTK_ALIGN_START);
+  gtk_widget_set_halign (notices, GTK_ALIGN_CENTER);
+  gtk_widget_set_margin_top (notices, 48);
+  gtk_overlay_add_overlay (GTK_OVERLAY (shell), notices);
+  self->connection_notice = overlay_notice (notices, G_CALLBACK (connection_action), self, FALSE);
+  self->feedback = overlay_notice (notices, G_CALLBACK (check_playlist_action), self, FALSE);
+  self->playback_notice = overlay_notice (shell, G_CALLBACK (playback_action), self, TRUE);
+  g_signal_connect_object (g_network_monitor_get_default (), "network-changed",
+                           G_CALLBACK (network_changed), self, 0);
 
   GtkWidget *window_content = gtk_box_new (GTK_ORIENTATION_VERTICAL, 0);
   gtk_box_append (GTK_BOX (window_content), header_handle);

@@ -27,4 +27,6 @@ void spotifygtk_settings_page_set_account_profile (
 
 /* Signals: "log-out", "sign-in". The window owns the auth lifecycle. */
 
+void spotifygtk_settings_page_focus_output (SpotifyGtkSettingsPage *self);
+
 G_END_DECLS

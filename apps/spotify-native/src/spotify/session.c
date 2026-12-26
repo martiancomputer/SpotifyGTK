@@ -94,6 +94,7 @@ struct _SpotifyNativeSession {
 
   /* Shared state: written by the worker, read by the main thread. */
   GMutex   lock;
+  gboolean auth_failed;
   SpotifyNativeSessionState state;
   gchar   *bearer_token;
   gchar   *client_token;
@@ -287,6 +288,7 @@ set_state (SpotifyNativeSession *self, SpotifyNativeSessionState state,
 {
   g_mutex_lock (&self->lock);
   self->state = state;
+  if (state != SPOTIFYGTK_SESSION_FAILED) self->auth_failed = FALSE;
   g_mutex_unlock (&self->lock);
 
   StateEvent *event = g_new0 (StateEvent, 1);
@@ -302,6 +304,24 @@ fail_session (SpotifyNativeSession *self, const gchar *message)
 {
   g_warning ("session: %s", message);
   set_state (self, SPOTIFYGTK_SESSION_FAILED, message);
+}
+
+static void
+fail_auth (SpotifyNativeSession *self, const gchar *message)
+{
+  g_mutex_lock (&self->lock);
+  self->auth_failed = TRUE;
+  g_mutex_unlock (&self->lock);
+  fail_session (self, message);
+}
+
+gboolean
+spotifygtk_native_session_auth_failed (SpotifyNativeSession *self)
+{
+  g_mutex_lock (&self->lock);
+  gboolean failed = self->auth_failed;
+  g_mutex_unlock (&self->lock);
+  return failed;
 }
 
 /* ── Sign-in chain (worker thread) ───────────────────────────────────────── */
@@ -2217,7 +2237,11 @@ on_login5_result (const gchar *access_token, gint32 expires_in_seconds,
       flush_pending_ops (self, FALSE);
       return;
     }
-    fail_session (self, msg);
+    if (error && error->domain == G_IO_ERROR && error->code != G_IO_ERROR_FAILED &&
+        error->code != G_IO_ERROR_PERMISSION_DENIED)
+      fail_session (self, msg);
+    else
+      fail_auth (self, msg);
     return;
   }
 
@@ -2331,7 +2355,7 @@ on_client_token_result (const gchar *token, gpointer user_data)
   guint64       creds_type = spotifygtk_ap_session_get_reusable_creds_type (self->ap);
 
   if (!creds) {
-    fail_session (self, "no reusable credentials in APWelcome; cannot reach login5");
+    fail_auth (self, "no reusable credentials in APWelcome; cannot reach login5");
     return;
   }
 
@@ -2360,7 +2384,11 @@ on_ap_login_result (gboolean success, const gchar *username,
   if (!success) {
     g_autofree gchar *msg = g_strdup_printf ("AP login failed: %s",
       error ? error->message : "unknown error");
-    fail_session (self, msg);
+    if (error && error->domain == G_IO_ERROR && error->code != G_IO_ERROR_FAILED &&
+        error->code != G_IO_ERROR_PERMISSION_DENIED)
+      fail_session (self, msg);
+    else
+      fail_auth (self, msg);
     return;
   }
 
@@ -2979,7 +3007,7 @@ session_thread (gpointer user_data)
       g_atomic_int_get (&self->signed_out)) {
     g_clear_pointer (&self->login_token, g_free);
   } else if (!acquired) {
-    fail_session (self, "could not obtain an access token for AP login");
+    fail_auth (self, "could not obtain an access token for AP login");
   } else {
     g_main_context_invoke (self->context, begin_signin, self);
   }
@@ -3028,7 +3056,7 @@ resignin (gpointer user_data)
   if (!acquire_login_token (self)) {
     if (generation == g_atomic_int_get (&self->auth_generation) &&
         !g_atomic_int_get (&self->signed_out))
-      fail_session (self, "could not refresh the access token to reconnect");
+      fail_auth (self, "could not refresh the access token to reconnect");
     return G_SOURCE_REMOVE;
   }
   if (generation != g_atomic_int_get (&self->auth_generation) ||

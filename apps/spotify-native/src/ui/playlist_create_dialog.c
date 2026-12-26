@@ -281,7 +281,9 @@ image_loaded (GObject *source, GAsyncResult *result, gpointer data)
       gtk_widget_queue_draw (self->crop);
       set_step (self, 3);
     } else if (!g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED)) {
-      gtk_label_set_text (self->error, error->message);
+      gtk_label_set_text (self->error,
+        g_error_matches (error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA)
+          ? error->message : "Couldn’t open this image. Choose a JPEG or PNG you can read.");
       gtk_widget_set_visible (GTK_WIDGET (self->error), TRUE);
     }
     update_actions (self);
@@ -299,6 +301,12 @@ file_selected (GObject *source, GAsyncResult *result, gpointer data)
   g_autoptr(GFile) file = gtk_file_dialog_open_finish (GTK_FILE_DIALOG (source), result, &error);
   self->busy = FALSE;
   if (!self->closed) update_actions (self);
+  if (!self->closed && !file && error &&
+      !g_error_matches (error, GTK_DIALOG_ERROR, GTK_DIALOG_ERROR_DISMISSED) &&
+      !g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED)) {
+    gtk_label_set_text (self->error, "Couldn’t open the file picker. Choose an image again.");
+    gtk_widget_set_visible (GTK_WIDGET (self->error), TRUE);
+  }
   if (file && !self->closed) {
     self->busy = TRUE; update_actions (self);
     GTask *task = g_task_new (NULL, self->image_cancel, image_loaded, g_object_ref (self));
@@ -376,7 +384,7 @@ crop_encoded (GObject *source, GAsyncResult *result, gpointer data)
         g_signal_emit (self, signals[CREATE_REQUESTED], 0, gtk_check_button_get_active (self->spotify), name);
       }
     } else {
-      gtk_label_set_text (self->error, error->message);
+      gtk_label_set_text (self->error, "Couldn’t prepare the image. Try a different crop or choose another image.");
       gtk_widget_set_visible (GTK_WIDGET (self->error), TRUE); update_actions (self);
     }
   }
@@ -541,7 +549,13 @@ spotifygtk_playlist_create_dialog_init (SpotifyGtkPlaylistCreateDialog *self)
   gtk_widget_add_css_class (GTK_WIDGET (self->error), "error");
   gtk_widget_add_css_class (GTK_WIDGET (self->error), "caption");
   gtk_widget_set_visible (GTK_WIDGET (self->error), FALSE);
-  gtk_box_append (GTK_BOX (content), GTK_WIDGET (self->error));
+  GtkWidget *error_row = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 8);
+  GtkWidget *warning = gtk_image_new_from_icon_name ("spotifygtk-warning-symbolic");
+  gtk_widget_set_halign (error_row, GTK_ALIGN_CENTER);
+  gtk_box_append (GTK_BOX (error_row), warning);
+  gtk_box_append (GTK_BOX (error_row), GTK_WIDGET (self->error));
+  g_object_bind_property (self->error, "visible", error_row, "visible", G_BINDING_SYNC_CREATE);
+  gtk_box_append (GTK_BOX (content), error_row);
   GtkWidget *actions = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 12);
   gtk_box_set_homogeneous (GTK_BOX (actions), TRUE);
   gtk_widget_add_css_class (actions, "playlist-wizard-actions");

@@ -140,7 +140,7 @@ spotifygtk_queue_page_set_now_playing (SpotifyGtkQueuePage *self, JsonObject *tr
   gtk_widget_set_margin_top (box, 12);
   gtk_widget_set_margin_bottom (box, 12);
 
-  GtkWidget *playing_icon = gtk_image_new_from_icon_name ("media-playback-start-symbolic");
+  GtkWidget *playing_icon = gtk_image_new_from_icon_name ("spotifygtk-play-symbolic");
   gtk_widget_add_css_class (playing_icon, "accent");
   gtk_box_append (GTK_BOX (box), playing_icon);
 

@@ -289,6 +289,9 @@ typedef struct {
   GPtrArray                 *uris;      /* owned gchar* */
   SpotifyPlaylistOpCallback  callback;
   gpointer                   user_data;
+  guint64 original_length;
+  gboolean have_length;
+  gint32 write_status;
 } AddCtx;
 
 static void
@@ -300,13 +303,66 @@ add_ctx_free (AddCtx *ctx)
   g_free (ctx);
 }
 
+/* An existing copy elsewhere in the list cannot prove an append. Check
+ * the total length and the exact sequence at the previous end, even for
+ * playlists longer than the first page shown in the UI. */
+gboolean
+spotifygtk_playlist_append_matches (const guint8 *bytes, gsize size,
+                                     guint64 previous, GPtrArray *uris)
+{
+  const guint8 *contents;
+  gsize length;
+  guint64 total, start;
+  if (!uris->len || previous > G_MAXINT32 ||
+      !pb_find_varint_field (bytes, size, PL_SLC_LENGTH, &total) ||
+      total != previous + uris->len ||
+      !pb_find_bytes_field (bytes, size, PL_SLC_CONTENTS, &contents, &length) ||
+      !pb_find_varint_field (contents, length, 1, &start) || start != previous)
+    return FALSE;
+  guint seen = 0;
+  for (gsize pos = 0; pos < length;) {
+    guint32 field; PbWireType type;
+    const guint8 *item, *uri; gsize len, uri_len; guint64 value;
+    if (!pb_read_field (contents, length, &pos, &field, &type, &item, &len, &value))
+      return FALSE;
+    if (field != PL_LISTITEMS_ITEMS) continue;
+    if (seen >= uris->len || type != PB_WIRE_LENGTH_DELIMITED ||
+        !pb_find_bytes_field (item, len, PL_ITEM_URI, &uri, &uri_len))
+      return FALSE;
+    const gchar *expected = uris->pdata[seen++];
+    if (strlen (expected) != uri_len || memcmp (expected, uri, uri_len)) return FALSE;
+  }
+  return seen == uris->len;
+}
+
+static void
+on_add_verified (MercuryResponse *response, gpointer data)
+{
+  AddCtx *ctx = data;
+  gboolean found = FALSE;
+  if (status_ok (response) && response->parts && response->parts->len) {
+    gsize len;
+    const guint8 *bytes = g_bytes_get_data (response->parts->pdata[0], &len);
+    found = spotifygtk_playlist_append_matches (bytes, len, ctx->original_length, ctx->uris);
+  }
+  if (ctx->callback) ctx->callback (found, found ? 200 : ctx->write_status, ctx->user_data);
+  add_ctx_free (ctx);
+}
+
 static void
 on_add_done (MercuryResponse *response, gpointer user_data)
 {
   AddCtx *ctx = user_data;
-  if (ctx->callback)
-    ctx->callback (status_ok (response), response ? response->status_code : 0,
-                   ctx->user_data);
+  ctx->write_status = response ? response->status_code : 0;
+  if (ctx->have_length && spotifygtk_playlist_write_uncertain (ctx->write_status)) {
+    g_autofree gchar *url = g_strdup_printf (
+      "hm://playlist/v2/playlist/%s?from=%" G_GUINT64_FORMAT "&length=%u",
+      ctx->id, ctx->original_length, ctx->uris->len);
+    spotifygtk_mercury_request (ctx->mercury, MERCURY_METHOD_GET, url, NULL,
+                               on_add_verified, ctx);
+    return;
+  }
+  if (ctx->callback) ctx->callback (status_ok (response), ctx->write_status, ctx->user_data);
   add_ctx_free (ctx);
 }
 
@@ -327,6 +383,7 @@ on_add_head (MercuryResponse *response, gpointer user_data)
   const guint8 *rev = NULL; gsize rev_len = 0;
   pb_find_bytes_field (hd, hlen, PL_SLC_REVISION, &rev, &rev_len);
 
+  ctx->have_length = pb_find_varint_field (hd, hlen, PL_SLC_LENGTH, &ctx->original_length);
   g_autoptr(GByteArray) add = g_byte_array_new ();
   for (guint i = 0; i < ctx->uris->len; i++) {
     const gchar *u = g_ptr_array_index (ctx->uris, i);

@@ -9,6 +9,7 @@
  */
 
 #include "search_page.h"
+#include "notice.h"
 #include "../log_file.h"
 #include "album_grid.h"
 #include "content_filter.h"
@@ -40,6 +41,7 @@ struct _SpotifyGtkSearchPage {
   SpotifyGtkAlbumGrid *albums;
   GtkWidget           *albums_section;
   GtkLabel            *message;
+  SpotifyGtkNotice    *failure;
   GPtrArray           *contexts; /* owned album and playlist display records */
   guint                album_count;
   guint                track_count;
@@ -437,8 +439,11 @@ on_playlists_loaded (GObject *source, GAsyncResult *result, gpointer user_data)
     if (!g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
       g_message ("search: optional playlist results unavailable: %s",
                  error ? error->message : "empty response");
-    if (self->track_count == 0)
-      show_message (self, "No results.");
+    if (self->track_count == 0 && !g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED)) {
+      show_message (self, NULL);
+      notice_show (self->failure, NOTICE_ERROR, NULL, "Playlist search didn’t load",
+                   "Check your connection and try again.", "Try again");
+    }
     return;
   }
   g_clear_pointer (&self->playlist_answer, json_node_unref);
@@ -493,20 +498,12 @@ on_tracks_loaded (GObject *source, GAsyncResult *result, gpointer user_data)
   if (!tracks) {
     if (g_error_matches (err, G_IO_ERROR, G_IO_ERROR_CANCELLED))
       return;
-    g_autofree gchar *msg = g_strdup_printf (
-        "Search failed: %s", err ? err->message : "No response was returned");
-    g_clear_pointer (&self->unfiltered, g_ptr_array_unref);
-    g_clear_pointer (&self->track_query, g_free);
-    gtk_widget_set_visible (self->reveal_button, FALSE);
-    g_ptr_array_set_size (self->contexts, 0);
-    self->album_count = 0;
-    self->track_count = 0;
-    spotifygtk_album_grid_clear (self->albums);
-    spotifygtk_track_list_clear (self->results);
-    spotifygtk_track_list_scroll_to_top (self->results);
-    spotifygtk_track_list_set_status (self->results, NULL);
-    sync_result_layout (self);
-    show_message (self, msg);
+    show_message (self, NULL);
+    notice_show (self->failure, NOTICE_ERROR, NULL, "Search didn’t load",
+                 self->track_count || self->album_count
+                   ? "Previous results are still shown. Check your connection and try again."
+                   : "Your search is still here. Check your connection and try again.",
+                 "Try again");
     return;
   }
 
@@ -642,6 +639,7 @@ dispatch_search (gpointer user_data)
 {
   SpotifyGtkSearchPage *self = user_data;
   self->debounce_id = 0;
+  notice_hide (self->failure);
 
   const gchar *query = gtk_editable_get_text (GTK_EDITABLE (self->entry));
   if (g_strcmp0 (query, self->track_query))
@@ -684,7 +682,9 @@ dispatch_search (gpointer user_data)
   if (!self->session ||
       spotifygtk_native_session_get_state (self->session) != SPOTIFYGTK_SESSION_READY) {
     set_searching (self, FALSE);
-    show_message (self, "Not signed in yet.");
+    show_message (self, NULL);
+    notice_show (self->failure, NOTICE_WARNING, "spotifygtk-offline-symbolic",
+                 "Search is offline", "Reconnect to Spotify to search the catalog.", "Try again");
     return G_SOURCE_REMOVE;
   }
 
@@ -728,7 +728,7 @@ on_search_changed (GtkSearchEntry *entry, gpointer user_data)
 }
 
 static void
-on_search_activate (GtkSearchEntry *entry, gpointer user_data)
+on_search_activate (GtkWidget *entry, gpointer user_data)
 {
   SpotifyGtkSearchPage *self = user_data;
   g_clear_handle_id (&self->debounce_id, g_source_remove);
@@ -901,6 +901,9 @@ spotifygtk_search_page_init (SpotifyGtkSearchPage *self)
   gtk_widget_add_css_class (GTK_WIDGET (self->message), "dim-label");
   gtk_widget_set_visible (GTK_WIDGET (self->message), FALSE);
   gtk_box_append (GTK_BOX (controls), GTK_WIDGET (self->message));
+  self->failure = notice_new (G_CALLBACK (on_search_activate), self);
+  gtk_widget_set_halign (self->failure->box, GTK_ALIGN_CENTER);
+  gtk_box_append (GTK_BOX (controls), self->failure->box);
   gtk_box_append (GTK_BOX (self), controls);
 
   self->albums_section = gtk_box_new (GTK_ORIENTATION_VERTICAL, 0);

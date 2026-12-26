@@ -12,8 +12,13 @@ spotify_connect_sources = files(
   '../../spotify-native/src/ui/settings.c',
 )
 
+action_resources = import('gnome').compile_resources(
+  'spotifygtk-actions', '../../spotify-native/src/ui/actions.gresource.xml',
+  source_dir: '../../spotify-native/src/ui',
+  c_name: 'spotifygtk_actions',
+)
 executable('spotify-connect',
-  spotify_connect_sources,
+  spotify_connect_sources + action_resources,
   include_directories: [config_inc, include_directories('.'), include_directories('../../spotify-native/src')],
   dependencies: all_deps,
   install: true,

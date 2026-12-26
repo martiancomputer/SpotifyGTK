@@ -624,7 +624,8 @@ card_release_cover (GtkWidget *card)
 
   GtkWidget *art = g_object_get_data (G_OBJECT (card), "art");
   if (art) {
-    gtk_image_set_from_icon_name (GTK_IMAGE (art), "media-optical-symbolic");
+    gtk_image_set_from_icon_name (GTK_IMAGE (art), spotifygtk_card_placeholder (
+      g_object_get_data (G_OBJECT (card), "album-uri")));
     gtk_image_set_pixel_size (GTK_IMAGE (art), CARD_ART_PX);
   }
   g_object_set_data (G_OBJECT (card), "cover-shown", NULL);
@@ -1163,7 +1164,7 @@ factory_setup (GtkListItemFactory *factory, GtkListItem *list_item, gpointer use
     gtk_widget_set_margin_end (card, 12);
   }
 
-  GtkWidget *art = gtk_image_new_from_icon_name ("media-optical-symbolic");
+  GtkWidget *art = gtk_image_new_from_icon_name ("spotifygtk-album-symbolic");
   gtk_image_set_pixel_size (GTK_IMAGE (art), CARD_ART_PX);
   gtk_widget_add_css_class (art, "art-large");
   /* Clip the actual pixels, not just the placeholder's CSS background. */
@@ -1338,6 +1339,12 @@ card_apply_item (SpotifyGtkAlbumGrid *self, GtkWidget *card, SpotifyGtkAlbumItem
     g_object_set_data (G_OBJECT (card), "cover-failures", NULL);
     g_object_set_data_full (G_OBJECT (card), "cover-id",
                             g_strdup (item->cover_id), g_free);
+  }
+
+  if (!g_object_get_data (G_OBJECT (card), "cover-shown")) {
+    const gchar *placeholder = spotifygtk_card_placeholder (item->uri);
+    if (g_strcmp0 (gtk_image_get_icon_name (GTK_IMAGE (art)), placeholder))
+      gtk_image_set_from_icon_name (GTK_IMAGE (art), placeholder);
   }
 
   /* Binding (and even mapping) includes a large offscreen pool. Let the

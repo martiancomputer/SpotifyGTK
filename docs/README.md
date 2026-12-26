@@ -17,6 +17,18 @@ they were recorded. Use the source and commit history to check later changes.
 The native application is written in C with GTK4/libadwaita. Rust, Glycin,
 Electron, and a Rust image runtime are intentionally not dependencies.
 
+## Icons and notices
+
+The native and Connect clients share the symbolic SVGs listed in
+`apps/spotify-native/src/ui/actions.gresource.xml`. Use app-prefixed names
+for controls. Expand strokes into filled outlines when adding symbols so
+GTK mask rendering preserves thin lines and holes at small sizes.
+
+Use `src/ui/notice.h` in the native client for a short heading, optional
+explanation and one relevant action. Confirm destructive actions in a
+dialog with Cancel as the default. Keep server details in sanitized
+diagnostics and verify uncertain playlist writes before reporting success.
+
 ## Current overhaul
 
 The [validation report](overhaul-validation.md) records the current search,

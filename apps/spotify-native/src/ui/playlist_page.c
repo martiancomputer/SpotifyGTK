@@ -203,7 +203,7 @@ spotifygtk_playlist_page_init (SpotifyGtkPlaylistPage *self)
   /* Header */
   GtkWidget *header = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 24);
 
-  self->cover_image = GTK_IMAGE (gtk_image_new_from_icon_name ("folder-music-symbolic"));
+  self->cover_image = GTK_IMAGE (gtk_image_new_from_icon_name ("spotifygtk-playlist-symbolic"));
   gtk_image_set_pixel_size (self->cover_image, 200);
   gtk_widget_add_css_class (GTK_WIDGET (self->cover_image), "card");
   gtk_box_append (GTK_BOX (header), GTK_WIDGET (self->cover_image));

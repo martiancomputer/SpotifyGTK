@@ -1255,7 +1255,7 @@ spotifygtk_library_page_init (SpotifyGtkLibraryPage *self)
   gtk_label_set_xalign (GTK_LABEL (title), 0.0);
   gtk_widget_set_hexpand (title, TRUE);
   gtk_box_append (GTK_BOX (title_row), title);
-  self->new_playlist_button = gtk_button_new_from_icon_name ("list-add-symbolic");
+  self->new_playlist_button = gtk_button_new_from_icon_name ("spotifygtk-add-symbolic");
   gtk_widget_add_css_class (self->new_playlist_button, "playlist-create-button");
   gtk_widget_set_tooltip_text (self->new_playlist_button, "Create playlist");
   gtk_accessible_update_property (GTK_ACCESSIBLE (self->new_playlist_button),
