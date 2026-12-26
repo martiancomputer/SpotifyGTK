@@ -776,16 +776,17 @@ spotifygtk_track_row_set_native_track (SpotifyGtkTrackRow       *self,
   gboolean playlist = track->uri &&
     (g_str_has_prefix (track->uri, "spotify:playlist:") ||
      g_str_has_prefix (track->uri, "local:playlist:"));
-  self->context_item = album || playlist;
+  gboolean artist = track->uri && g_str_has_prefix (track->uri, "spotify:artist:");
+  self->context_item = album || playlist || artist;
   update_metadata (self);
   gtk_label_set_text (GTK_LABEL (self->type_label),
-                      playlist ? "Playlist" : album ? "Album" :
+                      artist ? "Artist" : playlist ? "Playlist" : album ? "Album" :
                       device_only ? "Local" : "Track");
-  gtk_widget_set_visible (self->status_slot, !album && !playlist);
+  gtk_widget_set_visible (self->status_slot, !self->context_item);
   gtk_button_set_icon_name (self->play_btn,
-    album || playlist ? "spotifygtk-forward-symbolic" : "spotifygtk-play-symbolic");
+    self->context_item ? "spotifygtk-forward-symbolic" : "spotifygtk-play-symbolic");
   gtk_widget_set_tooltip_text (GTK_WIDGET (self->play_btn),
-    playlist ? "View Playlist" : album ? "View Album" : "Play");
+    artist ? "View Artist" : playlist ? "View Playlist" : album ? "View Album" : "Play");
 
   spotifygtk_track_row_set_number (self, track_number);
 

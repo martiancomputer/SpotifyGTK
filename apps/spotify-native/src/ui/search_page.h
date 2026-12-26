@@ -19,6 +19,9 @@ G_BEGIN_DECLS
 G_DECLARE_FINAL_TYPE (SpotifyGtkSearchPage, spotifygtk_search_page,
                       SPOTIFYGTK, SEARCH_PAGE, GtkBox)
 
+/* Owned display records for the shelf and compact results. */
+GPtrArray *spotifygtk_search_contexts_new (GPtrArray *tracks, const gchar *query,
+                                         JsonNode *answer, gboolean strict);
 SpotifyGtkSearchPage *spotifygtk_search_page_new (void);
 void spotifygtk_search_page_focus_input (SpotifyGtkSearchPage *self);
 

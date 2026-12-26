@@ -4363,9 +4363,9 @@ on_album_activated (SpotifyGtkAlbumGrid *grid, const gchar *uri,
     return;
   gboolean playlist = g_str_has_prefix (uri, "spotify:playlist:") ||
                       g_str_has_prefix (uri, "local:playlist:");
-  navigate_to_context (self, uri, name && *name ? name :
-                       playlist ? "Playlist" : "Album",
-                       playlist ? "Playlist" : "Album");
+  const gchar *kind = g_str_has_prefix (uri, "spotify:artist:") ? "Artist" :
+                      playlist ? "Playlist" : "Album";
+  navigate_to_context (self, uri, name && *name ? name : kind, kind);
   (void) grid;
 }
 

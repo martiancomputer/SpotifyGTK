@@ -2250,6 +2250,17 @@ spotifygtk_album_grid_set_full_card_shelf (SpotifyGtkAlbumGrid *self,
     gtk_widget_add_css_class (self->view, "search-album-shelf");
   else
     gtk_widget_remove_css_class (self->view, "search-album-shelf");
+  /* GTK omits automatic scrollbars from the minimum request. Reserve the
+   * full themed strip (including trough margins) outside the hover surface.
+   * Home has an external adjustment and no visible bar. */
+  if (!self->home_style) {
+    GtkWidget *bar = gtk_scrolled_window_get_hscrollbar (GTK_SCROLLED_WINDOW (self->scroller));
+    gint bar_height = 0;
+    if (enabled)
+      gtk_widget_measure (bar, GTK_ORIENTATION_VERTICAL, -1, &bar_height, NULL, NULL, NULL);
+    gtk_widget_set_size_request (self->scroller, -1, CARD_ART_PX + SHELF_TEXT_ALLOWANCE +
+                                 MAX (bar_height, SHELF_BAR_ALLOWANCE));
+  }
   self->shelf_width = 0;
   update_shelf_widths (self);
 }

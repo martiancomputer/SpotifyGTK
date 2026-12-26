@@ -1350,8 +1350,10 @@ on_playlist_search (GObject *source, GAsyncResult *result, gpointer user_data)
       g_autoptr(JsonParser) parser = json_parser_new ();
       if (json_parser_load_from_data (parser, bytes, length, &error)) {
         JsonNode *root = json_parser_get_root (parser);
+        /* GraphQL can return usable artists and playlists alongside errors
+         * for unrelated sections of the desktop search response. */
         if (root && JSON_NODE_HOLDS_OBJECT (root) &&
-            !json_object_has_member (json_node_get_object (root), "errors"))
+            json_object_child (json_object_child (json_node_get_object (root), "data"), "searchV2"))
           answer = json_node_copy (root);
         else
           g_set_error_literal (&error, G_IO_ERROR, G_IO_ERROR_FAILED,

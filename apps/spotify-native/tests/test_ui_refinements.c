@@ -215,6 +215,83 @@ test_liked_sort_alignment (void)
 }
 
 static void
+test_mixed_search (void)
+{
+  const gchar *json =
+    "{\"data\":{\"searchV2\":{\"artists\":{\"items\":["
+    "{\"data\":{\"uri\":\"spotify:artist:other\",\"profile\":{\"name\":\"Other\"}}},"
+    "{\"data\":{\"uri\":\"spotify:artist:match\",\"profile\":{\"name\":\"BlackGummy\"},"
+    "\"visuals\":{\"avatarImage\":{\"sources\":[{\"url\":\"https://i.scdn.co/image/portrait\"}]}}}}]},"
+    "\"playlistsV2\":{\"items\":[null,{\"item\":{\"data\":{\"uri\":\"spotify:playlist:one\","
+    "\"name\":\"BlackGummy essentials\"}}},{\"uri\":\"spotify:playlist:one\",\"name\":\"duplicate\"}]}}}}";
+  g_autoptr(JsonNode) answer = json_from_string (json, NULL);
+  SpotifyNativeTrack track = { .uri = "spotify:track:test", .album_uri = "spotify:album:test",
+    .album = "Album", .artists = "Other, BlackGummy" };
+  g_autoptr(GVariant) credits = g_variant_ref_sink (g_variant_new_parsed (
+    "[('Other', 'spotify:artist:other'), ('BlackGummy', 'spotify:artist:match')]"));
+  track.artist_credits = credits;
+  g_autoptr(GPtrArray) tracks = g_ptr_array_new ();
+  g_ptr_array_add (tracks, &track);
+  g_ptr_array_add (tracks, &track);
+  g_autoptr(GPtrArray) cards = spotifygtk_search_contexts_new (tracks, "black gummy", answer, FALSE);
+  g_assert_cmpuint (cards->len, ==, 4);
+  SpotifyNativeTrack *first = cards->pdata[0];
+  g_assert_cmpstr (first->uri, ==, "spotify:artist:match");
+  g_assert_cmpstr (first->cover_id, ==, "portrait");
+  g_assert_cmpstr (((SpotifyNativeTrack *) cards->pdata[2])->uri, ==, "spotify:playlist:one");
+  g_autoptr(GPtrArray) fallback = spotifygtk_search_contexts_new (tracks, "blackgummy", NULL, FALSE);
+  g_assert_cmpstr (((SpotifyNativeTrack *) fallback->pdata[0])->uri, ==, first->uri);
+  g_autoptr(GPtrArray) only = spotifygtk_search_contexts_new (NULL, "blackgummy", answer, TRUE);
+  g_assert_cmpuint (only->len, ==, 2);
+  g_autoptr(SpotifyGtkTrackList) list = g_object_ref_sink (spotifygtk_track_list_new ());
+  spotifygtk_track_list_set_native_tracks (list, tracks);
+  spotifygtk_track_list_set_search_contexts (list, cards);
+  g_assert_cmpstr (spotifygtk_track_list_first_track (list)->uri, ==, track.uri);
+  g_autoptr(GPtrArray) playable = spotifygtk_track_list_snapshot (list);
+  g_assert_cmpuint (playable->len, ==, tracks->len);
+}
+
+static void
+test_search_shelf_clearance (void)
+{
+  GtkWidget *window = gtk_window_new ();
+  SpotifyGtkSearchPage *page = spotifygtk_search_page_new ();
+  gtk_window_set_child (GTK_WINDOW (window), GTK_WIDGET (page));
+  gtk_window_set_default_size (GTK_WINDOW (window), 1100, 720);
+  SpotifyGtkAlbumGrid *grid = spotifygtk_search_page_get_album_grid (page);
+  SpotifyGtkCardSpec cards[12] = { 0 };
+  for (guint i = 0; i < G_N_ELEMENTS (cards); i++)
+    cards[i] = (SpotifyGtkCardSpec) { "spotify:album:test", "Album", "Album · Artist" };
+  spotifygtk_album_grid_set_cards (grid, cards, G_N_ELEMENTS (cards));
+  gtk_widget_set_visible (gtk_widget_get_parent (GTK_WIDGET (grid)), TRUE);
+  SpotifyNativeTrack track = { .uri = "local:track:geometry", .name = "Fixture" };
+  g_autoptr(GPtrArray) tracks = g_ptr_array_new ();
+  for (guint i = 0; i < 60; i++) g_ptr_array_add (tracks, &track);
+  spotifygtk_track_list_set_native_tracks (spotifygtk_search_page_get_list (page), tracks);
+  gtk_window_present (GTK_WINDOW (window));
+  for (guint i = 0; i < 2; i++) {
+    apply_theme (i ? SPOTIFYGTK_THEME_LIGHT : SPOTIFYGTK_THEME_DARK_PLUS);
+    gtk_window_set_default_size (GTK_WINDOW (window), i ? 820 : 1320, 700);
+    settle ();
+    GtkWidget *card = find_class (GTK_WIDGET (grid), "media-card");
+    GtkWidget *bar = gtk_scrolled_window_get_hscrollbar (spotifygtk_album_grid_get_scroller (grid));
+    graphene_rect_t c = bounds (card, GTK_WIDGET (grid)), b = bounds (bar, GTK_WIDGET (grid));
+    g_test_message ("width %d, card height %.1f, scrollbar top %.1f, clearance %.1f",
+                    gtk_widget_get_width (window), c.size.height, b.origin.y,
+                    b.origin.y - c.origin.y - c.size.height);
+    g_assert_true (gtk_widget_get_mapped (bar));
+    g_assert_cmpfloat (b.origin.y - c.origin.y - c.size.height, >=, 8);
+    if (g_getenv ("SPOTIFYGTK_TEST_PREVIEWS")) {
+      gtk_widget_set_state_flags (card, GTK_STATE_FLAG_PRELIGHT, FALSE);
+      settle ();
+      save_preview (window, i ? "search-clearance-light.png" : "search-clearance-dark.png");
+    }
+  }
+  apply_theme (SPOTIFYGTK_THEME_DARK_PLUS);
+  gtk_window_destroy (GTK_WINDOW (window));
+}
+
+static void
 test_search_result_geometry (void)
 {
   GtkWidget *window = gtk_window_new ();
@@ -430,10 +507,23 @@ test_right_collapse_style (void)
   GtkWidget *label = find_label (button, "Collapse");
   g_assert_true (gtk_widget_has_css_class (button, "flat"));
   g_assert_true (gtk_widget_has_css_class (label, "sidebar-action"));
-  GtkWidget *icon = gtk_widget_get_first_child (gtk_button_get_child (GTK_BUTTON (button)));
+  GtkWidget *title = find_label (GTK_WIDGET (panel), "Now Playing");
+  g_assert_true (gtk_widget_has_css_class (title, "section-heading"));
+  g_assert_true (gtk_widget_get_first_child (gtk_button_get_child (GTK_BUTTON (button))) == label);
+  GtkWidget *icon = gtk_widget_get_next_sibling (label);
   g_assert_true (GTK_IS_IMAGE (icon));
   g_assert_cmpstr (gtk_image_get_icon_name (GTK_IMAGE (icon)), ==, "spotifygtk-forward-symbolic");
   g_assert_cmpint (gtk_image_get_pixel_size (GTK_IMAGE (icon)), ==, 14);
+  GtkWidget *window = gtk_window_new ();
+  gtk_window_set_default_size (GTK_WINDOW (window), 300, 560);
+  gtk_window_set_child (GTK_WINDOW (window), GTK_WIDGET (panel));
+  gtk_window_present (GTK_WINDOW (window));
+  settle ();
+  graphene_rect_t heading = bounds (title, window), action = bounds (button, window);
+  g_assert_cmpfloat (heading.origin.x + heading.size.width, <=, action.origin.x + 1);
+  g_assert_cmpfloat (bounds (label, window).origin.x, <, bounds (icon, window).origin.x);
+  save_preview (window, "now-playing-header.png");
+  gtk_window_destroy (GTK_WINDOW (window));
 }
 
 static void
@@ -4368,6 +4458,8 @@ main (int argc, char **argv)
   g_test_add_func ("/ui/library/local-empty-and-create", test_library_local_empty_and_create_position);
   g_test_add_func ("/ui/search/shelf-replacement",
                    test_search_shelf_replacement);
+  g_test_add_func ("/ui/search/mixed", test_mixed_search);
+  g_test_add_func ("/ui/search/shelf-clearance", test_search_shelf_clearance);
   g_test_add_func ("/ui/search/result-geometry", test_search_result_geometry);
   g_test_add_func ("/ui/liked/sort-alignment-resize", test_liked_sort_alignment);
   g_test_add_func ("/ui/liked/header-transparency-preserves-geometry", test_header_transparency_preserves_geometry);

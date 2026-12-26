@@ -123,7 +123,7 @@ void spotifygtk_track_list_set_page_header (SpotifyGtkTrackList *self,
 void spotifygtk_track_list_set_native_tracks (SpotifyGtkTrackList *self,
                                               GPtrArray           *tracks);
 
-/* Search-only album and playlist rows in the same virtual list as songs.
+/* Search-only artist, album and playlist rows in the same virtual list as songs.
  * NULL removes them; snapshot() continues to return playable tracks only. */
 void spotifygtk_track_list_set_search_contexts (SpotifyGtkTrackList *self,
                                                 GPtrArray *contexts);

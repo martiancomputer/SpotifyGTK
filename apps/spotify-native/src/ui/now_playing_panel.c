@@ -489,7 +489,7 @@ spotifygtk_now_playing_panel_init (SpotifyGtkNowPlayingPanel *self)
   gtk_widget_set_margin_bottom (header, 8);
 
   GtkWidget *title = gtk_label_new ("Now Playing");
-  gtk_widget_add_css_class (title, "normal-text");
+  gtk_widget_add_css_class (title, "section-heading");
   gtk_widget_set_hexpand (title, TRUE);
   gtk_label_set_xalign (GTK_LABEL (title), 0.0);
   gtk_box_append (GTK_BOX (header), title);
@@ -501,11 +501,11 @@ spotifygtk_now_playing_panel_init (SpotifyGtkNowPlayingPanel *self)
   GtkWidget *collapse_box = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 12);
   GtkWidget *collapse_icon = gtk_image_new_from_icon_name ("spotifygtk-forward-symbolic");
   gtk_image_set_pixel_size (GTK_IMAGE (collapse_icon), 14);
-  gtk_box_append (GTK_BOX (collapse_box), collapse_icon);
   GtkWidget *collapse_label = gtk_label_new ("Collapse");
   gtk_label_set_xalign (GTK_LABEL (collapse_label), 0.0);
   gtk_widget_add_css_class (collapse_label, "sidebar-action");
   gtk_box_append (GTK_BOX (collapse_box), collapse_label);
+  gtk_box_append (GTK_BOX (collapse_box), collapse_icon);
   gtk_button_set_child (self->collapse_btn, collapse_box);
   gtk_widget_set_tooltip_text (GTK_WIDGET (self->collapse_btn), "Hide the artwork");
   g_signal_connect (self->collapse_btn, "clicked", G_CALLBACK (on_collapse_clicked), self);

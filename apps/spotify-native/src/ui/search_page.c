@@ -27,6 +27,7 @@
 
 #define SEARCH_ALBUM_LIMIT 50
 #define SEARCH_PLAYLIST_LIMIT 50
+#define SEARCH_ARTIST_LIMIT 50
 
 struct _SpotifyGtkSearchPage {
   GtkBox parent_instance;
@@ -42,11 +43,10 @@ struct _SpotifyGtkSearchPage {
   GtkWidget           *albums_section;
   GtkLabel            *message;
   SpotifyGtkNotice    *failure;
-  GPtrArray           *contexts; /* owned album and playlist display records */
-  guint                album_count;
+  GPtrArray           *contexts; /* owned artist, album and playlist display records */
+  GPtrArray           *shown; /* borrowed tracks retained by unfiltered */
   guint                track_count;
-  JsonNode            *playlist_answer;
-  gchar               *result_query;
+  JsonNode            *catalog_answer;
   gchar *track_query;
   gboolean             compact;
   gboolean             aggressive;
@@ -58,7 +58,7 @@ struct _SpotifyGtkSearchPage {
   SpotifyNativeSession *session;
 
   GCancellable *in_flight;
-  GCancellable *playlist_request;
+  GCancellable *catalog_request;
   guint         debounce_id;
   gboolean      searching;
   guint64       serial;
@@ -244,118 +244,186 @@ on_search_scroll_value (GtkAdjustment *adj, gpointer user_data)
     gtk_widget_queue_allocate (self->scroll_overlay);
 }
 
-/* Search returns a ranked track list. The first distinct albums in that list
- * form the first fifty shelf cards. Keep the records separately so adding
- * playlists later does not rebuild those cards or the already bound rows. */
-static void
-render_albums (SpotifyGtkSearchPage *self, GPtrArray *tracks)
+static JsonObject *
+array_object (JsonArray *array, guint i)
 {
-  g_ptr_array_set_size (self->contexts, 0);
-  g_autoptr(GHashTable) seen = g_hash_table_new (g_str_hash, g_str_equal);
-  for (guint i = 0; i < tracks->len && self->contexts->len < SEARCH_ALBUM_LIMIT; i++) {
-    const SpotifyNativeTrack *track = g_ptr_array_index (tracks, i);
-    if (!track->album_uri || !*track->album_uri ||
-        g_hash_table_contains (seen, track->album_uri))
-      continue;
-    g_hash_table_add (seen, track->album_uri);
-    SpotifyNativeTrack *context = g_new0 (SpotifyNativeTrack, 1);
-    context->uri = g_strdup (track->album_uri);
-    context->name = g_strdup (track->album ? track->album : "Album");
-    context->artists = g_strdup (track->artists);
-    context->cover_id = g_strdup (track->cover_id);
-    context->cover_id_small = g_strdup (track->cover_id_small);
-    g_ptr_array_add (self->contexts, context);
-  }
-  self->album_count = self->contexts->len;
-  g_autofree SpotifyGtkCardSpec *cards =
-    g_new0 (SpotifyGtkCardSpec, self->album_count);
-  g_autoptr(GPtrArray) subtitles = g_ptr_array_new_with_free_func (g_free);
-  for (guint i = 0; i < self->album_count; i++) {
-    const SpotifyNativeTrack *context = g_ptr_array_index (self->contexts, i);
-    gchar *subtitle = g_strdup_printf ("Album · %s",
-      context->artists ? context->artists : "");
-    g_ptr_array_add (subtitles, subtitle);
-    cards[i] = (SpotifyGtkCardSpec) { context->uri, context->name,
-                                     subtitle, context->cover_id };
-  }
-  spotifygtk_album_grid_set_cards (self->albums, cards, self->album_count);
+  if (!array || i >= json_array_get_length (array)) return NULL;
+  JsonNode *node = json_array_get_element (array, i);
+  return JSON_NODE_HOLDS_OBJECT (node) ? json_node_get_object (node) : NULL;
 }
 
-static void
-render_playlists (SpotifyGtkSearchPage *self)
+static gchar *
+context_cover (JsonObject *data, gboolean artist)
 {
-  JsonObject *root = self->playlist_answer && JSON_NODE_HOLDS_OBJECT (self->playlist_answer)
-    ? json_node_get_object (self->playlist_answer) : NULL;
-  JsonObject *search = object_child (object_child (root, "data"), "searchV2");
-  JsonArray *items = array_child (object_child (search, "playlists"), "items");
-  if (!items)
-    items = array_child (object_child (search, "playlistsV2"), "items");
-  g_ptr_array_set_size (self->contexts, self->album_count);
-  g_autoptr(GHashTable) seen = g_hash_table_new (g_str_hash, g_str_equal);
-  g_autofree gchar *key = search_key (self->result_query);
-  guint count = items ? json_array_get_length (items) : 0;
-  for (guint i = 0; i < count &&
-       self->contexts->len - self->album_count < SEARCH_PLAYLIST_LIMIT; i++) {
-    JsonNode *node = json_array_get_element (items, i);
-    if (!JSON_NODE_HOLDS_OBJECT (node)) continue;
-    JsonObject *item = json_node_get_object (node);
-    JsonObject *data = object_child (object_child (item, "item"), "data");
-    if (!data) data = object_child (item, "data");
-    if (!data) data = item;
-    const gchar *uri = string_child (data, "uri");
-    const gchar *name = string_child (data, "name");
-    if (!uri || !name || !g_str_has_prefix (uri, "spotify:playlist:") ||
-        g_hash_table_contains (seen, uri)) continue;
-    g_hash_table_add (seen, (gpointer) uri);
-    JsonObject *owner = object_child (object_child (data, "ownerV2"), "data");
-    const gchar *owner_name = string_child (owner, "name");
-    if (!owner_name) owner_name = string_child (owner, "username");
-    if (self->aggressive) {
-      g_autofree gchar *name_key = search_key (name);
-      g_autofree gchar *owner_key = search_key (owner_name);
-      if (!*key || (!strstr (name_key, key) && !strstr (owner_key, key))) continue;
+  JsonObject *image = artist ? object_child (object_child (data, "visuals"), "avatarImage")
+    : array_object (array_child (object_child (data, "images"), "items"), 0);
+  JsonArray *sources = array_child (image, "sources");
+  const gchar *prefix = "https://i.scdn.co/image/";
+  for (guint i = 0; sources && i < json_array_get_length (sources); i++) {
+    const gchar *url = string_child (array_object (sources, i), "url");
+    if (url && g_str_has_prefix (url, prefix))
+      return g_strdup (url + strlen (prefix));
+  }
+  return NULL;
+}
+
+static SpotifyNativeTrack *
+exact_credit (const SpotifyNativeTrack *track, const gchar *key)
+{
+  if (!*key) return NULL;
+  const gchar *name = track->artists, *uri = track->artist_uri;
+  GVariantIter iter;
+  gboolean credits = track->artist_credits &&
+    g_variant_is_of_type (track->artist_credits, G_VARIANT_TYPE ("a(ss)"));
+  if (credits) g_variant_iter_init (&iter, track->artist_credits);
+  while (!credits || g_variant_iter_next (&iter, "(&s&s)", &name, &uri)) {
+    g_autofree gchar *candidate = search_key (name);
+    if (uri && g_str_has_prefix (uri, "spotify:artist:") && g_str_equal (candidate, key)) {
+      SpotifyNativeTrack *artist = g_new0 (SpotifyNativeTrack, 1);
+      artist->uri = g_strdup (uri);
+      artist->name = g_strdup (name);
+      return artist;
     }
-    SpotifyNativeTrack *context = g_new0 (SpotifyNativeTrack, 1);
-    context->uri = g_strdup (uri);
-    context->name = g_strdup (name);
-    context->artists = g_strdup (owner_name);
-    JsonArray *images = array_child (object_child (data, "images"), "items");
-    for (guint j = 0; images && j < json_array_get_length (images) &&
-         !context->cover_id; j++) {
-      JsonNode *image = json_array_get_element (images, j);
-      if (!JSON_NODE_HOLDS_OBJECT (image)) continue;
-      JsonArray *sources = array_child (json_node_get_object (image), "sources");
-      for (guint k = 0; sources && k < json_array_get_length (sources); k++) {
-        JsonNode *source = json_array_get_element (sources, k);
-        const gchar *url = JSON_NODE_HOLDS_OBJECT (source)
-          ? string_child (json_node_get_object (source), "url") : NULL;
-        const gchar *prefix = "https://i.scdn.co/image/";
-        if (url && g_str_has_prefix (url, prefix)) {
-          context->cover_id = g_strdup (url + strlen (prefix));
-          break;
+    if (!credits) break;
+  }
+  return NULL;
+}
+
+/* Keep the catalog order within each type. An exact artist leads, then
+ * alternate types so a large album result cannot bury every playlist. */
+GPtrArray *
+spotifygtk_search_contexts_new (GPtrArray *tracks, const gchar *query,
+                               JsonNode *answer, gboolean strict)
+{
+  GPtrArray *out = g_ptr_array_new_with_free_func ((GDestroyNotify) spotifygtk_native_track_free);
+  g_autoptr(GPtrArray) artists = g_ptr_array_new ();
+  g_autoptr(GPtrArray) playlists = g_ptr_array_new ();
+  g_autoptr(GPtrArray) albums = g_ptr_array_new ();
+  g_autoptr(GHashTable) seen = g_hash_table_new (g_str_hash, g_str_equal);
+  g_autofree gchar *key = search_key (query);
+  JsonObject *root = answer && JSON_NODE_HOLDS_OBJECT (answer) ? json_node_get_object (answer) : NULL;
+  JsonObject *search = object_child (object_child (root, "data"), "searchV2");
+  const gchar *groups[] = { "artists", "artistsV2", "playlists", "playlistsV2" };
+  SpotifyNativeTrack *exact = NULL;
+  for (guint g = 0; g < G_N_ELEMENTS (groups); g++) {
+    gboolean artist = g_str_has_prefix (groups[g], "artists");
+    GPtrArray *group = artist ? artists : playlists;
+    JsonArray *items = array_child (object_child (search, groups[g]), "items");
+    for (guint i = 0; items && i < json_array_get_length (items) &&
+         group->len < (artist ? SEARCH_ARTIST_LIMIT : SEARCH_PLAYLIST_LIMIT); i++) {
+      JsonObject *item = array_object (items, i);
+      JsonObject *data = object_child (object_child (item, "item"), "data");
+      if (!data) data = object_child (item, "data");
+      if (!data) data = item;
+      const gchar *uri = string_child (data, "uri");
+      const gchar *name = artist ? string_child (object_child (data, "profile"), "name") : NULL;
+      if (!name) name = string_child (data, "name");
+      if (!uri || !name || !*name || !g_str_has_prefix (uri, artist ? "spotify:artist:" : "spotify:playlist:") ||
+          g_hash_table_contains (seen, uri)) continue;
+      JsonObject *owner = object_child (object_child (data, "ownerV2"), "data");
+      const gchar *by = string_child (owner, "name");
+      if (!by) by = string_child (owner, "username");
+      g_autofree gchar *title = search_key (name);
+      if (strict && !strstr (title, key)) {
+        g_autofree gchar *owner_key = search_key (by);
+        if (!strstr (owner_key, key)) continue;
+      }
+      SpotifyNativeTrack *card = g_new0 (SpotifyNativeTrack, 1);
+      card->uri = g_strdup (uri);
+      card->name = g_strdup (name);
+      card->artists = g_strdup (by);
+      card->cover_id = context_cover (data, artist);
+      g_hash_table_add (seen, card->uri);
+      if (artist && !exact && *key && g_str_equal (title, key))
+        exact = card;
+      else
+        g_ptr_array_add (group, card);
+    }
+  }
+
+  for (guint i = 0; tracks && i < tracks->len; i++) {
+    const SpotifyNativeTrack *track = tracks->pdata[i];
+    if (!exact) {
+      exact = exact_credit (track, key);
+      if (exact && g_hash_table_contains (seen, exact->uri)) {
+        for (guint j = 0; j < artists->len; j++) {
+          SpotifyNativeTrack *match = artists->pdata[j];
+          if (g_str_equal (match->uri, exact->uri)) {
+            spotifygtk_native_track_free (exact);
+            exact = g_ptr_array_steal_index (artists, j);
+            break;
+          }
         }
       }
     }
-    g_ptr_array_add (self->contexts, context);
+    if (albums->len >= SEARCH_ALBUM_LIMIT || !track->album_uri || !*track->album_uri ||
+        !g_hash_table_add (seen, track->album_uri)) continue;
+    SpotifyNativeTrack *card = g_new0 (SpotifyNativeTrack, 1);
+    card->uri = g_strdup (track->album_uri);
+    card->name = g_strdup (track->album ?: "Album");
+    card->artists = g_strdup (track->artists);
+    card->cover_id = g_strdup (track->cover_id);
+    card->cover_id_small = g_strdup (track->cover_id_small);
+    g_ptr_array_add (albums, card);
   }
-  guint n = self->contexts->len - self->album_count;
+  if (exact) g_ptr_array_add (out, exact);
+  for (guint i = 0; i < MAX (albums->len, MAX (artists->len, playlists->len)); i++) {
+    if (i < albums->len) g_ptr_array_add (out, albums->pdata[i]);
+    if (i < playlists->len) g_ptr_array_add (out, playlists->pdata[i]);
+    if (i < artists->len) g_ptr_array_add (out, artists->pdata[i]);
+  }
+  return out;
+}
+
+/* Track credits can supply an exact artist when desktop search omits its
+ * profile. Use Library's cached identity lookup for that one leading tile. */
+static void
+on_artist_identity (const gchar *name, const gchar *cover_id, gpointer data)
+{
+  SearchClosure *cl = data;
+  g_autoptr(SpotifyGtkSearchPage) self = g_weak_ref_get (&cl->page);
+  if (self && self->serial == cl->serial && self->contexts->len && cover_id && *cover_id) {
+    SpotifyNativeTrack *first = self->contexts->pdata[0];
+    if (g_str_equal (first->uri, cl->query) && !first->cover_id) {
+      first->cover_id = g_strdup (cover_id);
+      spotifygtk_album_grid_resolve_card (self->albums, first->uri, first->name,
+                                          "Artist", first->cover_id);
+      if (self->compact) sync_result_layout (self);
+    }
+  }
+  g_weak_ref_clear (&cl->page);
+  g_free (cl->query);
+  g_free (cl);
+  (void) name;
+}
+
+static void
+render_contexts (SpotifyGtkSearchPage *self)
+{
+  g_ptr_array_unref (self->contexts);
+  self->contexts = spotifygtk_search_contexts_new (self->shown, self->track_query,
+                                                  self->in_flight ? NULL : self->catalog_answer, self->aggressive);
+  guint n = self->contexts->len;
   g_autofree SpotifyGtkCardSpec *cards = g_new0 (SpotifyGtkCardSpec, n);
   g_autoptr(GPtrArray) subtitles = g_ptr_array_new_with_free_func (g_free);
   for (guint i = 0; i < n; i++) {
-    const SpotifyNativeTrack *context =
-      g_ptr_array_index (self->contexts, self->album_count + i);
-    gchar *subtitle = g_strdup_printf ("Playlist · %s",
-      context->artists ? context->artists : "");
+    const SpotifyNativeTrack *card = self->contexts->pdata[i];
+    const gchar *kind = g_str_has_prefix (card->uri, "spotify:artist:") ? "Artist" :
+                        g_str_has_prefix (card->uri, "spotify:playlist:") ? "Playlist" : "Album";
+    gchar *subtitle = card->artists && *card->artists
+      ? g_strdup_printf ("%s · %s", kind, card->artists) : g_strdup (kind);
     g_ptr_array_add (subtitles, subtitle);
-    cards[i] = (SpotifyGtkCardSpec) { context->uri, context->name,
-                                     subtitle, context->cover_id };
+    cards[i] = (SpotifyGtkCardSpec) { card->uri, card->name, subtitle, card->cover_id };
   }
-  spotifygtk_album_grid_replace_tail (self->albums, self->album_count, cards, n);
-  sync_result_layout (self);
-  if (n > 0)
-    show_message (self, NULL);
-  else if (self->album_count == 0 && self->track_count == 0)
-    show_message (self, "No results.");
+  spotifygtk_album_grid_set_cards (self->albums, cards, n);
+  if (n && self->session && !self->catalog_request && !cards[0].cover_id &&
+      g_str_has_prefix (cards[0].uri, "spotify:artist:")) {
+    SearchClosure *cl = g_new0 (SearchClosure, 1);
+    g_weak_ref_init (&cl->page, self);
+    cl->query = g_strdup (cards[0].uri);
+    cl->serial = self->serial;
+    spotifygtk_native_session_get_artist_identity (self->session, cl->query, on_artist_identity, cl);
+  }
 }
 
 static void
@@ -411,18 +479,20 @@ on_settings_changed (SpotifyGtkSettings *settings,
   }
   gboolean aggressive = spotifygtk_settings_get_aggressive_filtering (settings);
   SpotifyGtkSearchMode mode = spotifygtk_settings_get_search_mode (settings);
-  if (mode != self->search_mode)
+  if (mode != self->search_mode || aggressive != self->aggressive)
     {
       self->search_mode = mode;
       self->aggressive = aggressive;
       render_filter_changes (self);
-      if (self->playlist_answer)
-        render_playlists (self);
+      if (!self->unfiltered && self->catalog_answer) {
+        render_contexts (self);
+        sync_result_layout (self);
+      }
     }
 }
 
 static void
-on_playlists_loaded (GObject *source, GAsyncResult *result, gpointer user_data)
+on_catalog_loaded (GObject *source, GAsyncResult *result, gpointer user_data)
 {
   SearchClosure *cl = user_data;
   g_autoptr(SpotifyGtkSearchPage) self = g_weak_ref_get (&cl->page);
@@ -433,36 +503,43 @@ on_playlists_loaded (GObject *source, GAsyncResult *result, gpointer user_data)
   g_autoptr(GError) error = NULL;
   g_autoptr(JsonNode) answer = spotifygtk_native_session_search_playlists_finish (
     SPOTIFYGTK_NATIVE_SESSION (source), result, &error);
-  if (!self || serial != self->serial) return;
-  g_clear_object (&self->playlist_request);
+  if (!self || serial != self->serial || !self->catalog_request) return;
+  g_clear_object (&self->catalog_request);
   if (!answer) {
     if (!g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
-      g_message ("search: optional playlist results unavailable: %s",
+      g_message ("search: optional artist and playlist results unavailable: %s",
                  error ? error->message : "empty response");
-    if (self->track_count == 0 && !g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED)) {
+    if (!self->in_flight && self->track_count && self->contexts->len) {
+      render_contexts (self);
+      sync_result_layout (self);
+    }
+    if (!self->in_flight && self->track_count == 0 && !g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED)) {
       show_message (self, NULL);
-      notice_show (self->failure, NOTICE_ERROR, NULL, "Playlist search didn’t load",
+      notice_show (self->failure, NOTICE_ERROR, NULL, "Artist and playlist search didn’t load",
                    "Check your connection and try again.", "Try again");
     }
     return;
   }
-  g_clear_pointer (&self->playlist_answer, json_node_unref);
-  self->playlist_answer = g_steal_pointer (&answer);
-  render_playlists (self);
+  g_clear_pointer (&self->catalog_answer, json_node_unref);
+  self->catalog_answer = g_steal_pointer (&answer);
+  if (!self->in_flight && self->track_query) {
+    render_contexts (self);
+    sync_result_layout (self);
+    if (!self->track_count && !gtk_widget_get_visible (self->reveal_button))
+      show_message (self, self->contexts->len ? NULL : "No results.");
+  }
 }
 
 static void
-request_playlists (SpotifyGtkSearchPage *self, const gchar *query)
+request_catalog (SpotifyGtkSearchPage *self, const gchar *query)
 {
-  g_free (self->result_query);
-  self->result_query = g_strdup (query);
   if (!self->session) return;
-  self->playlist_request = g_cancellable_new ();
+  self->catalog_request = g_cancellable_new ();
   SearchClosure *cl = g_new0 (SearchClosure, 1);
   g_weak_ref_init (&cl->page, self);
   cl->serial = self->serial;
   spotifygtk_native_session_search_playlists (self->session, query,
-    self->playlist_request, on_playlists_loaded, cl);
+    self->catalog_request, on_catalog_loaded, cl);
 }
 
 static void
@@ -498,9 +575,14 @@ on_tracks_loaded (GObject *source, GAsyncResult *result, gpointer user_data)
   if (!tracks) {
     if (g_error_matches (err, G_IO_ERROR, G_IO_ERROR_CANCELLED))
       return;
+    /* Keep a late catalog answer from mixing with the previous query. */
+    if (self->catalog_request)
+      g_cancellable_cancel (self->catalog_request);
+    g_clear_object (&self->catalog_request);
+    g_clear_pointer (&self->catalog_answer, json_node_unref);
     show_message (self, NULL);
     notice_show (self->failure, NOTICE_ERROR, NULL, "Search didn’t load",
-                 self->track_count || self->album_count
+                 self->track_count || self->contexts->len
                    ? "Previous results are still shown. Check your connection and try again."
                    : "Your search is still here. Check your connection and try again.",
                  "Try again");
@@ -571,16 +653,17 @@ on_tracks_loaded (GObject *source, GAsyncResult *result, gpointer user_data)
     g_clear_pointer (&self->unfiltered, g_ptr_array_unref);
     g_clear_pointer (&self->track_query, g_free);
     gtk_widget_set_visible (self->reveal_button, FALSE);
-    g_ptr_array_set_size (self->contexts, 0);
-    self->album_count = 0;
+    g_clear_pointer (&self->shown, g_ptr_array_unref);
     self->track_count = 0;
-    spotifygtk_album_grid_clear (self->albums);
     spotifygtk_track_list_clear (self->results);
     spotifygtk_track_list_scroll_to_top (self->results);
     spotifygtk_track_list_set_status (self->results, NULL);
+    self->track_query = g_strdup (query);
+    render_contexts (self);
+    spotifygtk_album_grid_reset_shelf (self->albums);
     sync_result_layout (self);
-    show_message (self, "No track results. Checking playlists…");
-    request_playlists (self, query);
+    show_message (self, self->contexts->len ? NULL :
+                  self->catalog_request ? "Checking artists and playlists…" : "No results.");
     return;
   }
 
@@ -600,8 +683,6 @@ on_tracks_loaded (GObject *source, GAsyncResult *result, gpointer user_data)
       SPOTIFYGTK_FILTER_SEARCH, self->reveal_filters, &hidden);
   self->track_count = shown->len;
 
-  /* The albums shelf is the distinct albums present in these very results --
-   * real matches, grouped, not a second query. */
   if (hidden)
     {
       g_autofree gchar *message
@@ -624,16 +705,17 @@ on_tracks_loaded (GObject *source, GAsyncResult *result, gpointer user_data)
   self->track_query = g_strdup (query);
   if (new_query)
     gtk_widget_grab_focus (GTK_WIDGET (self->entry));
-  render_albums (self, shown);
+  g_clear_pointer (&self->shown, g_ptr_array_unref);
+  self->shown = g_ptr_array_ref (shown);
+  render_contexts (self);
   if (new_query)
     spotifygtk_album_grid_reset_shelf (self->albums);
-  sync_result_layout (self);
   spotifygtk_track_list_set_native_tracks (self->results, shown);
+  sync_result_layout (self);
   if (hidden && !shown->len)
     spotifygtk_track_list_set_status (self->results, NULL);
   if (new_query)
     spotifygtk_track_list_scroll_to_top (self->results);
-  request_playlists (self, query);
 }
 
 static gboolean
@@ -658,11 +740,11 @@ dispatch_search (gpointer user_data)
     g_cancellable_cancel (self->in_flight);
     g_clear_object (&self->in_flight);
   }
-  if (self->playlist_request) {
-    g_cancellable_cancel (self->playlist_request);
-    g_clear_object (&self->playlist_request);
+  if (self->catalog_request) {
+    g_cancellable_cancel (self->catalog_request);
+    g_clear_object (&self->catalog_request);
   }
-  g_clear_pointer (&self->playlist_answer, json_node_unref);
+  g_clear_pointer (&self->catalog_answer, json_node_unref);
 
   if (!query || !*query) {
       g_clear_pointer (&self->track_query, g_free);
@@ -670,7 +752,7 @@ dispatch_search (gpointer user_data)
       gtk_widget_set_visible (self->reveal_button, FALSE);
       set_searching (self, FALSE);
       g_ptr_array_set_size (self->contexts, 0);
-      self->album_count = 0;
+      g_clear_pointer (&self->shown, g_ptr_array_unref);
       self->track_count = 0;
       spotifygtk_album_grid_clear (self->albums);
       spotifygtk_track_list_clear (self->results);
@@ -704,6 +786,7 @@ dispatch_search (gpointer user_data)
   set_searching (self, TRUE);
 
   self->in_flight = g_cancellable_new ();
+  request_catalog (self, query);
 
   SearchClosure *cl = g_new0 (SearchClosure, 1);
   g_weak_ref_init (&cl->page, self);
@@ -723,8 +806,8 @@ on_search_changed (GtkSearchEntry *entry, gpointer user_data)
   self->serial++;
   if (self->in_flight)
     g_cancellable_cancel (self->in_flight);
-  if (self->playlist_request)
-    g_cancellable_cancel (self->playlist_request);
+  if (self->catalog_request)
+    g_cancellable_cancel (self->catalog_request);
   self->debounce_id = g_timeout_add (SEARCH_DEBOUNCE_MS, dispatch_search, self);
   (void) entry;
 }
@@ -747,13 +830,13 @@ spotifygtk_search_page_dispose (GObject *object)
   if (self->in_flight)
     g_cancellable_cancel (self->in_flight);
   g_clear_object (&self->in_flight);
-  if (self->playlist_request)
-    g_cancellable_cancel (self->playlist_request);
-  g_clear_object (&self->playlist_request);
-  g_clear_pointer (&self->playlist_answer, json_node_unref);
+  if (self->catalog_request)
+    g_cancellable_cancel (self->catalog_request);
+  g_clear_object (&self->catalog_request);
+  g_clear_pointer (&self->catalog_answer, json_node_unref);
   g_clear_pointer (&self->contexts, g_ptr_array_unref);
   g_clear_pointer (&self->unfiltered, g_ptr_array_unref);
-  g_clear_pointer (&self->result_query, g_free);
+  g_clear_pointer (&self->shown, g_ptr_array_unref);
   g_clear_pointer (&self->track_query, g_free);
   g_signal_handlers_disconnect_by_data (spotifygtk_settings_get_default (), self);
   g_clear_object (&self->session);
@@ -807,9 +890,11 @@ render_filter_changes (SpotifyGtkSearchPage *self)
         }
       else
         show_message (self, NULL);
-      render_albums (self, filtered);
-      sync_result_layout (self);
+      g_clear_pointer (&self->shown, g_ptr_array_unref);
+      self->shown = g_ptr_array_ref (filtered);
+      render_contexts (self);
       spotifygtk_track_list_set_native_tracks (self->results, filtered);
+      sync_result_layout (self);
       if (hidden && !filtered->len)
         spotifygtk_track_list_set_status (self->results, NULL);
     }
@@ -896,7 +981,7 @@ spotifygtk_search_page_init (SpotifyGtkSearchPage *self)
   self->entry = GTK_SEARCH_ENTRY (gtk_search_entry_new ());
   gtk_widget_set_size_request (GTK_WIDGET (self->entry), 460, -1);
   gtk_widget_set_halign (GTK_WIDGET (self->entry), GTK_ALIGN_CENTER);
-  gtk_search_entry_set_placeholder_text (self->entry, "Songs, artists, albums");
+  gtk_search_entry_set_placeholder_text (self->entry, "Songs, artists, albums, playlists");
   g_signal_connect (self->entry, "search-changed", G_CALLBACK (on_search_changed), self);
   g_signal_connect (self->entry, "activate", G_CALLBACK (on_search_activate), self);
   gtk_box_append (GTK_BOX (controls), GTK_WIDGET (self->entry));

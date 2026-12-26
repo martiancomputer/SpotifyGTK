@@ -933,6 +933,7 @@ is_context_result (const SpotifyNativeTrack *track)
 {
   return track && track->uri &&
     (g_str_has_prefix (track->uri, "spotify:album:") ||
+     g_str_has_prefix (track->uri, "spotify:artist:") ||
      g_str_has_prefix (track->uri, "spotify:playlist:"));
 }
 
@@ -2498,7 +2499,11 @@ spotifygtk_track_list_set_search_contexts (SpotifyGtkTrackList *self,
     g_ptr_array_add (desired, g_object_ref (g_ptr_array_index (previous, 0)));
   for (guint i = 0; contexts && i < contexts->len; i++) {
     const SpotifyNativeTrack *context = g_ptr_array_index (contexts, i);
-    if (is_context_result (context))
+    if (!is_context_result (context)) continue;
+    if (i == 0 && g_str_has_prefix (context->uri, "spotify:artist:")) {
+      g_hash_table_add (used, context->uri);
+      g_ptr_array_add (desired, context_item (context, old_contexts));
+    } else
       g_hash_table_insert (available, context->uri, (gpointer) context);
   }
 
@@ -2516,7 +2521,7 @@ spotifygtk_track_list_set_search_contexts (SpotifyGtkTrackList *self,
     }
   }
 
-  /* Unpaired albums follow the songs; playlists follow all albums. */
+  /* Keep additional artist matches below songs in compact mode. */
   for (guint pass = 0; pass < 2; pass++) {
     for (guint i = 0; contexts && i < contexts->len; i++) {
       const SpotifyNativeTrack *context = g_ptr_array_index (contexts, i);
